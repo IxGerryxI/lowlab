@@ -1,0 +1,6 @@
+# Use the vendored rsraw-sys's checked-in bindings by default so builds do
+# not require libclang (the bindings are generated from the bundled LibRaw
+# headers and are target-independent). Remove this to force bindgen
+# regeneration (requires libclang-dev). See vendor/VENDORING.md.
+[env]
+RSRAW_SYS_CHECKED_IN_BINDINGS = "1"

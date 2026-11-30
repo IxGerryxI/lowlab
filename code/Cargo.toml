@@ -1,0 +1,36 @@
+[package]
+name = "lowlab"
+version = "0.1.0"
+edition = "2021"
+description = "A simple, fast, preset-first RAW image editor for Linux"
+# License intentionally not declared yet: LibRaw is dual LGPL-2.1/CDDL-1.0
+# and LowLab's own license is a pre-release decision (project/TASKS.md).
+
+[dependencies]
+# Vendored: carries the static-linking patch (see vendor/VENDORING.md).
+rsraw = { path = "vendor/rsraw" }
+# GUI. eframe re-exports egui; no separate egui dependency to avoid drift.
+eframe = "0.36"
+egui_extras = { version = "0.36", default-features = false, features = ["svg"] }
+# Non-RAW display decoding (JPEG/PNG/WebP/BMP/GIF/TIFF, with EXIF
+# orientation). Already an indirect dependency of eframe/arboard; the codec
+# features only add small pure-Rust decoders.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff"] }
+# Embedded EXIF for capture dates and camera/lens metadata outside LibRaw.
+kamadak-exif = "0.6"
+# Sidecar serialization and stable virtual-edit IDs.
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+uuid = { version = "1", features = ["v4", "serde"] }
+# Bundled SQLite keeps the global preferences database self-contained.
+rusqlite = { version = "0.37", features = ["bundled"] }
+# Filesystem watching for live root-folder updates. Debounced: one event
+# burst per window instead of one repaint per raw event. Its `notify`
+# re-export (notify 8) is used everywhere — no separate direct dependency.
+notify-debouncer-mini = "0.7"
+# Culling dialog delete moves files to the OS trash.
+trash = "5"
+
+[[bin]]
+name = "eframe-smoke"
+path = "src/eframe-smoke.rs"

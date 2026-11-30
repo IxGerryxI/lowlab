@@ -1,0 +1,436 @@
+//! Global preferences persisted in a small SQLite database.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+
+use crate::core::import::ImportMode;
+
+const DATABASE_SCHEMA_VERSION: i64 = 1;
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibrarySort {
+    #[default]
+    CaptureDate,
+    Rating,
+}
+
+impl LibrarySort {
+    fn as_db_value(self) -> &'static str {
+        match self {
+            Self::CaptureDate => "capture_date",
+            Self::Rating => "rating",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, SettingsError> {
+        match value {
+            "capture_date" => Ok(Self::CaptureDate),
+            "rating" => Ok(Self::Rating),
+            _ => Err(SettingsError::Invalid(format!(
+                "unknown Library sort value {value:?}"
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppPreferences {
+    pub library_roots: Vec<PathBuf>,
+    pub folders_only: bool,
+    pub include_subfolders: bool,
+    pub separate_by_folder: bool,
+    pub show_only_images: bool,
+    pub import_mode: ImportMode,
+    pub library_sort: LibrarySort,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            library_roots: Vec::new(),
+            folders_only: false,
+            include_subfolders: true,
+            separate_by_folder: true,
+            show_only_images: true,
+            import_mode: ImportMode::Move,
+            library_sort: LibrarySort::CaptureDate,
+        }
+    }
+}
+
+enum Request {
+    Save(AppPreferences),
+    Shutdown,
+}
+
+#[derive(Debug)]
+pub enum SettingsUpdate {
+    SaveFailed(String),
+}
+
+/// A SQLite connection owned by a background thread. UI mutations enqueue
+/// complete preference snapshots; the worker coalesces them before writing.
+pub struct SettingsWorker {
+    requests: mpsc::Sender<Request>,
+    updates: mpsc::Receiver<SettingsUpdate>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SettingsWorker {
+    pub fn open() -> Result<(Self, AppPreferences), SettingsError> {
+        Self::open_at(&database_path()?)
+    }
+
+    fn open_at(path: &Path) -> Result<(Self, AppPreferences), SettingsError> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| SettingsError::Invalid("database path has no parent".to_string()))?;
+        fs::create_dir_all(parent)?;
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(2))?;
+        initialize_schema(&connection)?;
+        let preferences = load_preferences(&connection)?;
+        let (requests, request_rx) = mpsc::channel();
+        let (update_tx, updates) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("lowlab-settings".to_string())
+            .spawn(move || settings_worker(connection, request_rx, update_tx))?;
+        Ok((
+            Self {
+                requests,
+                updates,
+                thread: Some(thread),
+            },
+            preferences,
+        ))
+    }
+
+    pub fn save(&self, preferences: AppPreferences) {
+        let _ = self.requests.send(Request::Save(preferences));
+    }
+
+    pub fn drain_updates(&self) -> Vec<SettingsUpdate> {
+        self.updates.try_iter().collect()
+    }
+}
+
+impl Drop for SettingsWorker {
+    fn drop(&mut self) {
+        let _ = self.requests.send(Request::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                eprintln!("[lowlab] settings worker panicked");
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum SettingsError {
+    Io(std::io::Error),
+    Sql(rusqlite::Error),
+    Invalid(String),
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "{error}"),
+            Self::Sql(error) => write!(formatter, "{error}"),
+            Self::Invalid(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+impl From<std::io::Error> for SettingsError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rusqlite::Error> for SettingsError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+pub fn database_path() -> Result<PathBuf, SettingsError> {
+    if let Some(config_home) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(config_home).join("lowlab/settings.sqlite3"));
+    }
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| SettingsError::Invalid("HOME and XDG_CONFIG_HOME are unset".to_string()))?;
+    Ok(PathBuf::from(home).join(".config/lowlab/settings.sqlite3"))
+}
+
+fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > DATABASE_SCHEMA_VERSION {
+        return Err(SettingsError::Invalid(format!(
+            "settings database schema {version} is newer than supported {DATABASE_SCHEMA_VERSION}"
+        )));
+    }
+    if version == DATABASE_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let transaction = connection.unchecked_transaction()?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS app_preferences (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            folders_only INTEGER NOT NULL,
+            include_subfolders INTEGER NOT NULL,
+            separate_by_folder INTEGER NOT NULL,
+            show_only_images INTEGER NOT NULL,
+            import_mode TEXT NOT NULL,
+            library_sort TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS library_roots (
+            position INTEGER PRIMARY KEY,
+            path BLOB NOT NULL UNIQUE
+        );
+        PRAGMA user_version = 1;",
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsError> {
+    let stored = connection
+        .query_row(
+            "SELECT folders_only, include_subfolders, separate_by_folder,
+                    show_only_images, import_mode, library_sort
+             FROM app_preferences WHERE singleton = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, bool>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((folders_only, include_subfolders, separate_by_folder, show_only_images, mode, sort)) =
+        stored
+    else {
+        return Ok(AppPreferences::default());
+    };
+
+    let mut statement = connection.prepare("SELECT path FROM library_roots ORDER BY position")?;
+    let roots = statement
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .map(|path| path.map(path_from_bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    let import_mode = match mode.as_str() {
+        "move" => ImportMode::Move,
+        "copy" => ImportMode::Copy,
+        _ => {
+            return Err(SettingsError::Invalid(format!(
+                "unknown import mode {mode:?}"
+            )))
+        }
+    };
+    Ok(AppPreferences {
+        library_roots: roots,
+        folders_only,
+        include_subfolders,
+        separate_by_folder,
+        show_only_images,
+        import_mode,
+        library_sort: LibrarySort::parse(&sort)?,
+    })
+}
+
+fn write_preferences(
+    connection: &mut Connection,
+    preferences: &AppPreferences,
+) -> Result<(), SettingsError> {
+    let transaction = connection.transaction()?;
+    write_preferences_transaction(&transaction, preferences)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn write_preferences_transaction(
+    transaction: &Transaction<'_>,
+    preferences: &AppPreferences,
+) -> Result<(), SettingsError> {
+    transaction.execute(
+        "INSERT INTO app_preferences
+            (singleton, folders_only, include_subfolders, separate_by_folder,
+             show_only_images, import_mode, library_sort)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(singleton) DO UPDATE SET
+            folders_only=excluded.folders_only,
+            include_subfolders=excluded.include_subfolders,
+            separate_by_folder=excluded.separate_by_folder,
+            show_only_images=excluded.show_only_images,
+            import_mode=excluded.import_mode,
+            library_sort=excluded.library_sort",
+        params![
+            preferences.folders_only,
+            preferences.include_subfolders,
+            preferences.separate_by_folder,
+            preferences.show_only_images,
+            match preferences.import_mode {
+                ImportMode::Move => "move",
+                ImportMode::Copy => "copy",
+            },
+            preferences.library_sort.as_db_value(),
+        ],
+    )?;
+    transaction.execute("DELETE FROM library_roots", [])?;
+    for (position, path) in preferences.library_roots.iter().enumerate() {
+        transaction.execute(
+            "INSERT INTO library_roots(position, path) VALUES (?1, ?2)",
+            params![position as i64, path_to_bytes(path)],
+        )?;
+    }
+    Ok(())
+}
+
+fn settings_worker(
+    mut connection: Connection,
+    requests: mpsc::Receiver<Request>,
+    updates: mpsc::Sender<SettingsUpdate>,
+) {
+    let mut pending: Option<AppPreferences> = None;
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let request = match deadline {
+            Some(until) => match requests
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(preferences) = pending.take() {
+                        report_write(write_preferences(&mut connection, &preferences), &updates);
+                    }
+                    deadline = None;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    flush(&mut connection, pending.take(), &updates);
+                    return;
+                }
+            },
+            None => match requests.recv() {
+                Ok(request) => request,
+                Err(_) => return,
+            },
+        };
+        match request {
+            Request::Save(preferences) => {
+                pending = Some(preferences);
+                deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+            }
+            Request::Shutdown => {
+                flush(&mut connection, pending.take(), &updates);
+                return;
+            }
+        }
+    }
+}
+
+fn flush(
+    connection: &mut Connection,
+    pending: Option<AppPreferences>,
+    updates: &mpsc::Sender<SettingsUpdate>,
+) {
+    if let Some(preferences) = pending {
+        report_write(write_preferences(connection, &preferences), updates);
+    }
+}
+
+fn report_write(result: Result<(), SettingsError>, updates: &mpsc::Sender<SettingsUpdate>) {
+    if let Err(error) = result {
+        let _ = updates.send(SettingsUpdate::SaveFailed(error.to_string()));
+    }
+}
+
+#[cfg(unix)]
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temporary_database() -> PathBuf {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = env::temp_dir().join(format!("lowlab-settings-{suffix}"));
+        fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("test setup failed: {error}"));
+        directory.join("settings.sqlite3")
+    }
+
+    #[test]
+    fn persists_preferences_and_root_order_between_opens() {
+        let path = temporary_database();
+        let (worker, defaults) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(defaults, AppPreferences::default());
+        let preferences = AppPreferences {
+            library_roots: vec![PathBuf::from("/photos/z"), PathBuf::from("/photos/a")],
+            folders_only: true,
+            include_subfolders: false,
+            separate_by_folder: false,
+            show_only_images: false,
+            import_mode: ImportMode::Copy,
+            library_sort: LibrarySort::Rating,
+        };
+        worker.save(preferences.clone());
+        drop(worker); // shutdown flushes the latest snapshot
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded, preferences);
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rejects_newer_database_schemas_without_rewriting_them() {
+        let path = temporary_database();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA user_version = 999;")
+            .unwrap();
+        drop(connection);
+        assert!(SettingsWorker::open_at(&path).is_err());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}

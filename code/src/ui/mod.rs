@@ -1,0 +1,18 @@
+//! egui presentation: application shell, layouts, rendering, UI state
+//! (AGENTS.md architecture).
+
+mod app;
+mod cull_dialog;
+mod file_info;
+mod folder_tree;
+mod header;
+mod icons;
+mod import_dialog;
+mod library;
+mod mounts;
+mod settings;
+mod sidebar;
+mod sidecar_controls;
+mod viewport;
+
+pub use app::LowLabApp;

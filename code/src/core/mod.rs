@@ -1,0 +1,15 @@
+//! Application state, image loading, orchestration, worker management
+//! (AGENTS.md architecture).
+
+mod app_state;
+pub mod fs_watch;
+pub mod import;
+pub mod loader;
+pub mod pipeline_bridge;
+pub mod settings;
+pub mod sidecar;
+pub mod sidecar_worker;
+pub mod thumb_worker;
+mod worker;
+
+pub use app_state::{AppState, LoadStatus};

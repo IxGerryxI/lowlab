@@ -1,0 +1,631 @@
+//! Top-level egui application shell.
+//!
+//! Responsibilities (AGENTS.md): orchestrate state changes and rendering
+//! only. All heavy work runs on worker threads (`crate::core`); image
+//! processing never happens here; textures are uploaded only when image
+//! content changed.
+//!
+//! Layout: header (name / tabs / settings cog) at the top, a footer status
+//! line at the bottom, Library navigation on the left, a right sidebar
+//! with the selected file's metadata (file-system block, plus camera and
+//! GPS sections once the RAW is decoded), and the viewport plus its info
+//! line in the center.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui;
+
+use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
+use crate::core::settings::{AppPreferences, SettingsUpdate, SettingsWorker};
+use crate::core::sidecar::ImageSidecar;
+use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
+use crate::core::{AppState, LoadStatus};
+use crate::ui::file_info::{self, FileInfo};
+use crate::ui::header::{self, MainTab};
+use crate::ui::import_dialog::{self, ImportDialogState};
+use crate::ui::library::LibraryState;
+use crate::ui::settings;
+use crate::ui::sidebar::{self, SidebarAction, SidebarState};
+use crate::ui::sidecar_controls::{self, SidecarUiResult};
+use crate::ui::viewport::ViewportState;
+
+/// Shell panel sizes.
+const HEADER_HEIGHT: f32 = 42.0;
+const FOOTER_HEIGHT: f32 = 24.0;
+const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
+const SIDEBAR_MIN_WIDTH: f32 = 180.0;
+
+pub struct LowLabApp {
+    state: AppState,
+    viewport: ViewportState,
+    /// Retained across frames; content is replaced only on new images
+    /// (AGENTS.md memory rules).
+    texture: Option<egui::TextureHandle>,
+    /// `content_generation` of the image currently uploaded to `texture`.
+    uploaded_generation: u64,
+    /// CLI file argument, dispatched exactly once on the first frame.
+    initial_file: Option<PathBuf>,
+    active_tab: MainTab,
+    settings_open: bool,
+    settings_worker: Option<SettingsWorker>,
+    preferences: AppPreferences,
+    settings_error: Option<String>,
+    sidecar_worker: Option<SidecarWorker>,
+    sidecar_generation: u64,
+    active_sidecar: Option<ActiveSidecar>,
+    sidebar: SidebarState,
+    library: LibraryState,
+    /// Metadata of the currently selected file, snapshotted at selection
+    /// time for the right sidebar.
+    file_info: Option<FileInfo>,
+    /// The import dialog; `Some` while open. Dropped on close, taking its
+    /// thumbnails, workers, and textures along.
+    import: Option<ImportDialogState>,
+    /// One-line import summary, shown in the footer until the next one.
+    footer_message: Option<String>,
+}
+
+struct ActiveSidecar {
+    path: PathBuf,
+    generation: u64,
+    state: ActiveSidecarState,
+}
+
+enum ActiveSidecarState {
+    Loading,
+    Ready {
+        sidecar: ImageSidecar,
+        exists: bool,
+        save_error: Option<String>,
+    },
+    Failed(String),
+}
+
+impl LowLabApp {
+    pub fn new(
+        state: AppState,
+        initial_file: Option<PathBuf>,
+        ctx: egui::Context,
+        settings_worker: Option<SettingsWorker>,
+        preferences: AppPreferences,
+        settings_error: Option<String>,
+    ) -> Self {
+        egui_extras::install_image_loaders(&ctx);
+        ctx.style_mut_of(ctx.theme(), |style| {
+            style.spacing.button_padding = egui::vec2(16.0, 8.0);
+        });
+        let sidebar = SidebarState::new(
+            ctx.clone(),
+            preferences.library_roots.clone(),
+            preferences.folders_only,
+        );
+        let library = LibraryState::new(
+            preferences.include_subfolders,
+            preferences.separate_by_folder,
+            preferences.show_only_images,
+            preferences.library_sort,
+        );
+        let sidecar_worker = match SidecarWorker::spawn() {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                eprintln!("[lowlab] sidecar worker unavailable: {error}");
+                None
+            }
+        };
+        let sidecar_error = sidecar_worker
+            .is_none()
+            .then(|| "Sidecar worker unavailable".to_string());
+        Self {
+            state,
+            viewport: ViewportState::new(),
+            texture: None,
+            uploaded_generation: 0,
+            initial_file,
+            active_tab: MainTab::Library,
+            settings_open: false,
+            sidebar,
+            library,
+            settings_worker,
+            preferences,
+            sidecar_worker,
+            sidecar_generation: 0,
+            active_sidecar: None,
+            footer_message: settings_error.clone().or(sidecar_error),
+            settings_error,
+            file_info: None,
+            import: None,
+        }
+    }
+}
+
+impl eframe::App for LowLabApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.dispatch_initial_file();
+
+        if self.state.poll_worker() {
+            self.viewport.notify_new_image();
+        }
+        self.upload_texture_if_needed(ctx);
+        self.library.poll(ctx);
+        self.poll_sidecars(ctx);
+        if let Some(worker) = self.settings_worker.as_ref() {
+            for update in worker.drain_updates() {
+                let SettingsUpdate::SaveFailed(error) = update;
+                self.settings_error = Some(error.clone());
+                self.footer_message = Some(format!("Settings were not saved: {error}"));
+            }
+        }
+
+        // Import dialog workers (thumbnails + import progress): drained
+        // per frame without blocking; summaries land in the footer and
+        // close the dialog.
+        if let Some(dialog) = self.import.as_mut() {
+            if let Some(summary) = dialog.poll(ctx) {
+                self.import = None;
+                self.footer_message = Some(summary);
+            }
+        }
+    }
+
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("header")
+            .exact_size(HEADER_HEIGHT)
+            .resizable(false)
+            .show(root_ui, |ui| {
+                header::show(ui, &mut self.active_tab, &mut self.settings_open);
+            });
+
+        egui::Panel::bottom("footer")
+            .exact_size(FOOTER_HEIGHT)
+            .resizable(false)
+            .show(root_ui, |ui| {
+                if let Some(message) = self.footer_message.as_ref() {
+                    ui.label(egui::RichText::new(message).weak().small());
+                }
+            });
+
+        egui::Panel::left("sidebar-left")
+            .default_size(SIDEBAR_DEFAULT_WIDTH)
+            .min_size(SIDEBAR_MIN_WIDTH)
+            .resizable(true)
+            .show(root_ui, |ui| match sidebar::show(ui, &mut self.sidebar) {
+                Some(SidebarAction::OpenFile(path)) => {
+                    self.open_file(path);
+                }
+                Some(SidebarAction::NavigateFolder(path)) => {
+                    self.library.request_folder(path);
+                }
+                Some(SidebarAction::ShowInFileManager(path)) => {
+                    open_in_file_manager(&path);
+                }
+                Some(SidebarAction::OpenImport) => {
+                    self.import = Some(ImportDialogState::open(
+                        self.sidebar.roots(),
+                        self.preferences.import_mode,
+                        ui.ctx().clone(),
+                    ));
+                }
+                None => {}
+            });
+
+        // Start of the Phase 2 develop panels; for now it shows the
+        // selected file's metadata: the file-system block, plus camera and
+        // GPS sections when the decoded RAW is the selected file.
+        let embedded_rating = self
+            .current_image_metadata()
+            .and_then(|metadata| metadata.rating);
+        let mut sidecar_result = SidecarUiResult::default();
+        egui::Panel::right("sidebar-right")
+            .default_size(SIDEBAR_DEFAULT_WIDTH)
+            .min_size(SIDEBAR_MIN_WIDTH)
+            .resizable(true)
+            .show(root_ui, |ui| {
+                file_info::show(
+                    ui,
+                    &self.file_info,
+                    self.current_image_metadata(),
+                    self.current_raw_metadata(),
+                );
+                let selected_image_path = self.file_info.as_ref().map(|info| info.path.clone());
+                if let Some(path) = selected_image_path {
+                    if loader::is_importable_image(&path) {
+                        sidecar_result = self.show_sidecar_controls(ui, &path, embedded_rating);
+                    }
+                }
+            });
+        self.handle_sidecar_ui_result(sidecar_result);
+
+        let mut open_from_library = None;
+        egui::CentralPanel::default().show(root_ui, |ui| {
+            open_from_library = self.main_area(ui);
+        });
+        if let Some(path) = open_from_library {
+            self.open_file(path);
+        }
+
+        if self.settings_open {
+            settings::show(root_ui.ctx(), &mut self.settings_open);
+        }
+
+        let mut close_import = false;
+        if let Some(dialog) = self.import.as_mut() {
+            close_import = import_dialog::show(root_ui.ctx(), dialog);
+            self.preferences.import_mode = dialog.mode();
+        }
+        if close_import {
+            self.import = None;
+        }
+
+        self.persist_preferences();
+
+        if matches!(self.state.status(), LoadStatus::Loading { .. })
+            || self.library.is_loading()
+            || self.import.is_some()
+        {
+            // Pending decodes and dialog-driven updates (thumbnails,
+            // import progress) need the loop to keep running.
+            root_ui.ctx().request_repaint();
+        }
+    }
+}
+
+impl LowLabApp {
+    fn persist_preferences(&mut self) {
+        let (include_subfolders, separate_by_folder, show_only_images, library_sort) =
+            self.library.persistent_settings();
+        let preferences = AppPreferences {
+            library_roots: self.sidebar.roots().to_vec(),
+            folders_only: self.sidebar.folders_only(),
+            include_subfolders,
+            separate_by_folder,
+            show_only_images,
+            import_mode: self.preferences.import_mode,
+            library_sort,
+        };
+        if preferences != self.preferences {
+            self.preferences = preferences.clone();
+            if let Some(worker) = self.settings_worker.as_ref() {
+                worker.save(preferences);
+            } else if self.settings_error.is_none() {
+                self.settings_error = Some("Settings database is unavailable".to_string());
+                self.footer_message = self.settings_error.clone();
+            }
+        }
+    }
+
+    fn current_image_metadata(&self) -> Option<&ImageMetadata> {
+        let info = self.file_info.as_ref()?;
+        let current = self.state.current()?;
+        let metadata = match &current.content {
+            LoadedContent::Raw { loaded, .. } => {
+                (loaded.path == info.path).then_some(&loaded.metadata.image)
+            }
+            LoadedContent::Display(image) => (image.path == info.path).then_some(&image.metadata),
+        }?;
+        metadata.has_displayable_info().then_some(metadata)
+    }
+
+    fn current_raw_metadata(&self) -> Option<&RawMetadata> {
+        let info = self.file_info.as_ref()?;
+        let current = self.state.current()?;
+        match &current.content {
+            LoadedContent::Raw { loaded, .. } if loaded.path == info.path => Some(&loaded.metadata),
+            _ => None,
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        self.file_info = FileInfo::from_path(&path);
+        self.sidebar.select_file(path.clone());
+        self.library.select_file();
+        self.load_sidecar(&path);
+        self.state.open_file(path);
+    }
+
+    fn load_sidecar(&mut self, path: &Path) {
+        self.sidecar_generation = self.sidecar_generation.wrapping_add(1);
+        if !loader::is_importable_image(path) {
+            self.active_sidecar = None;
+            return;
+        }
+        let generation = self.sidecar_generation;
+        self.active_sidecar = Some(ActiveSidecar {
+            path: path.to_path_buf(),
+            generation,
+            state: ActiveSidecarState::Loading,
+        });
+        if let Some(worker) = self.sidecar_worker.as_ref() {
+            worker.load(path.to_path_buf(), generation);
+        } else {
+            self.active_sidecar = Some(ActiveSidecar {
+                path: path.to_path_buf(),
+                generation,
+                state: ActiveSidecarState::Failed("Sidecar worker unavailable".to_string()),
+            });
+        }
+    }
+
+    fn poll_sidecars(&mut self, ctx: &egui::Context) {
+        let Some(worker) = self.sidecar_worker.as_ref() else {
+            return;
+        };
+        for update in worker.drain_updates() {
+            match update {
+                SidecarUpdate::Loaded {
+                    image,
+                    generation,
+                    result,
+                } => {
+                    let Some(active) = self.active_sidecar.as_mut() else {
+                        continue;
+                    };
+                    if active.generation != generation || active.path != image {
+                        continue;
+                    }
+                    match result {
+                        Ok((sidecar, exists)) => {
+                            self.library
+                                .apply_sidecar_rating(&image, sidecar.metadata.rating_override);
+                            let adjustments = sidecar
+                                .active_edit()
+                                .map(|edit| edit.adjustments.clone())
+                                .unwrap_or_default();
+                            active.state = ActiveSidecarState::Ready {
+                                sidecar,
+                                exists,
+                                save_error: None,
+                            };
+                            if !self.state.request_matches(&image, &adjustments) {
+                                self.state.open_file_with_adjustments(image, adjustments);
+                            }
+                        }
+                        Err(error) => active.state = ActiveSidecarState::Failed(error),
+                    }
+                    ctx.request_repaint();
+                }
+                SidecarUpdate::Saved { image, result } => {
+                    let Some(active) = self.active_sidecar.as_mut() else {
+                        continue;
+                    };
+                    if active.path != image {
+                        continue;
+                    }
+                    if let ActiveSidecarState::Ready {
+                        exists, save_error, ..
+                    } = &mut active.state
+                    {
+                        match result {
+                            Ok(()) => {
+                                *exists = true;
+                                *save_error = None;
+                            }
+                            Err(error) => {
+                                *save_error = Some(error.clone());
+                                self.footer_message =
+                                    Some(format!("Sidecar was not saved: {error}"));
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    fn show_sidecar_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        embedded_rating: Option<u8>,
+    ) -> SidecarUiResult {
+        let Some(active) = self
+            .active_sidecar
+            .as_mut()
+            .filter(|active| active.path == path)
+        else {
+            return sidecar_controls::show(ui, None, true, None, embedded_rating);
+        };
+        match &mut active.state {
+            ActiveSidecarState::Loading => {
+                sidecar_controls::show(ui, None, true, None, embedded_rating)
+            }
+            ActiveSidecarState::Failed(error) => {
+                sidecar_controls::show(ui, None, false, Some(error), embedded_rating)
+            }
+            ActiveSidecarState::Ready {
+                sidecar,
+                save_error,
+                ..
+            } => {
+                if let Some(error) = save_error.as_deref() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, format!("Save failed: {error}"));
+                }
+                sidecar_controls::show(ui, Some(sidecar), false, None, embedded_rating)
+            }
+        }
+    }
+
+    fn handle_sidecar_ui_result(&mut self, result: SidecarUiResult) {
+        if !result.changed {
+            return;
+        }
+        let Some(active) = self.active_sidecar.as_ref() else {
+            return;
+        };
+        let ActiveSidecarState::Ready { sidecar, .. } = &active.state else {
+            return;
+        };
+        let path = active.path.clone();
+        let sidecar = sidecar.clone();
+        self.library
+            .apply_sidecar_rating(&path, sidecar.metadata.rating_override);
+        if let Some(worker) = self.sidecar_worker.as_ref() {
+            worker.save(path.clone(), sidecar);
+        }
+    }
+
+    fn dispatch_initial_file(&mut self) {
+        if let Some(path) = self.initial_file.take() {
+            self.open_file(path);
+        }
+    }
+
+    fn upload_texture_if_needed(&mut self, ctx: &egui::Context) {
+        if self.state.content_generation() == self.uploaded_generation {
+            return;
+        }
+        let Some(current) = self.state.current() else {
+            self.texture = None;
+            self.uploaded_generation = self.state.content_generation();
+            return;
+        };
+
+        let (preview_rgb, preview_size) = current.preview_bytes();
+        let color_image = egui::ColorImage::from_rgb(preview_size, preview_rgb);
+        match self.texture.as_mut() {
+            Some(handle) => handle.set(color_image, egui::TextureOptions::LINEAR),
+            None => {
+                self.texture = Some(ctx.load_texture(
+                    "lowlab-preview",
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+        self.uploaded_generation = self.state.content_generation();
+    }
+
+    /// Main content: the info line, then the viewport.
+    fn main_area(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+        if self.library.show_grid() {
+            let opened = self
+                .library
+                .show(ui, self.sidebar.selected_file().map(PathBuf::as_path));
+            self.library.show_cull_dialog(ui.ctx());
+            return opened;
+        }
+        self.info_line(ui);
+        ui.separator();
+        self.image_view(ui);
+        None
+    }
+
+    fn info_line(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            match self.state.status() {
+                LoadStatus::Idle => match self.state.current() {
+                    Some(current) => match &current.content {
+                        LoadedContent::Raw {
+                            loaded,
+                            preview_size,
+                            ..
+                        } => {
+                            let metadata = &loaded.metadata;
+                            ui.label(file_label(&loaded.path));
+                            ui.separator();
+                            ui.label(format!(
+                                "{} {}",
+                                metadata.image.make, metadata.image.model
+                            ));
+                            ui.separator();
+                            ui.label(format!(
+                                "{}x{}",
+                                metadata.sensor_width, metadata.sensor_height
+                            ));
+                            ui.label(format!(
+                                "(preview {}x{})",
+                                preview_size[0], preview_size[1]
+                            ));
+                            ui.separator();
+                            ui.label(format!(
+                                "decoded in {:.1}s",
+                                current.decode_time.as_secs_f32()
+                            ));
+                        }
+                        LoadedContent::Display(image) => {
+                            ui.label(file_label(&image.path));
+                            ui.separator();
+                            ui.label(image.format);
+                            ui.separator();
+                            ui.label(format!("{}x{}", image.width, image.height));
+                            ui.separator();
+                            ui.label(format!(
+                                "decoded in {:.1}s",
+                                current.decode_time.as_secs_f32()
+                            ));
+                        }
+                    },
+                    None => {
+                        ui.label("LowLab — open a file via the Folders panel or start with: lowlab <file>");
+                    }
+                },
+                LoadStatus::Loading { path } => {
+                    ui.spinner();
+                    ui.label(format!("decoding {}…", path.display()));
+                }
+                LoadStatus::Failed { path, message } => {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        format!("could not open {}: {}", path.display(), message),
+                    );
+                }
+            }
+        });
+    }
+
+    fn image_view(&mut self, ui: &mut egui::Ui) {
+        let preview_size = self
+            .state
+            .current()
+            .map(|current| current.preview_bytes().1);
+
+        match (preview_size, self.texture.as_ref()) {
+            (Some(size), Some(texture)) => {
+                self.viewport.show(ui, texture.id(), size);
+            }
+            _ => {
+                let hint = match self.state.status() {
+                    LoadStatus::Loading { .. } => "decoding…",
+                    LoadStatus::Failed { .. } => "load failed — see the info line above",
+                    LoadStatus::Idle => {
+                        "open a file via the Folders panel or start with: lowlab <file>"
+                    }
+                };
+                let rect = ui.max_rect();
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    hint,
+                    egui::FontId::proportional(24.0),
+                    ui.visuals().weak_text_color(),
+                );
+            }
+        }
+    }
+}
+
+/// File name for the info line; the full path when there is no name.
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Opens `path` in the user's file manager. A short blocking `status()`
+/// call (the opener exits immediately after handing over) — cheaper than
+/// leaking a child per click. Errors are logged, never fatal.
+fn open_in_file_manager(path: &Path) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    match std::process::Command::new(opener).arg(path).status() {
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("[lowlab] could not open {}: {error}", path.display());
+        }
+    }
+}

@@ -1,0 +1,393 @@
+# LowLab Decision Log
+
+Decisions below originate from the user-provided AGENTS.md (2026-08-26) and are recorded as accepted. AGENTS.md is authoritative for the coding agent; any future decision contradicting it must be flagged to the user first.
+
+---
+
+## Technology stack: Rust + egui + LibRaw bindings
+
+**Date:** 2026-08-26
+**Status:** Accepted (source: AGENTS.md)
+
+### Context
+
+LowLab needs a language, GUI framework, and RAW decoding library.
+
+### Decision
+
+Rust as the language, egui as the GUI framework, LibRaw (via Rust bindings; AGENTS.md names `libraw-rs`) for camera RAW decoding.
+
+### Rationale
+
+Rust gives memory safety and performance for image processing; egui is lightweight, immediate-mode, and fits the "small and maintainable" goal; LibRaw is the mature standard for RAW decoding across camera formats.
+
+### Alternatives considered
+
+Other GUI toolkits (GTK, Qt, Iced), other RAW loaders (rawloader, dcraw-based tooling).
+
+### Consequences
+
+- The exact bindings crate must be verified for existence, maintenance status, and static-linking support before implementation starts (see ROADMAP spike). If `libraw-rs` is not viable, the decoding-crate decision must be revisited — this would contradict AGENTS.md and must be escalated to the user.
+- egui constraints (immediate mode, texture handles) shape the rendering architecture.
+
+---
+
+## Platform and distribution: Linux-first, self-contained
+
+**Date:** 2026-08-26
+**Status:** Accepted (source: AGENTS.md)
+
+### Context
+
+Where LowLab runs and how it is distributed.
+
+### Decision
+
+Linux-first. Prefer static linking, avoid runtime dependencies, distribute as standalone binary or AppImage. Users must not need to install LibRaw manually.
+
+### Rationale
+
+Simplicity of distribution; matches the target audience and the small-codebase goal.
+
+### Alternatives considered
+
+Cross-platform from day one; dynamic linking against system LibRaw.
+
+### Consequences
+
+- Build toolchain must support static linking of LibRaw (verify early).
+- Packaging must not drive architectural decisions.
+
+---
+
+## Architecture: ui / core / pipeline separation with worker concurrency
+
+**Date:** 2026-08-26
+**Status:** Accepted (source: AGENTS.md)
+
+### Context
+
+How the codebase is organized and how heavy processing coexists with a responsive UI.
+
+### Decision
+
+Three-way separation: `/src/ui/` (egui presentation), `/src/core/` (state, orchestration, workers), `/src/pipeline/` (non-destructive processing). Background worker threads do all heavy work; message passing with "latest adjustment state wins"; egui update loop never blocks; large buffers never behind locks.
+
+### Rationale
+
+Keeps the UI responsive, keeps business logic testable outside egui, keeps the codebase maintainable.
+
+### Alternatives considered
+
+Synchronous processing in the UI loop; shared mutable state with locks on image buffers.
+
+### Consequences
+
+- All processing requests need a latest-wins dispatch mechanism (e.g., channel with replacement semantics).
+- Pipeline must be designed as independently testable stages.
+
+---
+
+## Editing model: fully non-destructive pipeline in f32 linear RGB
+
+**Date:** 2026-08-26
+**Status:** Accepted (source: AGENTS.md)
+
+### Context
+
+How edits are represented and at what precision.
+
+### Decision
+
+Original RAW data stays immutable; adjustments are pipeline operations. Working buffers are f32 linear RGB (or u16 high-bit-depth). 8-bit conversion only at the final step for egui preview or export. Color space transitions are explicit: Camera RAW RGB → Linear RGB → Working Color Space → sRGB display output.
+
+### Rationale
+
+High image quality is a core goal; early 8-bit conversion destroys precision.
+
+### Alternatives considered
+
+Processing in u8/8-bit display space; implicit color management.
+
+### Consequences
+
+- Every pipeline stage must declare its color space in/out.
+- Previews are derived artifacts, never processing inputs.
+
+---
+
+## Persistence: one sidecar per RAW file, multiple edits inside
+
+**Date:** 2026-08-26
+**Status:** Accepted (source: AGENTS.md)
+
+### Context
+
+How edits are stored without touching original RAW files.
+
+### Decision
+
+One sidecar file per source RAW (e.g., `image.NEF.lowlab`), containing all edits for that file. Sidecars store only parameters/geometry/mask definitions — never rendered pixels. Multiple independent edits ("virtual copies") per file, each with a stable UUID/slug identity. TOML via serde with a mandatory schema version field; global metadata separated from per-edit state. Debounced async auto-save.
+
+### Rationale
+
+Non-destructive storage, small file footprint, forward compatibility via versioned schema.
+
+### Alternatives considered
+
+Database/catalog storage; one sidecar per edit; JSON/YAML formats.
+
+### Consequences
+
+- Sidecar schema must be designed before or alongside the MVP editing features.
+- Active edit referenced by stable id, never by index.
+
+---
+
+## Local adjustments: mask-centric, not layer-centric
+
+**Date:** 2026-08-26
+**Status:** Accepted (source: AGENTS.md; masking itself is a future phase)
+
+### Context
+
+How local adjustments will eventually work.
+
+### Decision
+
+Masks are f32 spatial weight maps in [0.0, 1.0], non-destructive, generated at preview resolution for interaction and full resolution for export. Pipeline consumes abstract mask weights, agnostic to mask source (brush, gradient, luminance, color range, AI). No layer stacks or blend-mode graphs.
+
+### Rationale
+
+Local adjustments without Photoshop-style complexity.
+
+### Alternatives considered
+
+Full layer/compositing model.
+
+### Consequences
+
+- Pipeline operations should be designed from the start to accept optional mask weights (or the interface should anticipate it) to avoid painful retrofits.
+- Masking itself is explicitly future work, not MVP.
+
+---
+
+## MVP scope confirmed
+
+**Date:** 2026-08-26
+**Status:** Accepted (user-confirmed)
+
+### Context
+
+The MVP boundary needed to be defined before implementation.
+
+### Decision
+
+MVP = folder browsing + RAW viewing + exactly nine adjustments (exposure, white balance, contrast, saturation, vibrance, highlights, shadows, whites, blacks) + presets (built-in and user-created) + sidecar auto-save (multi-edit schema-ready, single-edit frontend) + JPEG export (full-res, sRGB, quality slider). Masking and multiple-edits UI are excluded from the MVP but prepared for in backend/schema. See MVP.md.
+
+### Rationale
+
+User answers to the scope questions (2026-08-26). Nine adjustments cover the essential tonal/color toolkit; everything else defers without blocking the core loop.
+
+### Alternatives considered
+
+Including masking or multi-edit UI in the MVP (rejected: both are larger features; backend readiness satisfies the "no future refactor" requirement instead).
+
+### Consequences
+
+- Any new feature request against the MVP is now a scope change and must go through this log.
+- Crop/rotate is NOT in the confirmed MVP list; deferred to early post-MVP (Phase 5.5).
+
+---
+
+## Crop/rotate deferred to early post-MVP
+
+**Date:** 2026-08-26
+**Status:** Accepted (user-confirmed)
+
+### Context
+
+Crop/rotate was not in the user's MVP adjustment list, but AGENTS.md mentions crop settings as example per-edit state.
+
+### Decision
+
+Crop/rotate is excluded from the MVP but will be built immediately after the MVP is complete (Phase 5.5 in ROADMAP.md).
+
+### Rationale
+
+User confirmed it's not MVP-essential but should follow quickly.
+
+### Consequences
+
+- Sidecar schema v1 should reserve crop/rotate parameters (or be designed to accommodate them without migration).
+- Pipeline stages should be designed to accept spatial transforms (or anticipate them) to avoid painful retrofits.
+
+---
+
+## Preset model: layered adjustments, neutral sliders, frozen preset snapshot
+
+**Date:** 2026-08-26
+**Status:** Accepted (user requirement + derived design)
+
+### Context
+
+User requirement: applying a preset must not change slider positions; sliders remain neutral so the user can correct the preset.
+
+### Decision
+
+- Adjustment state has two layers: preset base parameters and user slider corrections.
+- Effective value per parameter = neutral value + preset offset + user slider offset.
+- UI displays only the user correction layer; the image reflects the effective value.
+- Sidecar stores a frozen copy of the applied preset's parameters (plus preset id/name for display), never just a reference to a mutable preset definition.
+- "Create preset" snapshots the current effective state as the new preset's parameters.
+
+### Rationale
+
+Frozen snapshots keep old edits rendering identically even if built-in or user presets change between app versions. Additive composition keeps the model simple, deterministic, and unit-testable, and matches the "sliders correct the preset" intent.
+
+### Alternatives considered
+
+- Presets write directly into slider values (rejected: contradicts user requirement).
+- Storing only a preset reference in the sidecar (rejected: edits would silently change when preset definitions change).
+
+### Consequences
+
+- Pipeline consumes effective (composed) parameters; composition is a small, testable core module.
+- Switching presets keeps user corrections (confirmed 2026-08-26).
+
+---
+
+## RAW bindings crate: rsraw adopted
+
+**Date:** 2026-08-26
+**Status:** Accepted (user-approved 2026-08-26; supersedes AGENTS.md literal wording, which was updated accordingly)
+
+### Context
+
+AGENTS.md names `libraw-rs` as the core crate and simultaneously requires: verify crate capabilities, prefer mature/actively maintained crates, static linking, no user-installed LibRaw.
+
+### Findings (crates.io, 2026-08-26)
+
+- `libraw-rs` v0.0.4: exists, but last published 2021-02, self-described "work in progress", ~200 lines, wraps LibRaw 0.20.1 (outdated). Dormant.
+- `rsraw`/`rsraw-sys` v0.1.1: updated 2026-03; comprehensive LibRaw wrapper; **compiles LibRaw from source (submodule) and links it statically**; 400+ camera models; demosaicing, white balance, metadata, thumbnail extraction (useful for folder browsing); needs cmake + C++ compiler at build time only.
+- `rawler` (dnglab, pure Rust, very active): confirmed via docs.rs — it delivers RAW sensor data + metadata only; demosaicing is left to the consumer (its own doc example hand-rolls a crude demosaic). Pre-1.0 (0.7.x), API still moving. License is LGPL-2.1, which adds compliance constraints for a statically linked self-contained binary. Fallback only; not the right time for MVP.
+
+### Decision
+
+Adopt `rsraw` (with `rsraw-sys` for lower-level access where needed) as the bindings crate, approved by the user ("a solid choice to build on"). LibRaw remains the decoding engine; it is compiled from source and linked statically via the crate. Final confirmation comes from the Phase 0 spike: static link check, decode a real RAW, thumbnail extraction, u16/f32 handoff, WB/color-matrix control point.
+
+### Alternatives considered
+
+- Stay on `libraw-rs` (AGENTS.md literal): rejected — dormant since 2021, unclear static/vendored build story, conflicts with AGENTS.md's own dependency policy.
+- `rawler`: pure-Rust fallback if the LibRaw-based options fail the spike.
+
+### Consequences
+
+- AGENTS.md updated to name `rsraw` (keeping the file authoritative for the coding agent).
+- Spike must confirm: static linking works, no runtime deps, acceptable decode speed, u16/f32 handoff into our pipeline, control over WB/color-matrix stage.
+- Build-time requirements: cmake + C++ compiler (dev machines / CI only, never the end user).
+
+---
+
+## Full-spectrum support: channel-level WB control, swappable color matrices
+
+**Date:** 2026-08-26
+**Status:** Accepted (design constraint, no MVP scope change)
+
+### Context
+
+User goal: give full-spectrum camera users a great experience. Full-spectrum cameras decode normally, but standard camera color matrices (which assume the original IR-cut filter) produce wrong colors.
+
+### Decision
+
+- White balance is built on **channel-level multipliers**, never locked to preset WB values.
+- Camera→working color matrices are **swappable/configurable**, never hardcoded assumptions.
+- MVP WB UI shape is decided in Phase 2; no new MVP features added.
+
+### Rationale
+
+Full-spectrum support is primarily a color-pipeline design issue, not a decoder issue. By keeping WB and matrix control flexible, we enable full-spectrum users to correct color without adding new features.
+
+### Consequences
+
+- Pipeline's WB stage must accept arbitrary channel multipliers (not just kelvin/tint presets).
+- Color matrix application must be a configurable stage, not baked into the decoder output.
+- Future candidates (post-MVP): custom WB picker (sample neutral from image), custom camera profiles. These are tracked as design constraints, not MVP features.
+
+---
+
+## Phase 0 spike results & RAW integration point
+
+**Date:** 2026-08-26
+**Status:** Accepted (spike verified empirically on Nikon Z 8 NEF 45MP and Sony A7RM4 ARW 60MP)
+
+### Context
+
+The rsraw/LibRaw foundation had to be proven before implementation: decode, thumbnails, WB/matrix control (full-spectrum), static linking, performance, license.
+
+### Verified results (all gates passed)
+
+| Gate | Result |
+|---|---|
+| Decode + metadata | open+metadata ~1ms; full decode (unpack) 0.5–1.4s |
+| Embedded thumbnails | 0.2–5ms; up to full-size JPEG previews → folder-browser strategy validated |
+| Raw sensor access | Bayer data reachable after unpack, pre-WB/pre-demosaic |
+| Channel-level WB | `params.user_mul` applies as channel multipliers (auto/camera WB off) — full-spectrum requirement met |
+| Color matrix control | `color.rgb_cam` override works where a matrix exists; `output_color=0` + linear gamma (`gamm=[1,1]`) + `no_auto_bright=1` yields camera-linear RGB on both test cameras |
+| Static linking | Achieved: final binary links only glibc (libc/libm/ld); LibRaw + C++ runtime embedded; 1.8MB release binary runs clean |
+| Performance | Full-res 16-bit process: 5–7s, 274–366MB buffer (export path). Half-size: 1.1–1.8s (too slow for live sliders) |
+
+### Key finding
+
+LibRaw's built-in camera-matrix tables are INCOMPLETE: Nikon Z 8 has no matrix in LibRaw 0.21.3 (rgb_cam left at identity). Therefore LowLab must NOT rely on LibRaw for color conversion. This empirically confirms the AGENTS.md explicit-color-pipeline rule.
+
+### Decision (integration point)
+
+LowLab consumes **camera-linear RGB** from LibRaw (`output_color=0`, `gamm=[1,1]`, `no_auto_bright=1`) and owns all color processing (WB multipliers, camera→working matrix, tone mapping) in `/src/pipeline/`. Camera WB multipliers for "as-shot" rendering are read from LibRaw metadata (`cam_mul`) and applied by us, not by LibRaw.
+
+### Additional findings
+
+- rsraw-sys compiles LibRaw 0.21.3 from source via the `cc` crate — **cmake is NOT required** (README is wrong); build needs a C++ compiler and libclang (for bindgen). The crates.io package includes the LibRaw sources (verified `include` list).
+- Zero-non-glibc linking required a small build.rs change in rsraw-sys: suppress cc's automatic dynamic `-lstdc++` (`cpp_link_stdlib(None)`), emit a `cargo:rustc-link-search=native=<gcc-lib-dir>` (queried via `-print-file-name=libstdc++.a`), and link static `stdc++`/`gcc_eh`/`gcc` after `libraw` (link order matters). → Requires upstream PR, fork, or vendoring; decision deferred to Phase 1.
+- Sandbox-only workaround used here: skip bindgen via the crate's checked-in bindings (no libclang available). Real dev machines just install `libclang-dev`.
+- License: LibRaw is dual-licensed **LGPL-2.1 / CDDL-1.0**. Both are well-trodden for bundled photo apps; CDDL (file-level copyleft) is the common choice for proprietary static distribution, LGPL static linking requires relinking provisions. **Flag for legal review before public release.**
+
+### Consequences / follow-ups
+
+- Phase 1 decides how the rsraw-sys build.rs patch is carried (upstream PR vs. fork vs. vendored copy in our workspace).
+- Phase 2 must solve interactive preview speed: half-size is still 1–2s; viewport-resolution rendering strategy is an open design item.
+- Export path runs the full-res 5–7s process on a background worker with prompt buffer release (274–366MB per image).
+
+---
+
+## rsraw-sys patch carrying: vendored
+
+**Date:** 2026-08-27
+**Status:** Accepted
+
+### Context
+
+Phase 0 spike required a small build.rs patch to rsraw-sys to achieve glibc-only static linking. The patch needed to be carried forward into the actual project.
+
+### Decision
+
+Vendor rsraw-sys (and rsraw) into `code/vendor/` with the static-linking patch applied. The repo's `.cargo/config.toml` sets `RSRAW_SYS_CHECKED_IN_BINDINGS=1` so builds work without libclang (the checked-in bindings are generated from the bundled LibRaw headers and are target-independent).
+
+### Rationale
+
+- **Fork/PR not actionable from this environment** (no GitHub access, no `gh` CLI).
+- **Vendoring is immediately executable**, self-contained (matches LowLab's own philosophy), and the cost is minimal (2.3MB total including LibRaw 0.21.3 sources).
+- The patch is small, well-documented in `vendor/VENDORING.md`, and easy to re-apply when upgrading.
+
+### Alternatives considered
+
+- **Upstream PR**: cleanest long-term, but requires GitHub access and depends on maintainer responsiveness (last release March 2026). Will be submitted as a courtesy when GitHub access is available; if merged, vendoring can be dropped.
+- **Fork + git dependency**: full control, easy to revert if PR merges. Also requires a GitHub host — not executable here.
+
+### Consequences
+
+- `code/Cargo.toml` uses path dependencies: `rsraw = { path = "vendor/rsraw" }`.
+- `vendor/rsraw/Cargo.toml` patched to use `rsraw-sys = { path = "../rsraw-sys" }`.
+- `vendor/rsraw-sys/build.rs` carries two patches: (1) static C++ runtime linking with gcc-lib-dir search path, (2) env-var switch to use checked-in bindings.
+- Build prerequisites: g++ required; libclang-dev optional (repo defaults to checked-in bindings).
+- When rsraw releases a new version with the patch merged, delete `vendor/` and depend on crates.io.

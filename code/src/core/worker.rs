@@ -1,28 +1,37 @@
-//! Background decode worker.
+//! Background decode & render worker.
 //!
 //! Concurrency model (AGENTS.md "Concurrency & State"):
 //!
-//! - All heavy work (file I/O, RAW decoding, preview rendering) runs on the
-//!   worker thread; the egui update loop only sends requests and drains
-//!   responses non-blockingly, so it never blocks.
+//! - All heavy work (file I/O, RAW decoding, linear downscaling, adjustment
+//!   pipeline, sRGB encoding) runs on the worker thread; the egui update loop
+//!   only sends requests and drains responses non-blockingly.
 //! - Communication is message passing with ownership transfer — image
-//!   buffers move through channels and are never behind locks.
+//!   buffers move through channels or stay privately owned by the worker,
+//!   never behind locks.
+//! - Decode once, render many: on `OpenFile`, the worker decodes the RAW once,
+//!   downscales the camera-linear buffer to `<=2048 px` long edge, drops the
+//!   larger half-size buffer, and keeps the immutable preview base + a reused
+//!   `Vec<f32>` scratch buffer for fast `RenderAdjustments` slider updates.
 //! - Latest-wins: when requests pile up while the worker is busy, superseded
-//!   requests are dropped before any work is spent on them.
-//! - Every request carries a generation id; the UI additionally discards
-//!   stale responses whose generation no longer matches the newest request.
+//!   requests are dropped (and same-path `RenderAdjustments` fold directly
+//!   into a pending `OpenFile`) before work is spent on them.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::core::loader::{self, LoadedContent};
+use crate::core::loader::{self, LoadedContent, RawMetadata};
 use crate::core::sidecar::AdjustmentState;
-use crate::pipeline;
+use crate::pipeline::{self, LinearRgbImage};
 
 pub enum WorkerRequest {
     OpenFile {
+        generation: u64,
+        path: PathBuf,
+        adjustment_state: AdjustmentState,
+    },
+    RenderAdjustments {
         generation: u64,
         path: PathBuf,
         adjustment_state: AdjustmentState,
@@ -37,10 +46,42 @@ pub enum WorkerResponse {
         adjustment_state: AdjustmentState,
         content: Box<LoadedContent>,
     },
+    Rendered {
+        generation: u64,
+        path: PathBuf,
+        render_time: Duration,
+        adjustment_state: AdjustmentState,
+        preview_rgb: Vec<u8>,
+        preview_size: [usize; 2],
+    },
     Failed {
         generation: u64,
         path: PathBuf,
         message: String,
+    },
+}
+
+/// Worker-private cache of the currently active RAW image.
+struct CachedRaw {
+    path: PathBuf,
+    metadata: RawMetadata,
+    /// Immutable downscaled camera-linear RGB (<=2048 px long edge).
+    preview_base: LinearRgbImage,
+    /// Reused across slider renders to avoid per-drag heap churn.
+    scratch: Vec<f32>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PendingWork {
+    Open {
+        generation: u64,
+        path: PathBuf,
+        adjustment_state: AdjustmentState,
+    },
+    Render {
+        generation: u64,
+        path: PathBuf,
+        adjustment_state: AdjustmentState,
     },
 }
 
@@ -99,53 +140,119 @@ impl Drop for WorkerHandle {
 }
 
 fn worker_loop(requests: mpsc::Receiver<WorkerRequest>, responses: mpsc::Sender<WorkerResponse>) {
+    let mut cached_raw: Option<CachedRaw> = None;
+
     while let Ok(request) = requests.recv() {
-        match request {
+        let initial = match request {
             WorkerRequest::Shutdown => return,
             WorkerRequest::OpenFile {
                 generation,
                 path,
                 adjustment_state,
-            } => {
-                // Latest-wins: absorb requests that queued up while busy and
-                // only work on the newest one.
-                match drain_to_latest(&requests, generation, path, adjustment_state) {
-                    Some((generation, path, adjustment_state)) => {
-                        process_open_file(&responses, generation, &path, adjustment_state);
-                    }
-                    None => return, // Shutdown superseded the pending work
-                }
+            } => PendingWork::Open {
+                generation,
+                path,
+                adjustment_state,
+            },
+            WorkerRequest::RenderAdjustments {
+                generation,
+                path,
+                adjustment_state,
+            } => PendingWork::Render {
+                generation,
+                path,
+                adjustment_state,
+            },
+        };
+
+        // Latest-wins: absorb requests that queued up while busy and only
+        // execute the newest effective operation.
+        match drain_to_latest(&requests, initial) {
+            Some(PendingWork::Open {
+                generation,
+                path,
+                adjustment_state,
+            }) => {
+                process_open_file(
+                    &mut cached_raw,
+                    &responses,
+                    generation,
+                    &path,
+                    adjustment_state,
+                );
             }
+            Some(PendingWork::Render {
+                generation,
+                path,
+                adjustment_state,
+            }) => {
+                process_render_adjustments(
+                    &mut cached_raw,
+                    &responses,
+                    generation,
+                    &path,
+                    adjustment_state,
+                );
+            }
+            None => return, // Shutdown superseded the pending work
         }
     }
 }
 
-/// Consumes queued requests, keeping only the newest. Returns `None` if a
-/// Shutdown request was among them.
+/// Consumes queued requests, keeping only the newest effective work item.
+/// Returns `None` if a Shutdown request was among them.
 fn drain_to_latest(
     requests: &mpsc::Receiver<WorkerRequest>,
-    mut generation: u64,
-    mut path: PathBuf,
-    mut adjustment_state: AdjustmentState,
-) -> Option<(u64, PathBuf, AdjustmentState)> {
+    mut pending: PendingWork,
+) -> Option<PendingWork> {
     while let Ok(next) = requests.try_recv() {
         match next {
-            WorkerRequest::OpenFile {
-                generation: newer_generation,
-                path: newer_path,
-                adjustment_state: newer_adjustment_state,
-            } => {
-                generation = newer_generation;
-                path = newer_path;
-                adjustment_state = newer_adjustment_state;
-            }
             WorkerRequest::Shutdown => return None,
+            WorkerRequest::OpenFile {
+                generation,
+                path,
+                adjustment_state,
+            } => {
+                pending = PendingWork::Open {
+                    generation,
+                    path,
+                    adjustment_state,
+                };
+            }
+            WorkerRequest::RenderAdjustments {
+                generation,
+                path,
+                adjustment_state,
+            } => {
+                // If an OpenFile for the same path is still queued, fold the
+                // newer adjustment state directly into it to avoid a second pass.
+                if let PendingWork::Open {
+                    path: ref open_path,
+                    ..
+                } = pending
+                {
+                    if *open_path == path {
+                        pending = PendingWork::Open {
+                            generation,
+                            path,
+                            adjustment_state,
+                        };
+                        continue;
+                    }
+                }
+                pending = PendingWork::Render {
+                    generation,
+                    path,
+                    adjustment_state,
+                };
+            }
         }
     }
-    Some((generation, path, adjustment_state))
+    Some(pending)
 }
 
 fn process_open_file(
+    cached_raw: &mut Option<CachedRaw>,
     responses: &mpsc::Sender<WorkerResponse>,
     generation: u64,
     path: &Path,
@@ -153,32 +260,50 @@ fn process_open_file(
 ) {
     let started = Instant::now();
 
-    // Preview render off the UI thread: sRGB-encoding a multi-MP buffer
-    // costs tens of ms.
-    //
-    // Color-space transition (RAW only): camera-linear RGB ->
-    // white-balanced linear (in place, ownership held here) -> sRGB
-    // display bytes. Display images arrive as final sRGB bytes.
     let result = if loader::is_raw_path(path) {
-        loader::load_preview(path).map(|mut loaded| {
-            let multipliers =
-                pipeline::normalize_white_balance_multipliers(loaded.metadata.camera_wb);
-            pipeline::apply_white_balance(&mut loaded.image, multipliers);
-            let preview_rgb = pipeline::encode_srgb_preview(&loaded.image);
-            let preview_size = [loaded.image.width, loaded.image.height];
+        loader::load_preview(path).map(|loaded| {
+            // Downscale once to working preview resolution and drop the larger
+            // half-size buffer promptly (AGENTS.md memory rules).
+            let preview_base = pipeline::downscale_linear_to_max_edge(
+                &loaded.image,
+                pipeline::PREVIEW_MAX_LONG_EDGE,
+            );
+            let metadata = loaded.metadata;
+            let loaded_path = loaded.path;
+            drop(loaded.image);
+
+            let mut scratch = Vec::with_capacity(preview_base.data.len());
+            let preview_rgb = pipeline::render_preview_into(
+                &preview_base,
+                &mut scratch,
+                metadata.camera_wb,
+                &metadata.camera_to_srgb,
+                &adjustment_state,
+            );
+            let preview_size = [preview_base.width, preview_base.height];
+
+            *cached_raw = Some(CachedRaw {
+                path: loaded_path.clone(),
+                metadata: metadata.clone(),
+                preview_base,
+                scratch,
+            });
+
             LoadedContent::Raw {
-                loaded,
+                path: loaded_path,
+                metadata,
                 preview_rgb,
                 preview_size,
             }
         })
     } else {
+        // Switching to a non-RAW display image releases any cached RAW buffer.
+        *cached_raw = None;
         loader::load_display_image(path).map(LoadedContent::Display)
     };
 
     match result {
         Ok(content) => {
-            // Send failure means the app is shutting down; nothing to report.
             let _ = responses.send(WorkerResponse::Loaded {
                 generation,
                 decode_time: started.elapsed(),
@@ -187,12 +312,47 @@ fn process_open_file(
             });
         }
         Err(error) => {
+            *cached_raw = None;
             let _ = responses.send(WorkerResponse::Failed {
                 generation,
                 path: path.to_path_buf(),
                 message: error.to_string(),
             });
         }
+    }
+}
+
+fn process_render_adjustments(
+    cached_raw: &mut Option<CachedRaw>,
+    responses: &mpsc::Sender<WorkerResponse>,
+    generation: u64,
+    path: &Path,
+    adjustment_state: AdjustmentState,
+) {
+    if let Some(cached) = cached_raw.as_mut().filter(|raw| raw.path == path) {
+        let started = Instant::now();
+        let preview_rgb = pipeline::render_preview_into(
+            &cached.preview_base,
+            &mut cached.scratch,
+            cached.metadata.camera_wb,
+            &cached.metadata.camera_to_srgb,
+            &adjustment_state,
+        );
+        let preview_size = [cached.preview_base.width, cached.preview_base.height];
+        let _ = responses.send(WorkerResponse::Rendered {
+            generation,
+            path: cached.path.clone(),
+            render_time: started.elapsed(),
+            adjustment_state,
+            preview_rgb,
+            preview_size,
+        });
+        return;
+    }
+
+    // Cache miss: only RAW files participate in the adjustment pipeline.
+    if loader::is_raw_path(path) {
+        process_open_file(cached_raw, responses, generation, path, adjustment_state);
     }
 }
 
@@ -235,7 +395,6 @@ mod tests {
             },
         );
 
-        // Wait until both responses are observable (both paths fail fast).
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut last_generation = 0u64;
         let mut last_path = PathBuf::new();
@@ -290,5 +449,73 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn drain_coalesces_render_burst_and_folds_into_same_path_open() {
+        let (tx, rx) = mpsc::channel();
+        let path = PathBuf::from("/photos/shot.NEF");
+
+        // Same-path RenderAdjustments folds into a pending OpenFile.
+        let initial = PendingWork::Open {
+            generation: 1,
+            path: path.clone(),
+            adjustment_state: AdjustmentState::default(),
+        };
+        let edited = AdjustmentState {
+            exposure_ev: 1.5,
+            contrast: 25.0,
+            ..AdjustmentState::default()
+        };
+        tx.send(WorkerRequest::RenderAdjustments {
+            generation: 2,
+            path: path.clone(),
+            adjustment_state: edited.clone(),
+        })
+        .unwrap();
+        let folded = drain_to_latest(&rx, initial);
+        assert_eq!(
+            folded,
+            Some(PendingWork::Open {
+                generation: 2,
+                path: path.clone(),
+                adjustment_state: edited.clone(),
+            })
+        );
+
+        // Rapid burst of RenderAdjustments collapses to only the newest one.
+        let burst_start = PendingWork::Render {
+            generation: 3,
+            path: path.clone(),
+            adjustment_state: AdjustmentState::default(),
+        };
+        tx.send(WorkerRequest::RenderAdjustments {
+            generation: 4,
+            path: path.clone(),
+            adjustment_state: AdjustmentState {
+                exposure_ev: 0.5,
+                ..AdjustmentState::default()
+            },
+        })
+        .unwrap();
+        let final_adj = AdjustmentState {
+            exposure_ev: 2.0,
+            saturation: 30.0,
+            ..AdjustmentState::default()
+        };
+        tx.send(WorkerRequest::RenderAdjustments {
+            generation: 5,
+            path: path.clone(),
+            adjustment_state: final_adj.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            drain_to_latest(&rx, burst_start),
+            Some(PendingWork::Render {
+                generation: 5,
+                path,
+                adjustment_state: final_adj,
+            })
+        );
     }
 }

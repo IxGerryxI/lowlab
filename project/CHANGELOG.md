@@ -1,5 +1,17 @@
 # LowLab Changelog
 
+## 2026-12-02 — Phase 2 implemented: Adjustments pipeline, worker decode/render split & Develop tab
+
+- **Phase 2 design decisions recorded** in `DECISIONS.md`: worker-owned `<=2048 px` downscaled linear preview cache with reused scratch buffer; linear Rec.709/sRGB working space with swappable `ColorMatrix` (populated from LibRaw `rgb_cam` with identity fallback); relative Temperature/Tint UI over channel-level WB multipliers.
+- **Sidecar v1 `AdjustmentState` extended** (`core/sidecar.rs`): all 9 neutral-default (`0.0`) adjustments (`exposure_ev`, `wb_temperature`, `wb_tint`, `contrast`, `saturation`, `vibrance`, `highlights`, `shadows`, `whites`, `blacks`) with finite/range validation, backward-compatible deserialization, and round-trip tests.
+- **Modular `f32` linear pipeline** (`pipeline/mask.rs`, `pipeline/downsample.rs`, `pipeline/color.rs`, `pipeline/tone.rs`, `pipeline/preview.rs`):
+  - Mask-weight-ready (`Option<MaskView>`) adjustment interfaces with linear interpolation.
+  - Linear box/area downscaling (`PREVIEW_MAX_LONG_EDGE = 2048`).
+  - Channel-level WB multipliers, swappable `ColorMatrix`, hue-preserving strictly monotonic tonal stages (Exposure, Blacks, Whites, Shadows, Highlights with HDR headroom preservation, Contrast pivoted at 18% gray), Vibrance, Saturation, and a 16384-step IEC 61966-2-1 sRGB LUT.
+- **Worker decode/render split** (`core/loader.rs`, `core/worker.rs`, `core/app_state.rs`, `core/pipeline_bridge.rs`): RAW decoded once and cached inside the worker; `RenderAdjustments` reuses a scratch buffer with latest-wins coalescing and same-path `OpenFile` folding; `PollOutcome::NewImage` vs `PreviewUpdated` updates preview textures without flashing blank or resetting viewport zoom/pan; culling previews now also apply `ColorMatrix`.
+- **`Develop` tab & adjustment UI** (`ui/develop.rs`, `ui/app.rs`, `ui/header.rs`, `ui/library.rs`): diverged `Library` and `Develop` tabs; right-sidebar 9-slider Develop panel (double-click to reset, Reset all, RAW-only notice for non-RAW display images) wired to latest-wins render dispatch and 300 ms debounced sidecar auto-save.
+- **Verification (WSL Ubuntu):** `cargo test` passed (97/97); `cargo clippy --all-targets` passed with zero warnings across all Phase 2 files.
+
 ## 2026-12-02 — Documentation sync: Library, import, culling, metadata & persistence implemented
 
 Features implemented in `code/` after Phase 1 (built ahead of Phases 2 & 3; docs synced on 2026-12-02):

@@ -29,6 +29,12 @@ these two crates.
 
 3. **`rsraw/Cargo.toml` — path dependency on the vendored `rsraw-sys`.**
 
+4. **`rsraw-sys/src/lib.rs` — suppress `suspicious_runtime_symbol_definitions` lint.**
+   Adds `unknown_lints` and `suspicious_runtime_symbol_definitions` to the
+   crate-level `#![allow(...)]` block to silence rustc 1.95+ warnings on
+   transitive libc declarations (`memcpy`, `memmove`, `memset`, `memcmp`,
+   `strlen`, `bcmp`) emitted by bindgen in `src/bindings.rs`.
+
 No changes were made to the LibRaw sources or to any Rust API surface.
 
 ## Licenses

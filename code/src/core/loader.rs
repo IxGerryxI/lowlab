@@ -37,7 +37,7 @@ use std::time::UNIX_EPOCH;
 use exif::{Reader as ExifReader, Tag, Value};
 use rsraw::{RawImage, BIT_DEPTH_16};
 
-use crate::pipeline::LinearRgbImage;
+use crate::pipeline::{ColorMatrix, LinearRgbImage};
 
 /// Camera/image metadata needed by the pipeline and the UI.
 #[derive(Debug, Clone)]
@@ -49,6 +49,10 @@ pub struct RawMetadata {
     /// As-shot white-balance channel multipliers (RGB) recorded by the
     /// camera; degenerate values are normalized by the pipeline.
     pub camera_wb: [f32; 3],
+    /// Camera-linear RGB -> working linear Rec.709/sRGB matrix extracted
+    /// from LibRaw `color.rgb_cam`, falling back to `ColorMatrix::IDENTITY`
+    /// when absent (e.g., cameras missing from LibRaw's built-in tables).
+    pub camera_to_srgb: ColorMatrix,
     // Exposure block for the right sidebar. Zero values mean "not
     // recorded by the camera" and render as "—" (see `ui::file_info`).
     pub iso_speed: u32,
@@ -119,9 +123,11 @@ pub struct DecodedImage {
 
 /// What a finished load hands to the UI, for both content kinds.
 pub enum LoadedContent {
-    /// A camera RAW plus its rendered 8-bit sRGB preview bytes.
+    /// A camera RAW's metadata plus its rendered 8-bit sRGB preview bytes.
+    /// The immutable `f32` linear preview buffer remains owned by the worker.
     Raw {
-        loaded: LoadedRaw,
+        path: PathBuf,
+        metadata: RawMetadata,
         preview_rgb: Vec<u8>,
         preview_size: [usize; 2],
     },
@@ -399,6 +405,7 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
             data.color.cam_mul[1],
             data.color.cam_mul[2],
         ],
+        camera_to_srgb: ColorMatrix::from_libraw_rgb_cam(data.color.rgb_cam),
         iso_speed: raw.iso_speed(),
         shutter: raw.shutter(),
         aperture: raw.aperture(),

@@ -12,4 +12,4 @@ pub mod sidecar_worker;
 pub mod thumb_worker;
 mod worker;
 
-pub use app_state::{AppState, LoadStatus};
+pub use app_state::{AppState, LoadStatus, PollOutcome};

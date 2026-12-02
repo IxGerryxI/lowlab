@@ -34,10 +34,17 @@ fn main() -> ExitCode {
             }
         };
 
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    wgpu_setup.instance_descriptor.backends = preferred_wgpu_backends();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
+        wgpu_options: eframe::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -63,5 +70,41 @@ fn main() -> ExitCode {
             eprintln!("[lowlab] failed to start the UI: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Selects `wgpu` backends for native Linux / WSLg:
+/// - Respects explicit `WGPU_BACKEND` environment overrides.
+/// - Probes `Backends::PRIMARY` (Vulkan on Linux) first without loading EGL;
+///   when a primary adapter is present, skips `Backends::GL` so Mesa does not
+///   emit EGL/Zink probe warnings on virtual DRI devices (e.g. WSLg).
+/// - Falls back to `Backends::PRIMARY | Backends::GL` automatically when no
+///   primary adapter is found, keeping OpenGL/EGL support intact on Vulkan-less
+///   Linux machines.
+fn preferred_wgpu_backends() -> eframe::wgpu::Backends {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    use eframe::wgpu;
+
+    if let Some(env_backends) = wgpu::Backends::from_env() {
+        return env_backends;
+    }
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let mut probe = std::pin::pin!(instance.enumerate_adapters(wgpu::Backends::PRIMARY));
+    let mut cx = Context::from_waker(Waker::noop());
+    let has_primary = matches!(
+        probe.as_mut().poll(&mut cx),
+        Poll::Ready(adapters) if !adapters.is_empty()
+    );
+
+    if has_primary {
+        wgpu::Backends::PRIMARY
+    } else {
+        wgpu::Backends::PRIMARY | wgpu::Backends::GL
     }
 }

@@ -6,8 +6,8 @@
 
 use eframe::egui;
 
-/// Which main-content mode the user selected. Both tabs render the same
-/// content for now; Library and Develop diverge in later phases.
+/// Which main-content mode the user selected: Library (thumbnail browser +
+/// file metadata) or Develop (viewport + non-destructive RAW adjustments).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainTab {
     Library,

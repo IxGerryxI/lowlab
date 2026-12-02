@@ -1,10 +1,18 @@
-//! Non-destructive image processing: buffers, color transformations, and
-//! preview rendering. Masking stages will land here in a later phase;
-//! pipeline stages are designed to accept abstract mask weight buffers
-//! without internal changes (AGENTS.md).
+//! Non-destructive image processing: buffers, color transformations,
+//! tonal/color adjustments, downscaling, and preview rendering.
+//!
+//! Pipeline stages accept abstract spatial mask weights (`MaskView`) from day
+//! one so local masking can land later without refactoring pipeline internals
+//! (AGENTS.md).
 
+mod color;
+mod downsample;
 mod image;
+mod mask;
 mod preview;
+mod tone;
 
+pub use color::ColorMatrix;
+pub use downsample::{downscale_linear_to_max_edge, PREVIEW_MAX_LONG_EDGE};
 pub use image::LinearRgbImage;
-pub use preview::{apply_white_balance, encode_srgb_preview, normalize_white_balance_multipliers};
+pub use preview::render_preview_into;

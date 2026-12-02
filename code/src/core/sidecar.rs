@@ -10,10 +10,58 @@ use uuid::Uuid;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+pub const EXPOSURE_MIN: f32 = -5.0;
+pub const EXPOSURE_MAX: f32 = 5.0;
+pub const SLIDER_MIN: f32 = -100.0;
+pub const SLIDER_MAX: f32 = 100.0;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdjustmentState {
     pub exposure_ev: f32,
+    pub wb_temperature: f32,
+    pub wb_tint: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub vibrance: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+}
+
+impl AdjustmentState {
+    pub fn is_neutral(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range("exposure_ev", self.exposure_ev, EXPOSURE_MIN, EXPOSURE_MAX)?;
+        validate_range("wb_temperature", self.wb_temperature, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("wb_tint", self.wb_tint, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("contrast", self.contrast, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("saturation", self.saturation, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("vibrance", self.vibrance, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("highlights", self.highlights, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("shadows", self.shadows, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("whites", self.whites, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("blacks", self.blacks, SLIDER_MIN, SLIDER_MAX)?;
+        Ok(())
+    }
+}
+
+fn validate_range(name: &str, value: f32, min: f32, max: f32) -> Result<(), SidecarError> {
+    if !value.is_finite() {
+        return Err(SidecarError::Invalid(format!(
+            "{name} adjustment must be finite"
+        )));
+    }
+    if !(min..=max).contains(&value) {
+        return Err(SidecarError::Invalid(format!(
+            "{name} adjustment must be between {min} and {max}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,6 +128,11 @@ impl ImageSidecar {
         self.edits
             .iter()
             .find(|edit| edit.id == self.active_edit_id)
+    }
+
+    pub fn active_edit_mut(&mut self) -> Option<&mut VirtualEdit> {
+        let active_id = self.active_edit_id;
+        self.edits.iter_mut().find(|edit| edit.id == active_id)
     }
 
     pub fn select_edit(&mut self, id: Uuid) -> Result<(), SidecarError> {
@@ -183,11 +236,7 @@ impl ImageSidecar {
                 return Err(SidecarError::Invalid("duplicate edit ID".to_string()));
             }
             valid_name(edit.name.clone())?;
-            if !edit.adjustments.exposure_ev.is_finite() {
-                return Err(SidecarError::Invalid(
-                    "exposure adjustment must be finite".to_string(),
-                ));
-            }
+            edit.adjustments.validate()?;
         }
         if !ids.contains(&self.active_edit_id) {
             return Err(SidecarError::Invalid(
@@ -435,5 +484,88 @@ mod tests {
         assert_eq!(sidecar.metadata.cull_flag, CullFlag::None);
         let text = toml::to_string_pretty(&sidecar).unwrap();
         assert!(!text.contains("cull_flag"));
+    }
+
+    #[test]
+    fn round_trips_all_nine_adjustments() {
+        let directory = temp_dir();
+        let path = directory.join("develop.NEF.lowlab");
+        let mut sidecar = ImageSidecar::new();
+        let adjustments = AdjustmentState {
+            exposure_ev: 1.25,
+            wb_temperature: -18.5,
+            wb_tint: 9.0,
+            contrast: 22.0,
+            saturation: -15.0,
+            vibrance: 35.0,
+            highlights: -40.0,
+            shadows: 28.0,
+            whites: 12.0,
+            blacks: -8.0,
+        };
+        assert!(!adjustments.is_neutral());
+        sidecar.active_edit_mut().unwrap().adjustments = adjustments.clone();
+        write_sidecar(&path, &sidecar).unwrap();
+
+        let (loaded, exists) = read_sidecar(&path).unwrap();
+        assert!(exists);
+        assert_eq!(loaded.active_edit().unwrap().adjustments, adjustments);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn loads_legacy_v1_sidecar_with_partial_adjustments() {
+        let directory = temp_dir();
+        let path = directory.join("legacy.NEF.lowlab");
+        let id = Uuid::new_v4();
+        let toml_text = format!(
+            "schema_version = 1\nactive_edit_id = \"{id}\"\n\n[[edits]]\nid = \"{id}\"\nname = \"Default\"\n\n[edits.adjustments]\nexposure_ev = 0.75\n"
+        );
+        fs::write(&path, toml_text).unwrap();
+
+        let (loaded, exists) = read_sidecar(&path).unwrap();
+        assert!(exists);
+        let adjustments = &loaded.active_edit().unwrap().adjustments;
+        assert_eq!(adjustments.exposure_ev, 0.75);
+        assert_eq!(adjustments.wb_temperature, 0.0);
+        assert_eq!(adjustments.wb_tint, 0.0);
+        assert_eq!(adjustments.contrast, 0.0);
+        assert_eq!(adjustments.saturation, 0.0);
+        assert_eq!(adjustments.vibrance, 0.0);
+        assert_eq!(adjustments.highlights, 0.0);
+        assert_eq!(adjustments.shadows, 0.0);
+        assert_eq!(adjustments.whites, 0.0);
+        assert_eq!(adjustments.blacks, 0.0);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn rejects_non_finite_and_out_of_range_adjustments() {
+        let bad_nan = AdjustmentState {
+            contrast: f32::NAN,
+            ..Default::default()
+        };
+        assert!(bad_nan.validate().is_err());
+
+        let bad_inf = AdjustmentState {
+            exposure_ev: f32::INFINITY,
+            ..Default::default()
+        };
+        assert!(bad_inf.validate().is_err());
+
+        let bad_exposure = AdjustmentState {
+            exposure_ev: 6.0,
+            ..Default::default()
+        };
+        assert!(bad_exposure.validate().is_err());
+
+        let bad_slider = AdjustmentState {
+            highlights: -120.0,
+            ..Default::default()
+        };
+        assert!(bad_slider.validate().is_err());
+
+        assert!(AdjustmentState::default().is_neutral());
+        assert!(AdjustmentState::default().validate().is_ok());
     }
 }

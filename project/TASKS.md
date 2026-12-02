@@ -6,12 +6,17 @@
 
 ## Ready
 
-- **Phase 2 — Adjustments pipeline:** nine adjustment stages on f32 linear buffers; latest-wins preview rendering; preview texture discipline. Open design item: viewport-resolution preview strategy (spike showed half-size is 1–2s, too slow for live sliders).
-- **Sidecar schema v1 completion (partially done):** core TOML v1 layout, `schema_version = 1`, global `metadata` (`rating_override`, `cull_flag`), multi-edit `VirtualEdit` collection keyed by stable UUIDs, and debounced async worker are implemented (`src/core/sidecar.rs`, `src/core/sidecar_worker.rs`). Still remaining: all 9 adjustment fields (currently only `exposure_ev`), frozen preset-parameter block, reserved mask-definition section, reserved crop/rotate parameters, and design doc (if still desired).
+- **Phase 2 — Adjustments pipeline (implemented; pending user GUI smoke test on real RAWs):**
+  - [x] Sidecar v1 `AdjustmentState`: extended to all 9 neutral-default (`0.0`) adjustments (`exposure_ev`, `wb_temperature`, `wb_tint`, `contrast`, `saturation`, `vibrance`, `highlights`, `shadows`, `whites`, `blacks`) with finite/bounds validation and round-trip tests (`src/core/sidecar.rs`).
+  - [x] Modular `f32` linear pipeline (`src/pipeline/`): `mask.rs` (`MaskView` + linear interpolation), `downsample.rs` (`<=2048 px` linear box/area filter), `color.rs` (channel-multiplier WB + swappable `ColorMatrix` + saturation + vibrance), `tone.rs` (exposure, blacks, whites, shadows, highlights, contrast), fast sRGB LUT + `render_preview_into` (`preview.rs`), and unit tests for all stages.
+  - [x] Worker decode/render split (`src/core/loader.rs`, `src/core/worker.rs`, `src/core/app_state.rs`, `src/core/pipeline_bridge.rs`): extract `camera_to_srgb` from LibRaw `rgb_cam`, cache downscaled linear preview + reused scratch buffer on worker, latest-wins `RenderAdjustments` with `OpenFile` folding, and `PollOutcome::NewImage` vs `PreviewUpdated` to preserve viewport zoom/pan.
+  - [x] `Develop` tab & right-sidebar adjustment UI (`src/ui/develop.rs`, `src/ui/app.rs`, `src/ui/header.rs`): diverged `Library` / `Develop` tabs, 9 sliders + double-click reset + Reset All, latest-wins render + 300 ms debounced sidecar auto-save, display-only notice for non-RAW files.
+  - [x] Automated verification: `cargo test` (97/97 passed) + `cargo clippy --all-targets` (0 warnings in Phase 2 code) verified in WSL Ubuntu.
+  - [ ] Manual GUI check on real RAW + non-RAW + culling dialog.
+- **Sidecar schema v1 remaining (Phase 3–4):** frozen preset-parameter block (Phase 3), reserved mask-definition section, and reserved crop/rotate parameters.
 
 ## Open design items (for their phases, not actionable yet)
 
-- **Phase 2 — interactive preview strategy:** spike showed half-size decode+process is 1.1–1.8s on 45–60MP files; live slider feedback needs viewport-resolution rendering (candidate: half-size + downscale, or reduced-size pipeline). Decide when Phase 2 starts.
 - **License review before public release:** LibRaw dual license (LGPL-2.1/CDDL-1.0); pick compliance route (CDDL is the common choice for proprietary static bundling). Not blocking development.
 
 ## Deferred until phases begin

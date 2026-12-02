@@ -42,7 +42,6 @@ pub enum LibraryAction {
 pub struct LibraryState {
     worker: Option<ThumbWorker>,
     folder: Option<PathBuf>,
-    show_grid: bool,
     generation: u64,
     status: ListingState,
     metadata_complete: bool,
@@ -83,7 +82,6 @@ impl LibraryState {
         Self {
             worker,
             folder: None,
-            show_grid: false,
             generation: 0,
             status: ListingState::NoFolder,
             metadata_complete: true,
@@ -113,7 +111,6 @@ impl LibraryState {
 
     pub fn request_folder(&mut self, folder: PathBuf) {
         self.folder = Some(folder.clone());
-        self.show_grid = true;
         self.files.clear();
         self.metadata.clear();
         self.sidecar_rating_overrides.clear();
@@ -121,10 +118,6 @@ impl LibraryState {
         self.sidecar_errors.clear();
         self.cull_dialog = None;
         self.request_listing(folder);
-    }
-
-    pub fn show_grid(&self) -> bool {
-        self.show_grid
     }
 
     pub fn is_loading(&self) -> bool {
@@ -141,10 +134,6 @@ impl LibraryState {
                 SortBy::Rating => LibrarySort::Rating,
             },
         )
-    }
-
-    pub fn select_file(&mut self) {
-        self.show_grid = false;
     }
 
     pub fn image_metadata(&self, path: &Path) -> Option<&ImageMetadata> {

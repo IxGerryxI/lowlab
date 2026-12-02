@@ -453,3 +453,82 @@ SQLite with `bundled` stays self-contained (no external runtime library), provid
 ### Consequences
 
 - Strictly limited to **global application preferences** — never used as an image catalog or per-photo metadata store. All per-image state (ratings, cull flags, virtual edits, adjustments) lives solely in per-file `.lowlab` TOML sidecars.
+
+---
+
+## Phase 2 preview strategy: worker-owned downscaled linear cache
+
+**Date:** 2026-12-02
+**Status:** Accepted (user-approved)
+
+### Context
+
+Phase 0 showed half-size decode+process takes 1.1–1.8s on 45–60 MP RAWs, and Phase 1 re-decoded the RAW on every request and sent the multi-dozen-MB `f32` buffer to the UI. Live slider interaction requires fluid (~10–25 ms) preview updates without blank flashes or viewport zoom/pan resets.
+
+### Decision
+
+- Separate `OpenFile` (decode RAW once) from `RenderAdjustments` (re-render adjustments on the active RAW) in `core/worker.rs`.
+- Keep the decoded camera-linear preview buffer owned exclusively by the worker thread (never behind a lock, never sent to the UI).
+- Downscale the decoded camera-linear `f32` buffer once on open using a deterministic box/area filter to a `<=2048 px` long-edge working preview base, immediately dropping the larger half-size buffer.
+- Reuse a single pre-allocated `Vec<f32>` scratch buffer on the worker for every `RenderAdjustments` pass; return only 8-bit sRGB preview bytes to the UI.
+
+### Rationale
+
+Decoding once removes the 1–2s LibRaw cost from slider drags; capping the working preview at 2048 px long edge keeps 9-stage `f32` processing + fast sRGB LUT encoding around 10–25 ms while maintaining sharp on-screen quality and low RAM footprint.
+
+### Consequences
+
+- `LoadedContent::Raw` carries metadata + 8-bit `preview_rgb` only, not `LinearRgbImage`.
+- `AppState::render_adjustments` keeps the current image visible while rendering; `PollOutcome::PreviewUpdated` updates the GPU texture without resetting viewport zoom/pan.
+- Export (Phase 5) will run a dedicated full-resolution decode+process pass on demand.
+
+---
+
+## Phase 2 color pipeline: linear Rec.709/sRGB working space & swappable `ColorMatrix`
+
+**Date:** 2026-12-02
+**Status:** Accepted (user-approved)
+
+### Context
+
+Phase 0 proved LibRaw's built-in camera matrix tables are incomplete (e.g., Nikon Z 8 has no entry), and full-spectrum converted cameras require swappable camera→working color matrices rather than baked-in assumptions.
+
+### Decision
+
+- Adopt **linear Rec.709 / sRGB** as the MVP working color space, keeping all transitions explicit (`Camera RAW RGB -> White-Balanced Camera Linear -> Working Linear Rec.709/sRGB -> sRGB Display Output`).
+- Represent camera→working conversion as an explicit, swappable `ColorMatrix([[f32; 3]; 3])` pipeline stage.
+- Populate the default matrix from LibRaw's `data.color.rgb_cam` (populated during `RawImage::open()` even when `output_color = 0`), validating finiteness and positive row sums and falling back cleanly to `ColorMatrix::IDENTITY` when absent.
+
+### Rationale
+
+Matches MVP sRGB-only display and export cleanly, gives accurate out-of-the-box colors for cameras LibRaw supports, and keeps full-spectrum / missing-camera custom profiles trivially pluggable without refactoring pipeline internals.
+
+### Consequences
+
+- `RawMetadata` carries `camera_to_srgb: ColorMatrix`.
+- Culling previews (`core/pipeline_bridge.rs`) also apply `ColorMatrix` so neutral colors match Develop.
+
+---
+
+## Phase 2 white balance: relative Temperature/Tint over channel-level multipliers
+
+**Date:** 2026-12-02
+**Status:** Accepted (user-approved)
+
+### Context
+
+Full-spectrum support requires the pipeline WB stage to operate on channel-level multipliers (`[f32; 3]`), while Phase 3 requires presets and user sliders to compose additively from neutral (`0.0`).
+
+### Decision
+
+- Keep the pipeline WB stage (`apply_white_balance`) strictly channel-multiplier based (`[f32; 3]`).
+- Represent WB adjustments in `AdjustmentState` and the MVP Develop UI as relative `wb_temperature` (`-100..=100`, neutral `0.0`) and `wb_tint` (`-100..=100`, neutral `0.0`) offsets.
+- Map `(camera_wb, wb_temperature, wb_tint)` deterministically to `[f32; 3]` multipliers applied on top of headroom-normalized as-shot `cam_mul`, normalized to preserve perceived luminance.
+
+### Rationale
+
+Neutral `0.0` relative offsets compose cleanly with Phase 3's `neutral + preset + user` model and feel intuitive for photographers, while keeping the underlying pipeline stage fully multiplier-driven for future full-spectrum WB pickers or direct channel controls.
+
+### Consequences
+
+- At `(0.0, 0.0)`, multipliers equal normalized as-shot `cam_mul` identically.

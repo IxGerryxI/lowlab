@@ -3,6 +3,7 @@
 
 mod app;
 mod cull_dialog;
+mod develop;
 mod file_info;
 mod folder_tree;
 mod header;

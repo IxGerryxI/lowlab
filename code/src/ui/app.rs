@@ -19,7 +19,8 @@ use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::settings::{AppPreferences, SettingsUpdate, SettingsWorker};
 use crate::core::sidecar::ImageSidecar;
 use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
-use crate::core::{AppState, LoadStatus};
+use crate::core::{AppState, LoadStatus, PollOutcome};
+use crate::ui::develop::{self, DevelopUiResult};
 use crate::ui::file_info::{self, FileInfo};
 use crate::ui::header::{self, MainTab};
 use crate::ui::import_dialog::{self, ImportDialogState};
@@ -143,8 +144,9 @@ impl eframe::App for LowLabApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.dispatch_initial_file();
 
-        if self.state.poll_worker() {
-            self.viewport.notify_new_image();
+        match self.state.poll_worker() {
+            PollOutcome::NewImage => self.viewport.notify_new_image(),
+            PollOutcome::PreviewUpdated | PollOutcome::None => {}
         }
         self.upload_texture_if_needed(ctx);
         self.library.poll(ctx);
@@ -169,12 +171,16 @@ impl eframe::App for LowLabApp {
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let previous_tab = self.active_tab;
         egui::Panel::top("header")
             .exact_size(HEADER_HEIGHT)
             .resizable(false)
             .show(root_ui, |ui| {
                 header::show(ui, &mut self.active_tab, &mut self.settings_open);
             });
+        if previous_tab != self.active_tab && self.active_tab == MainTab::Develop {
+            self.ensure_selected_file_opened();
+        }
 
         egui::Panel::bottom("footer")
             .exact_size(FOOTER_HEIGHT)
@@ -194,6 +200,7 @@ impl eframe::App for LowLabApp {
                     self.open_file(path);
                 }
                 Some(SidebarAction::NavigateFolder(path)) => {
+                    self.active_tab = MainTab::Library;
                     self.library.request_folder(path);
                 }
                 Some(SidebarAction::ShowInFileManager(path)) => {
@@ -209,31 +216,68 @@ impl eframe::App for LowLabApp {
                 None => {}
             });
 
-        // Start of the Phase 2 develop panels; for now it shows the
-        // selected file's metadata: the file-system block, plus camera and
-        // GPS sections when the decoded RAW is the selected file.
         let embedded_rating = self
             .current_image_metadata()
             .and_then(|metadata| metadata.rating);
         let mut sidecar_result = SidecarUiResult::default();
+        let mut develop_result = DevelopUiResult::default();
         egui::Panel::right("sidebar-right")
             .default_size(SIDEBAR_DEFAULT_WIDTH)
             .min_size(SIDEBAR_MIN_WIDTH)
             .resizable(true)
             .show(root_ui, |ui| {
-                file_info::show(
-                    ui,
-                    &self.file_info,
-                    self.current_image_metadata(),
-                    self.current_raw_metadata(),
-                );
-                let selected_image_path = self.file_info.as_ref().map(|info| info.path.clone());
-                if let Some(path) = selected_image_path {
-                    if loader::is_importable_image(&path) {
-                        sidecar_result = self.show_sidecar_controls(ui, &path, embedded_rating);
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.active_tab {
+                        MainTab::Library => {
+                            file_info::show(
+                                ui,
+                                &self.file_info,
+                                self.current_image_metadata(),
+                                self.current_raw_metadata(),
+                            );
+                            let selected_image_path =
+                                self.file_info.as_ref().map(|info| info.path.clone());
+                            if let Some(path) = selected_image_path {
+                                if loader::is_importable_image(&path) {
+                                    sidecar_result =
+                                        self.show_sidecar_controls(ui, &path, embedded_rating);
+                                }
+                            }
+                        }
+                        MainTab::Develop => {
+                            let active_path = self
+                                .file_info
+                                .as_ref()
+                                .map(|info| info.path.clone())
+                                .or_else(|| {
+                                    self.state
+                                        .current()
+                                        .map(|current| current.path().to_path_buf())
+                                });
+                            develop_result =
+                                self.show_develop_controls(ui, active_path.as_deref());
+                            if let Some(path) = active_path {
+                                if loader::is_importable_image(&path) {
+                                    sidecar_result =
+                                        self.show_sidecar_controls(ui, &path, embedded_rating);
+                                }
+                            }
+                            ui.separator();
+                            egui::CollapsingHeader::new("File & Camera Info")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    file_info::show(
+                                        ui,
+                                        &self.file_info,
+                                        self.current_image_metadata(),
+                                        self.current_raw_metadata(),
+                                    );
+                                });
+                        }
+                    });
             });
+        self.handle_develop_ui_result(develop_result);
         self.handle_sidecar_ui_result(sidecar_result);
 
         let mut library_action = None;
@@ -262,11 +306,12 @@ impl eframe::App for LowLabApp {
         self.persist_preferences();
 
         if matches!(self.state.status(), LoadStatus::Loading { .. })
+            || self.state.is_rendering()
             || self.library.is_loading()
             || self.import.is_some()
         {
-            // Pending decodes and dialog-driven updates (thumbnails,
-            // import progress) need the loop to keep running.
+            // Pending decodes, live slider renders, and dialog-driven updates
+            // need the loop to keep running.
             root_ui.ctx().request_repaint();
         }
     }
@@ -299,8 +344,8 @@ impl LowLabApp {
     fn current_image_metadata(&self) -> Option<&ImageMetadata> {
         let info = self.file_info.as_ref()?;
         let from_loaded = self.state.current().and_then(|current| match &current.content {
-            LoadedContent::Raw { loaded, .. } => {
-                (loaded.path == info.path).then_some(&loaded.metadata.image)
+            LoadedContent::Raw { path, metadata, .. } => {
+                (path == &info.path).then_some(&metadata.image)
             }
             LoadedContent::Display(image) => (image.path == info.path).then_some(&image.metadata),
         });
@@ -312,8 +357,20 @@ impl LowLabApp {
         let info = self.file_info.as_ref()?;
         let current = self.state.current()?;
         match &current.content {
-            LoadedContent::Raw { loaded, .. } if loaded.path == info.path => Some(&loaded.metadata),
+            LoadedContent::Raw { path, metadata, .. } if path == &info.path => Some(metadata),
             _ => None,
+        }
+    }
+
+    fn ensure_selected_file_opened(&mut self) {
+        let Some(path) = self.file_info.as_ref().map(|info| info.path.clone()) else {
+            return;
+        };
+        if !loader::is_importable_image(&path) {
+            return;
+        }
+        if self.state.requested_path() != Some(path.as_path()) {
+            self.open_file(path);
         }
     }
 
@@ -330,11 +387,29 @@ impl LowLabApp {
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        self.active_tab = MainTab::Develop;
         self.file_info = FileInfo::from_path(&path);
         self.sidebar.select_file(path.clone());
-        self.library.select_file();
-        self.load_sidecar(&path);
-        self.state.open_file(path);
+
+        // Reuse already-loaded sidecar adjustments when opening a file that
+        // was selected in Library first, avoiding an extra render pass.
+        let ready_adjustments = self
+            .active_sidecar
+            .as_ref()
+            .filter(|active| active.path == path)
+            .and_then(|active| match &active.state {
+                ActiveSidecarState::Ready { sidecar, .. } => sidecar
+                    .active_edit()
+                    .map(|edit| edit.adjustments.clone()),
+                _ => None,
+            });
+
+        if let Some(adjustments) = ready_adjustments {
+            self.state.open_file_with_adjustments(path, adjustments);
+        } else {
+            self.load_sidecar(&path);
+            self.state.open_file(path);
+        }
     }
 
     fn load_sidecar(&mut self, path: &Path) {
@@ -390,10 +465,14 @@ impl LowLabApp {
                                 exists,
                                 save_error: None,
                             };
-                            if !self.library.show_grid()
+                            if self.active_tab == MainTab::Develop
+                                && self.state.requested_path() == Some(image.as_path())
+                                && loader::is_raw_path(&image)
                                 && !self.state.request_matches(&image, &adjustments)
                             {
-                                self.state.open_file_with_adjustments(image, adjustments);
+                                // Render via cached preview (or fold into an
+                                // in-flight OpenFile) without re-decoding.
+                                self.state.render_adjustments(image, adjustments);
                             }
                         }
                         Err(error) => active.state = ActiveSidecarState::Failed(error),
@@ -426,6 +505,55 @@ impl LowLabApp {
                     ctx.request_repaint();
                 }
             }
+        }
+    }
+
+    fn show_develop_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: Option<&Path>,
+    ) -> DevelopUiResult {
+        let Some(path) = path else {
+            return develop::show(ui, true, None, false, None);
+        };
+        let is_raw = loader::is_raw_path(path);
+        if !is_raw {
+            return develop::show(ui, false, None, false, None);
+        }
+        let Some(active) = self
+            .active_sidecar
+            .as_mut()
+            .filter(|active| active.path == path)
+        else {
+            return develop::show(ui, true, None, true, None);
+        };
+        match &mut active.state {
+            ActiveSidecarState::Loading => develop::show(ui, true, None, true, None),
+            ActiveSidecarState::Failed(error) => develop::show(ui, true, None, false, Some(error)),
+            ActiveSidecarState::Ready { sidecar, .. } => {
+                develop::show(ui, true, Some(sidecar), false, None)
+            }
+        }
+    }
+
+    fn handle_develop_ui_result(&mut self, result: DevelopUiResult) {
+        if !result.changed {
+            return;
+        }
+        let Some(active) = self.active_sidecar.as_ref() else {
+            return;
+        };
+        let ActiveSidecarState::Ready { sidecar, .. } = &active.state else {
+            return;
+        };
+        let path = active.path.clone();
+        let adjustments = sidecar
+            .active_edit()
+            .map(|edit| edit.adjustments.clone())
+            .unwrap_or_default();
+        self.state.render_adjustments(path.clone(), adjustments);
+        if let Some(worker) = self.sidecar_worker.as_ref() {
+            worker.save(path, sidecar.clone());
         }
     }
 
@@ -512,9 +640,9 @@ impl LowLabApp {
         self.uploaded_generation = self.state.content_generation();
     }
 
-    /// Main content: the info line, then the viewport.
+    /// Main content: Library grid in Library tab, viewport in Develop tab.
     fn main_area(&mut self, ui: &mut egui::Ui) -> Option<LibraryAction> {
-        if self.library.show_grid() {
+        if self.active_tab == MainTab::Library {
             let action = self
                 .library
                 .show(ui, self.sidebar.selected_file().map(PathBuf::as_path));
@@ -533,12 +661,12 @@ impl LowLabApp {
                 LoadStatus::Idle => match self.state.current() {
                     Some(current) => match &current.content {
                         LoadedContent::Raw {
-                            loaded,
+                            path,
+                            metadata,
                             preview_size,
                             ..
                         } => {
-                            let metadata = &loaded.metadata;
-                            ui.label(file_label(&loaded.path));
+                            ui.label(file_label(path));
                             ui.separator();
                             ui.label(format!(
                                 "{} {}",
@@ -554,10 +682,18 @@ impl LowLabApp {
                                 preview_size[0], preview_size[1]
                             ));
                             ui.separator();
-                            ui.label(format!(
-                                "decoded in {:.1}s",
-                                current.decode_time.as_secs_f32()
-                            ));
+                            if let Some(render_time) = current.render_time {
+                                ui.label(format!(
+                                    "decoded in {:.1}s · render {}ms",
+                                    current.decode_time.as_secs_f32(),
+                                    render_time.as_millis()
+                                ));
+                            } else {
+                                ui.label(format!(
+                                    "decoded in {:.1}s",
+                                    current.decode_time.as_secs_f32()
+                                ));
+                            }
                         }
                         LoadedContent::Display(image) => {
                             ui.label(file_label(&image.path));

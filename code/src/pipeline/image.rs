@@ -7,6 +7,7 @@
 /// camera-linear RGB: demosaiced, linear gamma, no white balance, no camera
 /// matrix applied — see `crate::core::loader` for the LibRaw integration
 /// point.
+#[derive(Clone, Debug)]
 pub struct LinearRgbImage {
     pub width: usize,
     pub height: usize,

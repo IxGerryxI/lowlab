@@ -1,8 +1,8 @@
-//! Application state: orchestration between the UI and the decode worker.
+//! Application state: orchestration between the UI and the decode/render worker.
 //!
-//! The UI sends commands (open file), the worker does the heavy work, and
-//! this module reconciles responses — never blocking, never holding image
-//! buffers behind locks.
+//! The UI sends commands (`open_file`, `render_adjustments`), the worker does
+//! the heavy work, and this module reconciles responses — never blocking,
+//! never holding image buffers behind locks.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,11 +25,22 @@ pub enum LoadStatus {
     },
 }
 
+/// Distinguishes a newly opened image (viewport should re-fit) from an
+/// in-place preview refresh (viewport zoom/pan must stay locked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollOutcome {
+    None,
+    NewImage,
+    PreviewUpdated,
+}
+
 /// Everything the UI needs to display the most recently loaded image.
 pub struct CurrentImage {
     pub content: LoadedContent,
     pub decode_time: Duration,
-    /// Edit snapshot that accompanied this background render request.
+    /// Elapsed time of the most recent adjustment render (if any).
+    pub render_time: Option<Duration>,
+    /// Edit snapshot that produced the current preview bytes.
     pub edit_state: AdjustmentState,
 }
 
@@ -48,6 +59,13 @@ impl CurrentImage {
             }
         }
     }
+
+    pub fn path(&self) -> &Path {
+        match &self.content {
+            LoadedContent::Raw { path, .. } => path,
+            LoadedContent::Display(image) => &image.path,
+        }
+    }
 }
 
 pub struct AppState {
@@ -56,10 +74,12 @@ pub struct AppState {
     startup_error: Option<String>,
     /// Id of the most recent request sent; stale responses carry older ids.
     generation: u64,
-    /// Bumped whenever `current` is replaced; the UI compares this with the
-    /// generation of its last texture upload to avoid redundant uploads.
+    /// Bumped whenever `current` or its preview bytes change; the UI compares
+    /// this with its last texture upload to avoid redundant uploads.
     content_generation: u64,
     status: LoadStatus,
+    /// True while a `RenderAdjustments` request is in flight.
+    rendering: bool,
     current: Option<CurrentImage>,
     last_request: Option<(PathBuf, AdjustmentState)>,
 }
@@ -73,6 +93,7 @@ impl AppState {
                 generation: 0,
                 content_generation: 0,
                 status: LoadStatus::Idle,
+                rendering: false,
                 current: None,
                 last_request: None,
             },
@@ -82,6 +103,7 @@ impl AppState {
                 generation: 0,
                 content_generation: 0,
                 status: LoadStatus::Idle,
+                rendering: false,
                 current: None,
                 last_request: None,
             },
@@ -96,12 +118,20 @@ impl AppState {
         &self.status
     }
 
+    pub fn is_rendering(&self) -> bool {
+        self.rendering
+    }
+
     pub fn current(&self) -> Option<&CurrentImage> {
         self.current.as_ref()
     }
 
     pub fn content_generation(&self) -> u64 {
         self.content_generation
+    }
+
+    pub fn requested_path(&self) -> Option<&Path> {
+        self.last_request.as_ref().map(|(path, _)| path.as_path())
     }
 
     /// Requests a file to be opened on the worker thread (latest wins).
@@ -122,14 +152,14 @@ impl AppState {
             })
     }
 
-    /// Queues the selected edit's immutable adjustment snapshot with its
-    /// decode request. Pixel processing controls can consume it later; the
-    /// current render remains unchanged until such controls are added.
+    /// Opens a file with an initial adjustment snapshot. Clears `current`
+    /// immediately so the previous file does not linger while decoding.
     pub fn open_file_with_adjustments(&mut self, path: PathBuf, adjustments: AdjustmentState) {
         self.generation = self.generation.wrapping_add(1);
         self.current = None;
         self.content_generation = self.content_generation.wrapping_add(1);
         self.last_request = Some((path.clone(), adjustments.clone()));
+        self.rendering = false;
 
         let Some(worker) = self.worker.as_ref() else {
             self.status = LoadStatus::Failed {
@@ -150,14 +180,40 @@ impl AppState {
         }
     }
 
-    /// Drains worker responses without blocking. Returns true when new image
-    /// content arrived and the UI should refresh its texture.
-    pub fn poll_worker(&mut self) -> bool {
+    /// Dispatches a latest-wins preview re-render for the active RAW without
+    /// re-decoding from disk or clearing the visible preview texture.
+    pub fn render_adjustments(&mut self, path: PathBuf, adjustments: AdjustmentState) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_request = Some((path.clone(), adjustments.clone()));
+
         let Some(worker) = self.worker.as_ref() else {
-            return false;
+            self.status = LoadStatus::Failed {
+                path,
+                message: "the decode worker is not running".to_string(),
+            };
+            self.rendering = false;
+            return;
         };
 
-        let mut new_content = false;
+        let generation = self.generation;
+        self.rendering = true;
+        if let Err(message) = worker.send_request(WorkerRequest::RenderAdjustments {
+            generation,
+            path: path.clone(),
+            adjustment_state: adjustments,
+        }) {
+            self.status = LoadStatus::Failed { path, message };
+            self.rendering = false;
+        }
+    }
+
+    /// Drains worker responses without blocking.
+    pub fn poll_worker(&mut self) -> PollOutcome {
+        let Some(worker) = self.worker.as_ref() else {
+            return PollOutcome::None;
+        };
+
+        let mut outcome = PollOutcome::None;
         for response in worker.drain_responses() {
             match response {
                 WorkerResponse::Loaded {
@@ -169,11 +225,42 @@ impl AppState {
                     self.current = Some(CurrentImage {
                         content: *content,
                         decode_time,
+                        render_time: None,
                         edit_state: adjustment_state,
                     });
-                    self.content_generation += 1;
+                    self.content_generation = self.content_generation.wrapping_add(1);
                     self.status = LoadStatus::Idle;
-                    new_content = true;
+                    self.rendering = false;
+                    outcome = PollOutcome::NewImage;
+                }
+                WorkerResponse::Rendered {
+                    generation,
+                    path,
+                    render_time,
+                    adjustment_state,
+                    preview_rgb,
+                    preview_size,
+                } if generation == self.generation => {
+                    if let Some(current) = self.current.as_mut() {
+                        if let LoadedContent::Raw {
+                            path: current_path,
+                            preview_rgb: current_rgb,
+                            preview_size: current_size,
+                            ..
+                        } = &mut current.content
+                        {
+                            if *current_path == path {
+                                *current_rgb = preview_rgb;
+                                *current_size = preview_size;
+                                current.render_time = Some(render_time);
+                                current.edit_state = adjustment_state;
+                                self.content_generation = self.content_generation.wrapping_add(1);
+                                outcome = PollOutcome::PreviewUpdated;
+                            }
+                        }
+                    }
+                    self.status = LoadStatus::Idle;
+                    self.rendering = false;
                 }
                 WorkerResponse::Failed {
                     generation,
@@ -181,13 +268,14 @@ impl AppState {
                     message,
                 } if generation == self.generation => {
                     self.status = LoadStatus::Failed { path, message };
+                    self.rendering = false;
                 }
                 _ => {
                     // Stale response from a superseded request: ignore.
                 }
             }
         }
-        new_content
+        outcome
     }
 
     pub fn shutdown(&mut self) {
@@ -221,16 +309,23 @@ mod tests {
         let mut state = AppState::new();
         state.open_file(path.clone());
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_new_image = false;
         while state.current().is_none() && Instant::now() < deadline {
-            state.poll_worker();
+            if state.poll_worker() == PollOutcome::NewImage {
+                saw_new_image = true;
+            }
             thread::sleep(Duration::from_millis(5));
         }
+        assert!(saw_new_image, "expected PollOutcome::NewImage");
         assert!(
             state.current().is_some(),
             "worker did not load the test image"
         );
 
-        let adjustments = AdjustmentState { exposure_ev: 1.25 };
+        let adjustments = AdjustmentState {
+            exposure_ev: 1.25,
+            ..AdjustmentState::default()
+        };
         state.open_file_with_adjustments(path.clone(), adjustments.clone());
         let deadline = Instant::now() + Duration::from_secs(5);
         while state
@@ -247,6 +342,38 @@ mod tests {
         state.open_file(path.with_file_name("missing-lowlab-image.png"));
         assert!(state.current().is_none());
         assert!(state.content_generation() > previous_content_generation);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn render_adjustments_preserves_current_image_while_in_flight() {
+        let path = std::env::temp_dir().join(format!(
+            "lowlab-state-render-{}.png",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        image::RgbImage::from_pixel(1, 1, image::Rgb([10u8, 20, 30]))
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap_or_else(|error| panic!("test setup failed: {error}"));
+
+        let mut state = AppState::new();
+        state.open_file(path.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.current().is_none() && Instant::now() < deadline {
+            state.poll_worker();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.current().is_some());
+
+        let adjustments = AdjustmentState {
+            contrast: 30.0,
+            ..AdjustmentState::default()
+        };
+        state.render_adjustments(path.clone(), adjustments);
+        // Must NOT flash blank by clearing current image.
+        assert!(state.current().is_some());
+        assert!(state.is_rendering());
 
         let _ = fs::remove_file(path);
     }

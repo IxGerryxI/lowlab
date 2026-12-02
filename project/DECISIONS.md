@@ -391,3 +391,65 @@ Vendor rsraw-sys (and rsraw) into `code/vendor/` with the static-linking patch a
 - `vendor/rsraw-sys/build.rs` carries two patches: (1) static C++ runtime linking with gcc-lib-dir search path, (2) env-var switch to use checked-in bindings.
 - Build prerequisites: g++ required; libclang-dev optional (repo defaults to checked-in bindings).
 - When rsraw releases a new version with the patch merged, delete `vendor/` and depend on crates.io.
+
+---
+
+## Scope expansion: Library grid, Import, Culling, Ratings, and Non-RAW viewing
+
+**Date:** 2026-12-02
+**Status:** Accepted (implemented; documented retroactively)
+
+### Context
+
+The original MVP scope excluded an import step, ratings, and non-RAW viewing in favor of a minimal folder list opening straight into a RAW viewport. During implementation after Phase 1, practical photo-management workflows (browsing shoots across folders, ingesting cards from removable drives, culling and rating shots, and inspecting companion JPEGs/PNGs alongside RAWs) were built ahead of Phase 2 (Adjustments).
+
+### Decision
+
+Expand the app's Library capabilities while keeping the filesystem + sidecar model (no image catalog database):
+
+- **Folder browsing & Library grid:** multi-root folder tree with live recursive filesystem watching (`notify-debouncer-mini`) and an async thumbnail grid (`ThumbWorker`) supporting subfolder toggles, folder grouping, sorting (capture date / rating), and filtering (camera, lens, minimum rating).
+- **Non-RAW display viewing:** JPEG, PNG, WebP, BMP, GIF, and TIFF decode via the `image` crate (with EXIF orientation) as display-only viewers (no `f32` processing pipeline).
+- **Import workflow:** modal dialog listing Linux `/proc/mounts` drives with live mount watching, thumbnail selection grid, destination folder tree + optional subfolder creation, Move/Copy background transfer, collision skipping, and paired `.lowlab` sidecar transfer.
+- **Culling & ratings:** 0–5 star `rating_override` and `cull_flag` (`none`/`red`/`yellow`/`green`) stored in per-image `.lowlab` sidecar global metadata; modal culling review dialog with background preview decoding, keyboard shortcuts, filmstrip, grouped drag-and-drop summary, and OS trash deletion (`trash` crate).
+- **Metadata inspector:** right sidebar showing file stats, camera/lens/exposure/GPS metadata extracted via LibRaw, `kamadak-exif`, and a verified Nikon maker-note lens table.
+
+### Rationale
+
+Gives photographers a complete end-to-end ingest → cull → browse workflow on top of plain folders and sidecars without introducing a heavyweight catalog database.
+
+### Alternatives considered
+
+- Deferring Library grid, import, and culling until after Phase 5 export (rejected in practice — these workflows were prioritized first).
+
+### Consequences
+
+- MVP.md, PROJECT.md, ROADMAP.md, and CHANGELOG.md updated to reflect the expanded Library/Import/Culling scope.
+- Additional crates in `Cargo.toml`: `egui_extras` (SVG icons), `image`, `kamadak-exif`, `serde`, `toml`, `uuid`, `notify-debouncer-mini`, `trash`.
+- General EXIF/IPTC/XMP editing and an image catalog database remain out of scope.
+
+---
+
+## Global preferences persistence: bundled SQLite (`rusqlite`)
+
+**Date:** 2026-12-02
+**Status:** Accepted (implemented; documented retroactively)
+
+### Context
+
+User-added library roots and UI preferences (folders-only toggle, subfolder/grouping/images-only toggles, library sort order, default import mode) needed to persist across restarts without adding runtime dependencies.
+
+### Decision
+
+Store global application preferences in a small SQLite database at `$XDG_CONFIG_HOME/lowlab/settings.sqlite3` (falling back to `~/.config/lowlab/settings.sqlite3`), using `rusqlite` with the `bundled` feature and a debounced background writer (`SettingsWorker`, schema version via `PRAGMA user_version`).
+
+### Rationale
+
+SQLite with `bundled` stays self-contained (no external runtime library), provides atomic transactions and schema versioning, and handles raw non-UTF-8 Unix path bytes cleanly (`BLOB` storage for `library_roots`).
+
+### Alternatives considered
+
+- A TOML config file (simpler, but requires escaping/encoding non-UTF-8 Unix paths and manual atomic-write boilerplate).
+
+### Consequences
+
+- Strictly limited to **global application preferences** — never used as an image catalog or per-photo metadata store. All per-image state (ratings, cull flags, virtual edits, adjustments) lives solely in per-file `.lowlab` TOML sidecars.

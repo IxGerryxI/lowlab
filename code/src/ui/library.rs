@@ -33,6 +33,12 @@ enum SortBy {
     Rating,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum LibraryAction {
+    SelectFile(PathBuf),
+    OpenFile(PathBuf),
+}
+
 pub struct LibraryState {
     worker: Option<ThumbWorker>,
     folder: Option<PathBuf>,
@@ -139,6 +145,10 @@ impl LibraryState {
 
     pub fn select_file(&mut self) {
         self.show_grid = false;
+    }
+
+    pub fn image_metadata(&self, path: &Path) -> Option<&ImageMetadata> {
+        self.metadata.get(path)
     }
 
     pub fn apply_sidecar_rating(&mut self, path: &Path, rating_override: Option<u8>) {
@@ -252,8 +262,12 @@ impl LibraryState {
         }
     }
 
-    /// Returns a file path when the user opens a cell.
-    pub fn show(&mut self, ui: &mut egui::Ui, selected_file: Option<&Path>) -> Option<PathBuf> {
+    /// Returns a file selection or open action when the user interacts with a cell.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        selected_file: Option<&Path>,
+    ) -> Option<LibraryAction> {
         if let Some(folder) = self.folder.as_ref() {
             ui.heading(folder.display().to_string());
         }
@@ -334,7 +348,7 @@ impl LibraryState {
             ui.ctx().request_repaint();
         }
 
-        let mut opened = None;
+        let mut action = None;
         egui::ScrollArea::vertical()
             .id_salt("library-grid-scroll")
             .auto_shrink([false, false])
@@ -342,10 +356,7 @@ impl LibraryState {
                 if self.separate_by_folder {
                     let folder = self.folder.as_deref().unwrap_or_else(|| Path::new(""));
                     let (direct, groups) = group_files(folder, &self.visible_files);
-                    opened = self.show_file_group(ui, direct.iter().copied(), selected_file);
-                    if opened.is_some() {
-                        return;
-                    }
+                    action = self.show_file_group(ui, direct.iter().copied(), selected_file);
                     for (path, group) in groups {
                         ui.add_space(10.0);
                         ui.heading(
@@ -353,18 +364,19 @@ impl LibraryState {
                                 .map(|relative| relative.display().to_string())
                                 .unwrap_or_else(|_| path.display().to_string()),
                         );
-                        if opened.is_none() {
-                            opened = self.show_file_group(ui, group.iter().copied(), selected_file);
-                        }
-                        if opened.is_some() {
-                            break;
+                        if let Some(group_action) =
+                            self.show_file_group(ui, group.iter().copied(), selected_file)
+                        {
+                            if action.is_none() {
+                                action = Some(group_action);
+                            }
                         }
                     }
                 } else {
-                    opened = self.show_file_group(ui, self.visible_files.iter(), selected_file);
+                    action = self.show_file_group(ui, self.visible_files.iter(), selected_file);
                 }
             });
-        opened
+        action
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -392,7 +404,9 @@ impl LibraryState {
                                     "Capture date",
                                 );
                                 ui.selectable_value(&mut self.sort_by, SortBy::Rating, "Rating");
-                            });
+                            })
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                     });
 
                     choice_filter(ui, "Camera", &self.camera_choices, &mut self.camera_filter);
@@ -413,9 +427,11 @@ impl LibraryState {
                                         format!("{rating}+ stars"),
                                     );
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                     });
-                    if icons::broom_button(ui).clicked() {
+                    if icons::cull_button(ui).clicked() {
                         self.open_cull_dialog();
                     }
                 });
@@ -444,8 +460,8 @@ impl LibraryState {
                 crate::ui::cull_dialog::CullDialogAction::Flagged(path, flag) => {
                     flagged.push((path, flag));
                 }
-                crate::ui::cull_dialog::CullDialogAction::Deleted(path) => {
-                    deleted.push(path);
+                crate::ui::cull_dialog::CullDialogAction::Deleted(paths) => {
+                    deleted.extend(paths);
                 }
                 crate::ui::cull_dialog::CullDialogAction::DeleteFailed(error) => {
                     delete_error = Some(error);
@@ -461,7 +477,9 @@ impl LibraryState {
             self.visible_files.retain(|file| file != &path);
             self.thumbs.remove(&path);
             self.metadata.remove(&path);
+            self.sidecar_rating_overrides.remove(&path);
             self.sidecar_cull_overrides.remove(&path);
+            self.sidecar_errors.remove(&path);
         }
         if let Some(error) = delete_error {
             eprintln!("[lowlab] cull delete failed: {error}");
@@ -508,9 +526,9 @@ impl LibraryState {
         ui: &mut egui::Ui,
         files: impl Iterator<Item = &'a PathBuf>,
         selected_file: Option<&Path>,
-    ) -> Option<PathBuf> {
+    ) -> Option<LibraryAction> {
         let files: Vec<&PathBuf> = files.collect();
-        let mut opened = None;
+        let mut action = None;
         let spacing = 8.0;
         let available_width = ui.available_width().max(1.0);
         let columns =
@@ -522,22 +540,25 @@ impl LibraryState {
         for row in files.chunks(columns) {
             ui.horizontal(|ui| {
                 for path in row {
-                    let cell_path = path.to_path_buf();
                     let selected = selected_file == Some(path.as_path());
-                    let clicked = self.file_cell(ui, path, selected, edge);
-                    if clicked && opened.is_none() {
-                        opened = Some(cell_path);
+                    if let Some(cell_action) = self.file_cell(ui, path, selected, edge) {
+                        if action.is_none() {
+                            action = Some(cell_action);
+                        }
                     }
                 }
             });
-            if opened.is_some() {
-                break;
-            }
         }
-        opened
+        action
     }
 
-    fn file_cell(&self, ui: &mut egui::Ui, path: &Path, selected: bool, edge: f32) -> bool {
+    fn file_cell(
+        &self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        selected: bool,
+        edge: f32,
+    ) -> Option<LibraryAction> {
         let id = egui::Id::new(("library-file", path));
         let cell_size = egui::vec2(edge, edge + LABEL_HEIGHT + ui.spacing().item_spacing.y);
         ui.push_id(id, |ui| {
@@ -547,6 +568,7 @@ impl LibraryState {
                 |ui| {
                     let (rect, response) =
                         ui.allocate_exact_size(egui::vec2(edge, edge), egui::Sense::click());
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                     let painter = ui.painter();
                     let thumbnail = self.thumbs.get(path);
                     match thumbnail {
@@ -623,8 +645,15 @@ impl LibraryState {
                                 .sense(egui::Sense::click())
                                 .truncate(),
                         )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(name);
-                    response.clicked() || label_response.clicked()
+                    if response.double_clicked() || label_response.double_clicked() {
+                        Some(LibraryAction::OpenFile(path.to_path_buf()))
+                    } else if response.clicked() || label_response.clicked() {
+                        Some(LibraryAction::SelectFile(path.to_path_buf()))
+                    } else {
+                        None
+                    }
                 },
             )
             .inner
@@ -682,7 +711,9 @@ fn choice_filter(
                 for choice in choices {
                     ui.selectable_value(selected, Some(choice.clone()), choice);
                 }
-            });
+            })
+            .response
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
     });
 }
 

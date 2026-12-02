@@ -2,7 +2,7 @@
 //! a clickable filmstrip, wheel zoom, keyboard shortcuts, and a final
 //! grouped-by-flag screen with drag'n'drop re-flagging and trash delete.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
@@ -14,9 +14,17 @@ use crate::core::pipeline_bridge::render_cull_preview;
 use crate::core::sidecar::{self, CullFlag};
 use crate::ui::icons;
 
+const CULL_WINDOW_ID: &str = "lowlab-cull-dialog";
 const MIN_ZOOM: f32 = 1.0;
 const MAX_ZOOM: f32 = 8.0;
 const FILM_EDGE: f32 = 72.0;
+const SUMMARY_THUMB_EDGE: f32 = 156.0;
+const SUMMARY_LABEL_HEIGHT: f32 = 18.0;
+const SUMMARY_CARD_SPACING: f32 = 10.0;
+const SUMMARY_EMPTY_DROP_HEIGHT: f32 = 48.0;
+const SUMMARY_DRAG_PREVIEW_EDGE: f32 = 104.0;
+const TRASH_BUTTON_SIZE: f32 = 26.0;
+const TRASH_BUTTON_INSET: f32 = 4.0;
 /// Width of the chevron buttons flanking the image (see `icons::chevron_button`).
 const CHEVRON_WIDTH: f32 = 40.0;
 /// Vertical space below the image row: separators, flag row, filmstrip
@@ -44,6 +52,7 @@ pub struct CullDialog {
     files: Vec<PathBuf>,
     index: usize,
     flags: HashMap<PathBuf, CullFlag>,
+    selected: HashSet<PathBuf>,
     summary: bool,
     zoom: f32,
     offset: egui::Vec2,
@@ -53,7 +62,6 @@ pub struct CullDialog {
     preview_failed: bool,
     preview_requests: Option<mpsc::Sender<PreviewRequest>>,
     preview_results: mpsc::Receiver<PreviewResult>,
-    drag_flag: Option<CullFlag>,
     last_filmstrip_index: Option<usize>,
 }
 
@@ -69,6 +77,7 @@ impl CullDialog {
             files,
             index: 0,
             flags,
+            selected: HashSet::new(),
             summary: false,
             zoom: MIN_ZOOM,
             offset: egui::Vec2::ZERO,
@@ -78,7 +87,6 @@ impl CullDialog {
             preview_failed: false,
             preview_requests: Some(requests_tx),
             preview_results: results_rx,
-            drag_flag: None,
             last_filmstrip_index: None,
         }
     }
@@ -107,18 +115,37 @@ impl CullDialog {
             self.request_preview(path);
         }
 
-        let viewport = ctx.content_rect();
-        let dialog_rect =
-            egui::Rect::from_min_size(viewport.min + viewport.size() * 0.05, viewport.size() * 0.9);
+        let viewport = ctx.viewport_rect();
+        let dialog_rect = viewport.shrink2(viewport.size() * 0.05);
         egui::Window::new("Cull images")
+            .id(egui::Id::new(CULL_WINDOW_ID))
+            .title_bar(false)
             .collapsible(false)
+            .movable(false)
             .fixed_rect(dialog_rect)
             .show(ctx, |ui| {
+                let content_size = ui.available_size();
+                ui.set_min_size(content_size);
+                ui.set_max_size(content_size);
+
+                ui.horizontal(|ui| {
+                    ui.heading("Cull images");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::close_button(ui).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+
                 if self.summary {
-                    action = self.show_summary(ui, thumbs);
+                    action = self.show_summary(ctx, ui, thumbs);
                 } else {
-                    let review = self.show_review(ctx, ui, thumbs);
-                    action = review;
+                    let was_summary = self.summary;
+                    action = self.show_review(ctx, ui, thumbs);
+                    if self.summary && !was_summary {
+                        ctx.request_repaint();
+                    }
                 }
                 if action == CullDialogAction::Close {
                     close = true;
@@ -177,7 +204,11 @@ impl CullDialog {
         self.flags.insert(path.clone(), flag);
         persist_flag(&path, flag);
         if flag != CullFlag::None {
-            self.navigate(1);
+            if self.index + 1 >= self.files.len() {
+                self.summary = true;
+            } else {
+                self.navigate(1);
+            }
         }
         Some((path, flag))
     }
@@ -251,7 +282,9 @@ impl CullDialog {
         let mut action = CullDialogAction::Open;
         if self.files.is_empty() {
             ui.label("No images to review.");
-            if ui.button("Close").clicked() {
+            if !ctx.egui_wants_keyboard_input()
+                && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+            {
                 return CullDialogAction::Close;
             }
             return action;
@@ -271,9 +304,6 @@ impl CullDialog {
                 self.files.len()
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").clicked() {
-                    action = CullDialogAction::Close;
-                }
                 if ui.button("Finish review").clicked() {
                     self.summary = true;
                 }
@@ -479,6 +509,7 @@ impl CullDialog {
                                 egui::vec2(FILM_EDGE, FILM_EDGE),
                                 egui::Sense::click(),
                             );
+                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let painter = ui.painter();
                             painter.rect_filled(rect, 2.0, ui.visuals().widgets.inactive.bg_fill);
                             let has_thumb = matches!(thumbs.get(path), Some(Some(_)));
@@ -548,24 +579,68 @@ impl CullDialog {
         }
     }
 
+    fn toggle_selected(&mut self, path: &Path) {
+        if !self.selected.remove(path) {
+            self.selected.insert(path.to_path_buf());
+        }
+    }
+
+    fn apply_deleted_paths(&mut self, deleted: &[PathBuf]) {
+        if deleted.is_empty() {
+            return;
+        }
+        let deleted_set: HashSet<&Path> = deleted.iter().map(PathBuf::as_path).collect();
+        self.files
+            .retain(|file| !deleted_set.contains(file.as_path()));
+        for path in deleted {
+            self.flags.remove(path);
+            self.selected.remove(path);
+        }
+        if self.index >= self.files.len() {
+            self.index = self.files.len().saturating_sub(1);
+        }
+        self.reset_view();
+    }
+
     fn show_summary(
         &mut self,
+        ctx: &egui::Context,
         ui: &mut egui::Ui,
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
     ) -> CullDialogAction {
         let mut action = CullDialogAction::Open;
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            action = CullDialogAction::Close;
+        }
+        let mut delete_targets: Vec<PathBuf> = Vec::new();
         ui.horizontal(|ui| {
-            ui.heading("Grouped by flag");
+            if icons::back_button(ui, "Back to review").clicked() {
+                self.summary = false;
+                ctx.request_repaint();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").clicked() {
-                    action = CullDialogAction::Close;
-                }
-                if ui.button("Back to review").clicked() {
-                    self.summary = false;
+                let selected_count = self.selected.len();
+                let label = if selected_count > 0 {
+                    format!("Delete selected ({selected_count})")
+                } else {
+                    "Delete selected".to_string()
+                };
+                if ui
+                    .add_enabled(selected_count > 0, egui::Button::new(label))
+                    .clicked()
+                {
+                    delete_targets.extend(
+                        self.files
+                            .iter()
+                            .filter(|path| self.selected.contains(*path))
+                            .cloned(),
+                    );
                 }
             });
         });
-        ui.label("Drag a thumbnail onto a group header to re-flag it, or delete it to move the file to the trash.");
+
         let groups = [
             CullFlag::Red,
             CullFlag::Yellow,
@@ -573,132 +648,299 @@ impl CullDialog {
             CullFlag::None,
         ];
         let mut drop_target: Option<(PathBuf, CullFlag)> = None;
-        let mut delete_target: Option<PathBuf> = None;
-        for flag in groups {
-            let paths: Vec<PathBuf> = self
-                .files
-                .iter()
-                .filter(|path| self.flags.get(*path).copied().unwrap_or(CullFlag::None) == flag)
-                .cloned()
-                .collect();
-            let header = match flag {
-                CullFlag::Red => format!("Red ({}) — drop here to flag red", paths.len()),
-                CullFlag::Yellow => {
-                    format!("Yellow ({}) — drop here to flag yellow", paths.len())
-                }
-                CullFlag::Green => {
-                    format!("Green ({}) — drop here to flag green", paths.len())
-                }
-                CullFlag::None => {
-                    format!("Unflagged ({}) — drop here to clear", paths.len())
-                }
-            };
-            let header_response = ui.colored_label(flag_color(flag), header);
-            let group_rect = ui
-                .horizontal_wrapped(|ui| {
-                    for path in &paths {
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(FILM_EDGE, FILM_EDGE),
-                            egui::Sense::click_and_drag(),
-                        );
-                        let painter = ui.painter();
-                        painter.rect_filled(rect, 2.0, ui.visuals().widgets.inactive.bg_fill);
-                        if let Some(Some(texture)) = thumbs.get(path) {
-                            let size = texture.size_vec2();
-                            if size.x > 0.0 && size.y > 0.0 {
-                                let scale = (FILM_EDGE / size.x).min(FILM_EDGE / size.y);
-                                painter.image(
-                                    texture.id(),
-                                    egui::Rect::from_center_size(
-                                        rect.center(),
-                                        egui::vec2(size.x * scale, size.y * scale),
-                                    ),
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    ),
-                                    egui::Color32::WHITE,
+        let mut toggle_targets: Vec<PathBuf> = Vec::new();
+        let mut open_review_target: Option<PathBuf> = None;
+        let pointer_released = ui.input(|input| input.pointer.any_released());
+        let bg_fill = ui.visuals().widgets.inactive.bg_fill;
+        let weak_text = ui.visuals().weak_text_color();
+        let selection_stroke = egui::Stroke::new(2.5, ui.visuals().selection.stroke.color);
+        let hover_stroke = ui.visuals().widgets.hovered.bg_stroke;
+
+        egui::ScrollArea::vertical()
+            .id_salt("cull-summary-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let scroll_clip = ui.clip_rect();
+                let full_width = ui.available_width().max(1.0);
+                let active_drag: Option<PathBuf> =
+                    egui::DragAndDrop::payload::<PathBuf>(ctx).map(|data| (*data).clone());
+                for (group_index, flag) in groups.iter().copied().enumerate() {
+                    let paths: Vec<PathBuf> = self
+                        .files
+                        .iter()
+                        .filter(|path| {
+                            self.flags.get(*path).copied().unwrap_or(CullFlag::None) == flag
+                        })
+                        .cloned()
+                        .collect();
+                    let header = match flag {
+                        CullFlag::Red => format!("Red ({})", paths.len()),
+                        CullFlag::Yellow => format!("Yellow ({})", paths.len()),
+                        CullFlag::Green => format!("Green ({})", paths.len()),
+                        CullFlag::None => format!("Unflagged ({})", paths.len()),
+                    };
+
+                    let inner_width = (full_width - 12.0).max(1.0);
+                    let group_response = egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(6, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(inner_width);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(header)
+                                        .color(flag_color(flag))
+                                        .strong(),
                                 );
-                            }
-                        }
-                        painter.rect_stroke(
-                            rect,
-                            2.0,
-                            egui::Stroke::new(2.0, flag_color(flag)),
-                            egui::StrokeKind::Middle,
-                        );
-                        if response.drag_started() {
-                            self.drag_flag = Some(flag);
-                            egui::DragAndDrop::set_payload(ui.ctx(), path.clone());
-                        }
-                        if response.clicked() {
-                            if let Some(position) = self.files.iter().position(|file| file == path)
-                            {
-                                self.go_to(position);
-                                self.summary = false;
-                            }
-                        }
-                        ui.vertical(|ui| {
-                            let name = path
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            ui.label(egui::RichText::new(name).small());
-                            if ui.small_button("Delete").clicked() {
-                                delete_target = Some(path.clone());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !paths.is_empty(),
+                                                egui::Button::new("Delete all"),
+                                            )
+                                            .clicked()
+                                        {
+                                            delete_targets.extend(paths.iter().cloned());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+
+                            if paths.is_empty() {
+                                ui.allocate_space(egui::vec2(
+                                    inner_width,
+                                    SUMMARY_EMPTY_DROP_HEIGHT,
+                                ));
+                            } else {
+                                let columns = (((inner_width + SUMMARY_CARD_SPACING)
+                                    / (SUMMARY_THUMB_EDGE + SUMMARY_CARD_SPACING))
+                                    .floor()
+                                    as usize)
+                                    .max(1);
+                                let card_height = SUMMARY_THUMB_EDGE
+                                    + SUMMARY_LABEL_HEIGHT
+                                    + ui.spacing().item_spacing.y;
+                                for row in paths.chunks(columns) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = SUMMARY_CARD_SPACING;
+                                        for path in row {
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(SUMMARY_THUMB_EDGE, card_height),
+                                                egui::Layout::top_down(egui::Align::Center),
+                                                |ui| {
+                                                    let (rect, response) = ui.allocate_exact_size(
+                                                        egui::vec2(
+                                                            SUMMARY_THUMB_EDGE,
+                                                            SUMMARY_THUMB_EDGE,
+                                                        ),
+                                                        egui::Sense::click_and_drag(),
+                                                    );
+                                                    let response = if active_drag.is_none() {
+                                                        response.on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                    } else {
+                                                        response
+                                                    };
+                                                    let alpha = if active_drag.as_deref()
+                                                        == Some(path.as_path())
+                                                    {
+                                                        0.35
+                                                    } else {
+                                                        1.0
+                                                    };
+                                                    paint_thumbnail(
+                                                        ui.painter(),
+                                                        rect,
+                                                        thumbs.get(path),
+                                                        bg_fill,
+                                                        weak_text,
+                                                        alpha,
+                                                    );
+                                                    let is_selected = self.selected.contains(path);
+                                                    if is_selected {
+                                                        ui.painter().rect_stroke(
+                                                            rect,
+                                                            2.0,
+                                                            selection_stroke,
+                                                            egui::StrokeKind::Middle,
+                                                        );
+                                                    } else if response.hovered()
+                                                        && active_drag.is_none()
+                                                    {
+                                                        ui.painter().rect_stroke(
+                                                            rect,
+                                                            2.0,
+                                                            hover_stroke,
+                                                            egui::StrokeKind::Middle,
+                                                        );
+                                                    }
+
+                                                    let trash_rect = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            rect.right()
+                                                                - TRASH_BUTTON_SIZE
+                                                                - TRASH_BUTTON_INSET,
+                                                            rect.top() + TRASH_BUTTON_INSET,
+                                                        ),
+                                                        egui::vec2(
+                                                            TRASH_BUTTON_SIZE,
+                                                            TRASH_BUTTON_SIZE,
+                                                        ),
+                                                    );
+                                                    let trash_response =
+                                                        icons::trash_overlay_button(
+                                                            ui,
+                                                            trash_rect,
+                                                            ui.make_persistent_id((
+                                                                "cull-summary-trash",
+                                                                path,
+                                                            )),
+                                                            "Move to trash",
+                                                        );
+
+                                                    if trash_response.clicked() {
+                                                        delete_targets.push(path.clone());
+                                                    } else if !trash_response.hovered() {
+                                                        if response.drag_started() {
+                                                            egui::DragAndDrop::set_payload(
+                                                                ctx,
+                                                                path.clone(),
+                                                            );
+                                                        }
+                                                        if response.clicked() {
+                                                            toggle_targets.push(path.clone());
+                                                        }
+                                                        if response.double_clicked() {
+                                                            open_review_target = Some(path.clone());
+                                                        }
+                                                    }
+
+                                                    let name = path
+                                                        .file_name()
+                                                        .map(|name| {
+                                                            name.to_string_lossy().into_owned()
+                                                        })
+                                                        .unwrap_or_default();
+                                                    ui.add_sized(
+                                                        egui::vec2(
+                                                            SUMMARY_THUMB_EDGE,
+                                                            SUMMARY_LABEL_HEIGHT,
+                                                        ),
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&name).small(),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(name);
+                                                },
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(SUMMARY_CARD_SPACING);
+                                }
                             }
                         });
+
+                    let payload: Option<PathBuf> =
+                        egui::DragAndDrop::payload::<PathBuf>(ctx).map(|data| (*data).clone());
+                    let mut drop_rect = group_response.response.rect;
+                    drop_rect.max.x = drop_rect.min.x + full_width;
+                    let hit_rect = drop_rect.intersect(scroll_clip);
+                    let pointer_in_group =
+                        hit_rect.is_positive() && ui.rect_contains_pointer(hit_rect);
+                    if payload.is_some() && pointer_in_group {
+                        ui.painter().rect_filled(
+                            drop_rect,
+                            4.0,
+                            flag_color(flag).gamma_multiply(0.12),
+                        );
+                        ui.painter().rect_stroke(
+                            drop_rect,
+                            4.0,
+                            egui::Stroke::new(2.0, flag_color(flag)),
+                            egui::StrokeKind::Inside,
+                        );
                     }
-                })
-                .response
-                .rect;
-            let payload: Option<PathBuf> =
-                egui::DragAndDrop::payload::<PathBuf>(ui.ctx()).map(|data| (*data).clone());
-            let hovered = payload.is_some()
-                && (header_response.hovered() || ui.rect_contains_pointer(group_rect));
-            if hovered {
-                ui.painter().rect_stroke(
-                    group_rect.expand(4.0),
-                    4.0,
-                    egui::Stroke::new(2.0, flag_color(flag)),
-                    egui::StrokeKind::Middle,
-                );
+                    if let Some(payload) = payload {
+                        if pointer_released && pointer_in_group {
+                            drop_target = Some((payload, flag));
+                        }
+                    }
+                    if group_index + 1 < groups.len() {
+                        ui.separator();
+                    }
+                }
+            });
+
+        for path in toggle_targets {
+            self.toggle_selected(&path);
+        }
+        if let Some(path) = open_review_target {
+            if let Some(position) = self.files.iter().position(|file| file == &path) {
+                self.go_to(position);
+                self.summary = false;
+                ctx.request_repaint();
             }
-            if let Some(payload) = payload {
-                if ui.input(|input| input.pointer.any_released())
-                    && (header_response.hovered() || ui.rect_contains_pointer(group_rect))
+        }
+
+        if !pointer_released {
+            if let Some(dragged_path) = egui::DragAndDrop::payload::<PathBuf>(ctx) {
+                if let Some(pointer_pos) =
+                    ctx.pointer_interact_pos().or_else(|| ctx.pointer_hover_pos())
                 {
-                    drop_target = Some((payload, flag));
+                    let layer_id = egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::new("cull-dnd-preview"),
+                    );
+                    let preview_painter = ctx.layer_painter(layer_id);
+                    let preview_rect = egui::Rect::from_center_size(
+                        pointer_pos,
+                        egui::vec2(SUMMARY_DRAG_PREVIEW_EDGE, SUMMARY_DRAG_PREVIEW_EDGE),
+                    );
+                    paint_thumbnail(
+                        &preview_painter,
+                        preview_rect,
+                        thumbs.get(dragged_path.as_path()),
+                        bg_fill,
+                        weak_text,
+                        0.85,
+                    );
                 }
             }
         }
-        if egui::DragAndDrop::payload::<PathBuf>(ui.ctx()).is_some()
-            && ui.input(|input| input.pointer.any_released())
-        {
-            egui::DragAndDrop::clear_payload(ui.ctx());
-            self.drag_flag = None;
+        if egui::DragAndDrop::payload::<PathBuf>(ctx).is_some() && pointer_released {
+            egui::DragAndDrop::clear_payload(ctx);
         }
         if let Some((path, flag)) = drop_target {
             self.flags.insert(path.clone(), flag);
             persist_flag(&path, flag);
-            egui::DragAndDrop::clear_payload(ui.ctx());
-            self.drag_flag = None;
+            egui::DragAndDrop::clear_payload(ctx);
             action = CullDialogAction::Flagged(path, flag);
         }
-        if let Some(path) = delete_target {
-            match trash::delete(&path) {
-                Ok(()) => {
-                    self.files.retain(|file| file != &path);
-                    self.flags.remove(&path);
-                    if self.index >= self.files.len() {
-                        self.index = self.files.len().saturating_sub(1);
-                    }
-                    self.reset_view();
-                    action = CullDialogAction::Deleted(path);
+        if !delete_targets.is_empty() {
+            let mut deleted = Vec::new();
+            let mut errors = Vec::new();
+            let mut seen = HashSet::new();
+            for path in delete_targets {
+                if !seen.insert(path.clone()) {
+                    continue;
                 }
-                Err(error) => {
-                    action = CullDialogAction::DeleteFailed(error.to_string());
+                match delete_image_with_sidecar(&path, trash_path) {
+                    Ok(()) => deleted.push(path),
+                    Err(error) => errors.push(error),
                 }
+            }
+            for error in &errors {
+                eprintln!("[lowlab] cull delete failed: {error}");
+            }
+            if !deleted.is_empty() {
+                self.apply_deleted_paths(&deleted);
+                action = CullDialogAction::Deleted(deleted);
+            } else if let Some(error) = errors.into_iter().next() {
+                action = CullDialogAction::DeleteFailed(error);
             }
         }
         action
@@ -709,7 +951,7 @@ impl CullDialog {
 pub enum CullDialogAction {
     Open,
     Flagged(PathBuf, CullFlag),
-    Deleted(PathBuf),
+    Deleted(Vec<PathBuf>),
     DeleteFailed(String),
     Close,
 }
@@ -717,6 +959,56 @@ pub enum CullDialogAction {
 #[derive(Default)]
 struct ImageAction {
     flag: Option<(PathBuf, CullFlag)>,
+}
+
+fn trash_path(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|error| error.to_string())
+}
+
+fn delete_image_with_sidecar<F>(path: &Path, mut delete_file: F) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<(), String>,
+{
+    delete_file(path)?;
+    let sidecar = sidecar::sidecar_path(path);
+    if std::fs::symlink_metadata(&sidecar).is_ok() {
+        delete_file(&sidecar)?;
+    }
+    Ok(())
+}
+
+fn paint_thumbnail(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    thumb: Option<&Option<egui::TextureHandle>>,
+    bg_fill: egui::Color32,
+    weak_text: egui::Color32,
+    alpha: f32,
+) {
+    painter.rect_filled(rect, 2.0, bg_fill.gamma_multiply(alpha));
+    if let Some(Some(texture)) = thumb {
+        let size = texture.size_vec2();
+        if size.x > 0.0 && size.y > 0.0 {
+            let scale = (rect.width() / size.x).min(rect.height() / size.y);
+            painter.image(
+                texture.id(),
+                egui::Rect::from_center_size(
+                    rect.center(),
+                    egui::vec2(size.x * scale, size.y * scale),
+                ),
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE.gamma_multiply(alpha),
+            );
+        }
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "…",
+            egui::FontId::proportional(16.0),
+            weak_text.gamma_multiply(alpha),
+        );
+    }
 }
 
 fn flag_color(flag: CullFlag) -> egui::Color32 {
@@ -810,16 +1102,202 @@ mod tests {
             dialog.set_current_flag(CullFlag::Red),
             Some((first, CullFlag::Red))
         );
+        assert!(!dialog.summary);
         assert_eq!(dialog.current_path(), Some(&second));
         assert_eq!(
             dialog.set_current_flag(CullFlag::None),
             Some((second.clone(), CullFlag::None))
         );
+        assert!(!dialog.summary);
         assert_eq!(dialog.current_path(), Some(&second));
 
         drop(dialog);
         if let Err(error) = std::fs::remove_dir_all(&folder) {
             panic!("test cleanup failed: {error}");
         }
+    }
+
+    #[test]
+    fn rating_last_image_switches_to_summary() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("lowlab-cull-last-{suffix}"));
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            panic!("test setup failed: {error}");
+        }
+        let first = folder.join("first.jpg");
+        let second = folder.join("second.jpg");
+        let mut dialog = CullDialog::new(vec![first.clone(), second.clone()], HashMap::new());
+
+        assert_eq!(
+            dialog.set_current_flag(CullFlag::Green),
+            Some((first.clone(), CullFlag::Green))
+        );
+        assert!(!dialog.summary);
+        assert_eq!(dialog.current_path(), Some(&second));
+
+        assert_eq!(
+            dialog.set_current_flag(CullFlag::Yellow),
+            Some((second, CullFlag::Yellow))
+        );
+        assert!(dialog.summary);
+
+        let mut single = CullDialog::new(vec![first.clone()], HashMap::new());
+        assert_eq!(
+            single.set_current_flag(CullFlag::Red),
+            Some((first, CullFlag::Red))
+        );
+        assert!(single.summary);
+
+        drop(dialog);
+        drop(single);
+        if let Err(error) = std::fs::remove_dir_all(&folder) {
+            panic!("test cleanup failed: {error}");
+        }
+    }
+
+    #[test]
+    fn cull_dialog_covers_ninety_percent_across_modes_and_resizes() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let thumbs = HashMap::new();
+        let mut dialog = CullDialog::new(
+            vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")],
+            HashMap::new(),
+        );
+
+        let window_id = egui::Id::new(CULL_WINDOW_ID);
+        let run_and_measure = |dialog: &mut CullDialog, size: egui::Vec2| -> egui::Rect {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            // Run two frames so egui Area/Resize state settles on the requested size.
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(input.clone(), |ui| {
+                    let _ = dialog.show(ui.ctx(), &thumbs);
+                });
+                output.textures_delta.clear();
+            }
+            ctx.memory(|mem| mem.area_rect(window_id))
+                .unwrap_or_else(|| panic!("cull dialog area rect missing"))
+        };
+
+        let assert_ninety_percent = |rect: egui::Rect, viewport: egui::Vec2, label: &str| {
+            let expected_size = viewport * 0.9;
+            let expected_min = egui::pos2(viewport.x * 0.05, viewport.y * 0.05);
+            assert!(
+                (rect.width() - expected_size.x).abs() <= 2.0
+                    && (rect.height() - expected_size.y).abs() <= 2.0,
+                "{label}: expected size ~{expected_size:?}, got {:?}",
+                rect.size()
+            );
+            assert!(
+                (rect.min.x - expected_min.x).abs() <= 2.0
+                    && (rect.min.y - expected_min.y).abs() <= 2.0,
+                "{label}: expected pos ~{expected_min:?}, got {:?}",
+                rect.min
+            );
+        };
+
+        let viewport = egui::vec2(1000.0, 800.0);
+        let review_rect = run_and_measure(&mut dialog, viewport);
+        assert_ninety_percent(review_rect, viewport, "review");
+
+        dialog.summary = true;
+        let summary_rect = run_and_measure(&mut dialog, viewport);
+        assert_ninety_percent(summary_rect, viewport, "summary");
+
+        let resized = egui::vec2(1400.0, 900.0);
+        let resized_rect = run_and_measure(&mut dialog, resized);
+        assert_ninety_percent(resized_rect, resized, "resized summary");
+
+        let mut empty = CullDialog::new(Vec::new(), HashMap::new());
+        let empty_rect = run_and_measure(&mut empty, viewport);
+        assert_ninety_percent(empty_rect, viewport, "empty");
+    }
+
+    #[test]
+    fn delete_image_with_sidecar_deletes_paired_sidecar_when_present() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!("lowlab-cull-sidecar-del-{suffix}"));
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            panic!("test setup failed: {error}");
+        }
+        let with_sidecar = folder.join("shot_a.nef");
+        let sidecar_file = sidecar::sidecar_path(&with_sidecar);
+        let without_sidecar = folder.join("shot_b.nef");
+        std::fs::write(&with_sidecar, b"raw").unwrap();
+        std::fs::write(&sidecar_file, b"schema_version = 1\n").unwrap();
+        std::fs::write(&without_sidecar, b"raw").unwrap();
+
+        let mut deleted = Vec::new();
+        assert_eq!(
+            delete_image_with_sidecar(&with_sidecar, |path| {
+                deleted.push(path.to_path_buf());
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(deleted, vec![with_sidecar.clone(), sidecar_file.clone()]);
+
+        deleted.clear();
+        assert_eq!(
+            delete_image_with_sidecar(&without_sidecar, |path| {
+                deleted.push(path.to_path_buf());
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(deleted, vec![without_sidecar]);
+
+        // If deleting the image fails, the sidecar must not be touched.
+        deleted.clear();
+        let failed = delete_image_with_sidecar(&with_sidecar, |path| {
+            deleted.push(path.to_path_buf());
+            Err("permission denied".to_string())
+        });
+        assert!(failed.is_err());
+        assert_eq!(deleted, vec![with_sidecar]);
+
+        if let Err(error) = std::fs::remove_dir_all(&folder) {
+            panic!("test cleanup failed: {error}");
+        }
+    }
+
+    #[test]
+    fn toggle_selection_and_batch_delete_cleans_up_state() {
+        let a = PathBuf::from("a.jpg");
+        let b = PathBuf::from("b.jpg");
+        let c = PathBuf::from("c.jpg");
+        let mut flags = HashMap::new();
+        flags.insert(a.clone(), CullFlag::Red);
+        flags.insert(b.clone(), CullFlag::Red);
+        flags.insert(c.clone(), CullFlag::Green);
+
+        let mut dialog = CullDialog::new(vec![a.clone(), b.clone(), c.clone()], flags);
+        dialog.index = 2;
+
+        dialog.toggle_selected(&a);
+        dialog.toggle_selected(&b);
+        assert!(dialog.selected.contains(&a));
+        assert!(dialog.selected.contains(&b));
+
+        dialog.toggle_selected(&a);
+        assert!(!dialog.selected.contains(&a));
+        assert!(dialog.selected.contains(&b));
+
+        dialog.apply_deleted_paths(&[b.clone(), c.clone()]);
+        assert_eq!(dialog.files, vec![a.clone()]);
+        assert!(dialog.selected.is_empty());
+        assert!(!dialog.flags.contains_key(&b));
+        assert!(!dialog.flags.contains_key(&c));
+        assert_eq!(dialog.flags.get(&a), Some(&CullFlag::Red));
+        assert_eq!(dialog.index, 0);
     }
 }

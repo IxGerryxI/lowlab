@@ -230,7 +230,9 @@ pub fn chevron(ui: &mut egui::Ui, open: bool) -> egui::Response {
     let width = ui.spacing().icon_width;
     let (id, rect) = ui.allocate_space(egui::vec2(width, width));
     let moved = rect.translate(egui::vec2(0.0, CHEVRON_Y_OFFSET));
-    let response = ui.interact(moved, id, egui::Sense::click());
+    let response = ui
+        .interact(moved, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     egui::containers::collapsing_header::paint_default_icon(
         ui,
         if open { 1.0 } else { 0.0 },

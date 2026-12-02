@@ -3,7 +3,10 @@
 use eframe::egui;
 
 const MORE_VERTICAL: &[u8] = include_bytes!("../../assets/icons/more-vertical.svg");
-const BROOM: &[u8] = include_bytes!("../../assets/icons/broom.svg");
+const CULL: &[u8] = include_bytes!("../../assets/icons/cull.svg");
+const CLOSE: &[u8] = include_bytes!("../../assets/icons/close.svg");
+const ARROW_LEFT: &[u8] = include_bytes!("../../assets/icons/arrow-left.svg");
+const TRASH: &[u8] = include_bytes!("../../assets/icons/trash.svg");
 const CHEVRON_LEFT: &[u8] = include_bytes!("../../assets/icons/chevron-left.svg");
 const CHEVRON_RIGHT: &[u8] = include_bytes!("../../assets/icons/chevron-right.svg");
 const ZOOM_RESET: &[u8] = include_bytes!("../../assets/icons/zoom-reset.svg");
@@ -30,7 +33,9 @@ fn svg_button(
 ) -> egui::Response {
     let image =
         svg_image(uri, bytes, icon_size, ui.visuals().text_color()).sense(egui::Sense::click());
-    ui.add_sized(button_size, image).on_hover_text(tooltip)
+    ui.add_sized(button_size, image)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }
 
 pub fn vertical_dots_menu<R>(
@@ -57,15 +62,59 @@ pub fn vertical_dots_menu<R>(
     menu
 }
 
-pub fn broom_button(ui: &mut egui::Ui) -> egui::Response {
+pub fn cull_button(ui: &mut egui::Ui) -> egui::Response {
     svg_button(
         ui,
-        "bytes://broom.svg",
-        BROOM,
+        "bytes://cull.svg",
+        CULL,
         egui::vec2(22.0, 22.0),
         egui::vec2(30.0, 30.0),
         "Cull images",
     )
+}
+
+pub fn close_button(ui: &mut egui::Ui) -> egui::Response {
+    svg_button(
+        ui,
+        "bytes://close.svg",
+        CLOSE,
+        egui::vec2(16.0, 16.0),
+        egui::vec2(26.0, 26.0),
+        "Close",
+    )
+}
+
+pub fn back_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    svg_button(
+        ui,
+        "bytes://arrow-left.svg",
+        ARROW_LEFT,
+        egui::vec2(20.0, 20.0),
+        egui::vec2(28.0, 28.0),
+        tooltip,
+    )
+}
+
+pub fn trash_overlay_button(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id: egui::Id,
+    tooltip: &str,
+) -> egui::Response {
+    let response = ui
+        .interact(rect, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let fill = if response.hovered() {
+        egui::Color32::from_rgba_unmultiplied(190, 45, 45, 225)
+    } else {
+        egui::Color32::from_black_alpha(170)
+    };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    let icon_size = egui::vec2(16.0, 16.0);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), icon_size);
+    svg_image("bytes://trash.svg", TRASH, icon_size, egui::Color32::WHITE).paint_at(ui, icon_rect);
+    response
 }
 
 pub enum Chevron {

@@ -7,7 +7,7 @@
 ## Ready
 
 - **Phase 2 — Adjustments pipeline:** nine adjustment stages on f32 linear buffers; latest-wins preview rendering; preview texture discipline. Open design item: viewport-resolution preview strategy (spike showed half-size is 1–2s, too slow for live sliders).
-- **Sidecar schema v1 design:** TOML layout with schema version; global metadata vs. per-edit state; frozen preset-parameter block; reserved mask-definition section; reserved crop/rotate parameters; multi-edit collection keyed by stable ids. Design doc before code.
+- **Sidecar schema v1 completion (partially done):** core TOML v1 layout, `schema_version = 1`, global `metadata` (`rating_override`, `cull_flag`), multi-edit `VirtualEdit` collection keyed by stable UUIDs, and debounced async worker are implemented (`src/core/sidecar.rs`, `src/core/sidecar_worker.rs`). Still remaining: all 9 adjustment fields (currently only `exposure_ev`), frozen preset-parameter block, reserved mask-definition section, reserved crop/rotate parameters, and design doc (if still desired).
 
 ## Open design items (for their phases, not actionable yet)
 
@@ -34,3 +34,12 @@
   - All unit tests pass (11/11); smoke decode on real NEF passes (1.77s debug, 0.9s release).
   - Release binary: 26MB, static-linked (glibc-only: libc/libm/ld/vdso).
   - GUI verified: window opens, NEF decodes and displays with correct colors and zoom/pan.
+- **Library, browsing, import, culling, metadata & persistence (post-Phase 1, ahead of Phase 2/3):**
+  - App shell layout: top header (`Library` / `Develop` tabs + placeholder Settings modal), footer status line, collapsible left sidebar (`Folders`, placeholder `Collections`, pinned `Import` button), right metadata & rating sidebar.
+  - Multi-root folder browsing (`src/ui/sidebar.rs`, `src/ui/folder_tree.rs`): add/remove root folders, "Show folders only" toggle, "Show in explorer" context menu, live recursive filesystem watching (`src/core/fs_watch.rs`).
+  - Library thumbnail grid (`src/ui/library.rs`, `src/core/thumb_worker.rs`): async embedded-RAW and display-image thumbnail streaming, subfolder inclusion/grouping toggles, images-only toggle, sorting (capture date / rating), filtering (camera, lens, minimum rating).
+  - Non-RAW display image viewing (`src/core/loader.rs`): JPEG, PNG, WebP, BMP, GIF, TIFF with EXIF orientation, plus embedded EXIF/LibRaw metadata extraction (including verified Nikon lens ID table) and right-sidebar File/Camera/GPS inspector (`src/ui/file_info.rs`).
+  - Import dialog & worker (`src/ui/import_dialog.rs`, `src/ui/mounts.rs`, `src/core/import.rs`): Linux `/proc/mounts` drive tree with live mount watching, thumbnail selection grid, destination tree + safe subfolder creation, Move/Copy background transfer with progress bar, collision skipping, and paired `.lowlab` sidecar transfer.
+  - Culling dialog (`src/ui/cull_dialog.rs`, `src/core/pipeline_bridge.rs`): single-image review with background preview decoding, zoom/pan, Red/Yellow/Green/Clear flags with keyboard shortcuts, horizontal filmstrip, and grouped summary view with drag-and-drop re-flagging and OS trash deletion.
+  - Sidecar persistence v1 foundation (`src/core/sidecar.rs`, `src/core/sidecar_worker.rs`, `src/ui/sidecar_controls.rs`): `image.<ext>.lowlab` TOML with `schema_version = 1`, global `rating_override` & `cull_flag`, UUID-keyed multi-edit `VirtualEdit` backend (CRUD + unit tests; UI deferred), atomic writes, debounced async worker (300ms + flush on shutdown), and 0–5 star rating controls in the right sidebar.
+  - Global preferences persistence (`src/core/settings.rs`): bundled SQLite database (`settings.sqlite3`) on a debounced background worker storing library roots, sidebar/library toggles, sort order, and import mode.

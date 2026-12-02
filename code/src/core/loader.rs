@@ -72,6 +72,7 @@ pub struct ImageMetadata {
     pub model: String,
     pub lens_make: String,
     pub lens_name: String,
+    pub lens_spec: Option<String>,
     pub captured_at: Option<String>,
     /// Unix seconds for ordering. EXIF's timezone-free local timestamps are
     /// interpreted as UTC; filesystem timestamps are absolute Unix time.
@@ -326,36 +327,50 @@ fn configure_camera_linear_output(raw: &mut RawImage) {
 pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
     let data = raw.as_ref();
     let lens = raw.lens_info();
+    let makernote_lens = c_char_array_to_string(&data.lens.makernotes.Lens);
     let resolved_nikon_lens = resolve_nikon_lens_name(
         data.lens.nikon.LensIDNumber,
         data.lens.nikon.LensFStops,
         data.lens.nikon.MCUVersion,
         data.lens.nikon.LensType,
     );
-    let mut lens_name = first_nonempty(&lens.lens_name, &exif.lens_name);
-    if lens_name.is_empty() {
-        lens_name = resolved_nikon_lens.map_or_else(
-            || {
-                let lens_id = data.lens.nikon.LensIDNumber;
-                if lens_id != 0 && lens_id != u8::MAX {
-                    format!("Lens ID 0x{lens_id:02X}")
-                } else {
-                    String::new()
-                }
-            },
-            str::to_string,
-        );
-    }
-    let mut lens_make = if resolved_nikon_lens.is_some() {
-        // Resolved labels include the manufacturer, so do not duplicate it
-        // in the camera-info row.
-        String::new()
-    } else {
-        first_nonempty(&lens.lens_make, &exif.lens_make)
-    };
-    if lens_make.is_empty() && lens_name.starts_with("Lens ID") {
-        lens_make = "Nikon".to_string();
-    }
+    let lens_spec = exif
+        .lens_spec
+        .clone()
+        .or_else(|| {
+            format_lens_spec(
+                data.lens.MinFocal,
+                data.lens.MaxFocal,
+                data.lens.MaxAp4MinFocal,
+                data.lens.MaxAp4MaxFocal,
+            )
+        })
+        .or_else(|| {
+            format_lens_spec(
+                data.lens.makernotes.MinFocal,
+                data.lens.makernotes.MaxFocal,
+                data.lens.makernotes.MaxAp4MinFocal,
+                data.lens.makernotes.MaxAp4MaxFocal,
+            )
+        })
+        .or_else(|| {
+            format_lens_spec(
+                data.lens.dng.MinFocal,
+                data.lens.dng.MaxFocal,
+                data.lens.dng.MaxAp4MinFocal,
+                data.lens.dng.MaxAp4MaxFocal,
+            )
+        });
+    let (lens_make, lens_name) = resolve_lens_label(
+        &lens.lens_make,
+        &exif.lens_make,
+        &lens.lens_name,
+        &makernote_lens,
+        &exif.lens_name,
+        resolved_nikon_lens,
+        lens_spec.as_deref(),
+        data.lens.nikon.LensIDNumber,
+    );
     // LibRaw reports a zero timestamp when it found no date; treat that as
     // absent so the filesystem date fallback can still fill it in.
     let datetime = raw.datetime().filter(|_| data.other.timestamp != 0);
@@ -368,6 +383,7 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
             model: first_nonempty(&raw.model(), &exif.model),
             lens_make,
             lens_name,
+            lens_spec,
             captured_at: exif
                 .captured_at
                 .or_else(|| datetime.map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())),
@@ -394,6 +410,133 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
         // `Err` means LibRaw found no GPS EXIF block.
         gps: rsraw::GpsInfo::try_from_raw(data.other.parsed_gps).ok(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_lens_label(
+    libraw_make: &str,
+    exif_make: &str,
+    libraw_model: &str,
+    makernote_model: &str,
+    exif_model: &str,
+    resolved_nikon: Option<&str>,
+    spec: Option<&str>,
+    nikon_lens_id: u8,
+) -> (String, String) {
+    let raw_make = first_nonempty(libraw_make, exif_make);
+    let explicit_model = first_nonempty(
+        libraw_model,
+        &first_nonempty(makernote_model, exif_model),
+    );
+    if !explicit_model.is_empty() {
+        let lens_name = match spec {
+            Some(spec) if !explicit_model.to_ascii_lowercase().contains("mm") => {
+                format!("{explicit_model} {spec}")
+            }
+            _ => explicit_model,
+        };
+        let lens_make = dedupe_lens_make(&raw_make, &lens_name);
+        return (lens_make, lens_name);
+    }
+    if let Some(nikon_name) = resolved_nikon {
+        // Resolved Nikon labels already include the manufacturer.
+        return (String::new(), nikon_name.to_string());
+    }
+    if let Some(spec) = spec {
+        let lens_name = spec.to_string();
+        let lens_make = dedupe_lens_make(&raw_make, &lens_name);
+        return (lens_make, lens_name);
+    }
+    if nikon_lens_id != 0 && nikon_lens_id != u8::MAX {
+        let lens_name = format!("Lens ID 0x{nikon_lens_id:02X}");
+        let lens_make = if raw_make.is_empty() {
+            "Nikon".to_string()
+        } else {
+            raw_make
+        };
+        return (lens_make, lens_name);
+    }
+    (raw_make, String::new())
+}
+
+fn dedupe_lens_make(make: &str, name: &str) -> String {
+    let make = make.trim();
+    if make.is_empty() {
+        return String::new();
+    }
+    let name_lower = name.trim().to_ascii_lowercase();
+    let make_lower = make.to_ascii_lowercase();
+    if name_lower.starts_with(&make_lower) {
+        String::new()
+    } else {
+        make.to_string()
+    }
+}
+
+fn format_lens_spec(
+    min_focal: f32,
+    max_focal: f32,
+    max_ap_min: f32,
+    max_ap_max: f32,
+) -> Option<String> {
+    if !min_focal.is_finite() || min_focal <= 0.0 {
+        return None;
+    }
+    let max_focal = if max_focal.is_finite() && max_focal > 0.0 {
+        max_focal
+    } else {
+        min_focal
+    };
+    let (min_f, max_f) = if min_focal <= max_focal {
+        (min_focal, max_focal)
+    } else {
+        (max_focal, min_focal)
+    };
+    let focal = if (max_f - min_f).abs() < 0.5 {
+        format!("{}mm", format_spec_number(min_f))
+    } else {
+        format!(
+            "{}-{}mm",
+            format_spec_number(min_f),
+            format_spec_number(max_f)
+        )
+    };
+    if max_ap_min.is_finite() && max_ap_min > 0.0 {
+        let max_ap_max = if max_ap_max.is_finite() && max_ap_max > 0.0 {
+            max_ap_max
+        } else {
+            max_ap_min
+        };
+        let aperture = if (max_ap_max - max_ap_min).abs() < 0.05 {
+            format!("f/{}", format_spec_number(max_ap_min))
+        } else {
+            format!(
+                "f/{}-{}",
+                format_spec_number(max_ap_min),
+                format_spec_number(max_ap_max)
+            )
+        };
+        Some(format!("{focal} {aperture}"))
+    } else {
+        Some(focal)
+    }
+}
+
+fn format_spec_number(value: f32) -> String {
+    if (value - value.round()).abs() < 0.05 {
+        format!("{}", value.round() as u32)
+    } else {
+        format!("{value:.1}")
+    }
+}
+
+fn c_char_array_to_string(chars: &[std::ffi::c_char]) -> String {
+    let bytes: Vec<u8> = chars
+        .iter()
+        .take_while(|&&ch| ch != 0)
+        .map(|&ch| ch as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
 /// Exact known Nikon maker-note tuples. LibRaw exposes these four stable
@@ -424,7 +567,20 @@ pub fn read_embedded_metadata(path: &Path) -> ImageMetadata {
     let Ok(exif) = ExifReader::new().read_from_container(&mut BufReader::new(file)) else {
         return ImageMetadata::default();
     };
-    image_metadata_from_exif(&exif)
+    let mut metadata = image_metadata_from_exif(&exif);
+    let (lens_make, lens_name) = resolve_lens_label(
+        "",
+        &metadata.lens_make,
+        "",
+        "",
+        &metadata.lens_name,
+        None,
+        metadata.lens_spec.as_deref(),
+        0,
+    );
+    metadata.lens_make = lens_make;
+    metadata.lens_name = lens_name;
+    metadata
 }
 
 pub(crate) fn read_exif_metadata_from_bytes(bytes: &[u8]) -> ImageMetadata {
@@ -439,6 +595,7 @@ fn image_metadata_from_exif(exif: &exif::Exif) -> ImageMetadata {
     let model = exif_text(exif, &[Tag::Model]).unwrap_or_default();
     let lens_make = exif_text(exif, &[Tag::LensMake]).unwrap_or_default();
     let lens_name = exif_text(exif, &[Tag::LensModel]).unwrap_or_default();
+    let lens_spec = exif_lens_spec(exif);
     let date = exif_text(
         exif,
         &[Tag::DateTimeOriginal, Tag::DateTimeDigitized, Tag::DateTime],
@@ -452,10 +609,36 @@ fn image_metadata_from_exif(exif: &exif::Exif) -> ImageMetadata {
         model,
         lens_make,
         lens_name,
+        lens_spec,
         captured_at: date.as_ref().map(|(formatted, _)| formatted.clone()),
         sort_timestamp: date.map(|(_, timestamp)| timestamp - offset),
         rating: None,
     }
+}
+
+fn exif_lens_spec(exif: &exif::Exif) -> Option<String> {
+    let field = exif
+        .fields()
+        .find(|field| field.tag == Tag::LensSpecification)?;
+    let Value::Rational(values) = &field.value else {
+        return None;
+    };
+    if values.len() < 4 {
+        return None;
+    }
+    let to_f32 = |r: &exif::Rational| {
+        if r.denom != 0 {
+            r.to_f32()
+        } else {
+            0.0
+        }
+    };
+    format_lens_spec(
+        to_f32(&values[0]),
+        to_f32(&values[1]),
+        to_f32(&values[2]),
+        to_f32(&values[3]),
+    )
 }
 
 fn exif_text(exif: &exif::Exif, tags: &[Tag]) -> Option<String> {
@@ -654,6 +837,79 @@ mod tests {
         );
         assert_eq!(resolve_nikon_lens_name(0x82, 0x34, 0x4B, 0x00), None);
         assert_eq!(resolve_nikon_lens_name(0x82, 0x00, 0x00, 0x00), None);
+    }
+
+    #[test]
+    fn formats_lens_specifications() {
+        assert_eq!(
+            format_lens_spec(24.0, 105.0, 4.0, 4.0).as_deref(),
+            Some("24-105mm f/4")
+        );
+        assert_eq!(
+            format_lens_spec(18.0, 105.0, 3.5, 5.6).as_deref(),
+            Some("18-105mm f/3.5-5.6")
+        );
+        assert_eq!(
+            format_lens_spec(50.0, 50.0, 1.8, 1.8).as_deref(),
+            Some("50mm f/1.8")
+        );
+        assert_eq!(format_lens_spec(85.0, 0.0, 0.0, 0.0).as_deref(), Some("85mm"));
+        assert_eq!(format_lens_spec(0.0, 0.0, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn resolves_lens_label_from_model_makernote_spec_and_id_fallback() {
+        // Unknown Nikon Lens ID 0x92 uses the formatted specification instead of "Lens ID 0x92".
+        assert_eq!(
+            resolve_lens_label("", "", "", "", "", None, Some("24-105mm f/4"), 0x92),
+            (String::new(), "24-105mm f/4".to_string())
+        );
+        // Preserves LensMake when recorded alongside a specification.
+        assert_eq!(
+            resolve_lens_label("Sigma", "", "", "", "", None, Some("24-105mm f/4"), 0x92),
+            ("Sigma".to_string(), "24-105mm f/4".to_string())
+        );
+        // MakerNotes lens name takes priority over specification and deduplicates manufacturer.
+        assert_eq!(
+            resolve_lens_label(
+                "Nikon",
+                "",
+                "",
+                "Nikon Z 24-120mm f/4 S",
+                "",
+                None,
+                Some("24-120mm f/4"),
+                0x92
+            ),
+            (String::new(), "Nikon Z 24-120mm f/4 S".to_string())
+        );
+        // Appends specification when model name omits focal length.
+        assert_eq!(
+            resolve_lens_label("Canon", "", "RF L IS USM", "", "", None, Some("24-105mm f/4"), 0),
+            ("Canon".to_string(), "RF L IS USM 24-105mm f/4".to_string())
+        );
+        // Verified Nikon tuple takes priority over bare specification when no explicit model exists.
+        assert_eq!(
+            resolve_lens_label(
+                "",
+                "",
+                "",
+                "",
+                "",
+                Some("Sigma 150-600mm F5-6.3 DG OS HSM | C"),
+                Some("150-600mm f/5-6.3"),
+                0x82
+            ),
+            (
+                String::new(),
+                "Sigma 150-600mm F5-6.3 DG OS HSM | C".to_string()
+            )
+        );
+        // Falls back to Lens ID only when neither model, tuple, nor specification exists.
+        assert_eq!(
+            resolve_lens_label("", "", "", "", "", None, None, 0x92),
+            ("Nikon".to_string(), "Lens ID 0x92".to_string())
+        );
     }
 
     #[test]

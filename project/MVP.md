@@ -1,17 +1,21 @@
 # LowLab MVP
 
-**Status:** CONFIRMED (2026-08-26). Changes to this scope are scope changes and go through DECISIONS.md + CHANGELOG.md.
+**Status:** CONFIRMED (2026-08-26); Library/Import/Culling/Ratings scope additions recorded in DECISIONS.md + CHANGELOG.md (2026-12-02). Further scope changes go through DECISIONS.md + CHANGELOG.md.
 
 ## MVP Goal
 
-The user selects one or more folders, opens a RAW file, applies a preset and/or adjusts nine sliders, and exports a full-resolution sRGB JPEG. Every edit is auto-saved non-destructively into a sidecar file. The original RAW is never modified.
+The user selects one or more folders (or imports files from mounted drives), browses/culls/rates photos in the Library, opens a RAW file, applies a preset and/or adjusts nine sliders, and exports a full-resolution sRGB JPEG. Every edit, rating, and cull flag is auto-saved non-destructively into a sidecar file. The original RAW is never modified.
 
 ## Essential Capabilities
 
-### 1. Folder browsing & file access
-- User selects one or more folders and browses the RAW files inside them.
-- Selecting a file opens it in the editor.
-- No catalog, no database, no import step.
+### 1. Folder browsing, Library, Import & Culling *(implemented)*
+- User configures one or more persistent root folders and browses them via a live-watched folder tree and async Library thumbnail grid.
+- Supports RAW files (25 extensions via LibRaw) and display-only viewing of common non-RAW formats (JPEG, PNG, WebP, BMP, GIF, TIFF with EXIF orientation).
+- Library grid supports subfolder inclusion/grouping, images-only toggle, sorting (capture date, rating), and filtering (camera, lens, minimum rating).
+- Right sidebar displays file stats, camera/lens/exposure/GPS metadata (LibRaw + `kamadak-exif`), and 0–5★ rating controls.
+- Optional Import modal copies or moves selected images (with paired `.lowlab` sidecars) from Linux mounted drives into a Library destination folder.
+- Modal Culling dialog provides single-image review with Red/Yellow/Green/Clear flags, keyboard shortcuts, clickable filmstrip, grouped drag-and-drop summary, and move-to-OS-trash.
+- No image catalog database — folders on disk and per-file sidecars remain the source of truth.
 
 ### 2. Viewport
 - Image viewport is the primary component (per AGENTS.md): zoom/pan, live preview.
@@ -29,11 +33,12 @@ Exposure, white balance, contrast, saturation, vibrance, highlights, shadows, wh
 - User can create own presets (snapshot of current effective adjustment state).
 - Sidecar stores a frozen copy of the applied preset's parameters (edits must stay stable across app versions), plus preset id/name for display.
 
-### 5. Persistence
-- One sidecar per RAW file (`image.NEF.lowlab`), TOML via serde, mandatory schema version.
-- Debounced async auto-save; original RAW never modified.
-- Schema supports multiple edits ("virtual copies") per sidecar.
-- MVP frontend exposes exactly one edit per file — multi-edit UI is deferred but tracked.
+### 5. Persistence *(foundation implemented; Develop/Preset/Mask schema fields pending)*
+- One sidecar per image (`image.<ext>.lowlab`), TOML via serde, mandatory `schema_version = 1`, atomic temp-file writes.
+- Debounced async auto-save (`SidecarWorker`); original RAW never modified.
+- Global sidecar metadata stores `rating_override` and `cull_flag`; per-edit collection (`edits: Vec<VirtualEdit>`, keyed by stable UUID) supports multiple edits ("virtual copies") per sidecar.
+- MVP frontend exposes single-edit development — multi-edit UI is deferred (backend model already built and unit-tested).
+- Global application preferences (library roots, view toggles, sort order, import mode) persist in a bundled SQLite database (`settings.sqlite3` under XDG config).
 
 ### 6. Export
 - JPEG only, full resolution, sRGB output.
@@ -53,8 +58,8 @@ Exposure, white balance, contrast, saturation, vibrance, highlights, shadows, wh
 - Masking UI (backend readiness only).
 - Multiple-edits UI (schema/backend only).
 - Non-JPEG export (TIFF/PNG/16-bit); non-sRGB output.
-- Crop/rotate — not in the user's adjustment list (flagged as open question).
-- Catalog/database, ratings, metadata editing.
+- Crop/rotate — deferred to early post-MVP (Phase 5.5; see DECISIONS.md).
+- Image catalog/library database and general EXIF/IPTC/XMP metadata editing (star ratings and cull flags in `.lowlab` sidecars and global SQLite app preferences are included).
 - Windows/macOS.
 
 ## Success Criteria
@@ -74,8 +79,9 @@ Exposure, white balance, contrast, saturation, vibrance, highlights, shadows, wh
 - "Create preset" snapshots the current effective adjustment state as the new preset's parameters.
 - White-balance stage is implemented on channel-level multipliers (full-spectrum friendly; see PROJECT.md). MVP WB UI shape is decided in Phase 2; no MVP scope addition.
 
-## Open Questions (small, non-blocking)
+## Open Questions
 
-1. Switching presets: do user slider corrections persist or reset? Default assumption: they persist.
-2. Crop/rotate intentionally left out of the adjustment list? AGENTS.md mentions crop settings as example per-edit state.
-3. RAW bindings crate choice (libraw-rs vs. rsraw) — escalated decision, see DECISIONS.md.
+None — all MVP open questions were resolved in [DECISIONS.md](DECISIONS.md):
+1. Switching presets: user slider corrections persist (2026-08-26).
+2. Crop/rotate: out of MVP, scheduled as early post-MVP Phase 5.5 (2026-08-26).
+3. RAW bindings crate: `rsraw` adopted and vendored (2026-08-26 / 2026-08-27).

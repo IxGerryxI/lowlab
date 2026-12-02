@@ -23,7 +23,7 @@ use crate::core::{AppState, LoadStatus};
 use crate::ui::file_info::{self, FileInfo};
 use crate::ui::header::{self, MainTab};
 use crate::ui::import_dialog::{self, ImportDialogState};
-use crate::ui::library::LibraryState;
+use crate::ui::library::{LibraryAction, LibraryState};
 use crate::ui::settings;
 use crate::ui::sidebar::{self, SidebarAction, SidebarState};
 use crate::ui::sidecar_controls::{self, SidecarUiResult};
@@ -91,8 +91,9 @@ impl LowLabApp {
         settings_error: Option<String>,
     ) -> Self {
         egui_extras::install_image_loaders(&ctx);
-        ctx.style_mut_of(ctx.theme(), |style| {
+        ctx.all_styles_mut(|style| {
             style.spacing.button_padding = egui::vec2(16.0, 8.0);
+            style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         });
         let sidebar = SidebarState::new(
             ctx.clone(),
@@ -235,12 +236,14 @@ impl eframe::App for LowLabApp {
             });
         self.handle_sidecar_ui_result(sidecar_result);
 
-        let mut open_from_library = None;
+        let mut library_action = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
-            open_from_library = self.main_area(ui);
+            library_action = self.main_area(ui);
         });
-        if let Some(path) = open_from_library {
-            self.open_file(path);
+        match library_action {
+            Some(LibraryAction::SelectFile(path)) => self.select_library_file(path),
+            Some(LibraryAction::OpenFile(path)) => self.open_file(path),
+            None => {}
         }
 
         if self.settings_open {
@@ -295,13 +298,13 @@ impl LowLabApp {
 
     fn current_image_metadata(&self) -> Option<&ImageMetadata> {
         let info = self.file_info.as_ref()?;
-        let current = self.state.current()?;
-        let metadata = match &current.content {
+        let from_loaded = self.state.current().and_then(|current| match &current.content {
             LoadedContent::Raw { loaded, .. } => {
                 (loaded.path == info.path).then_some(&loaded.metadata.image)
             }
             LoadedContent::Display(image) => (image.path == info.path).then_some(&image.metadata),
-        }?;
+        });
+        let metadata = from_loaded.or_else(|| self.library.image_metadata(&info.path))?;
         metadata.has_displayable_info().then_some(metadata)
     }
 
@@ -311,6 +314,18 @@ impl LowLabApp {
         match &current.content {
             LoadedContent::Raw { loaded, .. } if loaded.path == info.path => Some(&loaded.metadata),
             _ => None,
+        }
+    }
+
+    fn select_library_file(&mut self, path: PathBuf) {
+        self.file_info = FileInfo::from_path(&path);
+        self.sidebar.select_file(path.clone());
+        let already_active = self
+            .active_sidecar
+            .as_ref()
+            .is_some_and(|active| active.path == path);
+        if !already_active {
+            self.load_sidecar(&path);
         }
     }
 
@@ -375,7 +390,9 @@ impl LowLabApp {
                                 exists,
                                 save_error: None,
                             };
-                            if !self.state.request_matches(&image, &adjustments) {
+                            if !self.library.show_grid()
+                                && !self.state.request_matches(&image, &adjustments)
+                            {
                                 self.state.open_file_with_adjustments(image, adjustments);
                             }
                         }
@@ -496,13 +513,13 @@ impl LowLabApp {
     }
 
     /// Main content: the info line, then the viewport.
-    fn main_area(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+    fn main_area(&mut self, ui: &mut egui::Ui) -> Option<LibraryAction> {
         if self.library.show_grid() {
-            let opened = self
+            let action = self
                 .library
                 .show(ui, self.sidebar.selected_file().map(PathBuf::as_path));
             self.library.show_cull_dialog(ui.ctx());
-            return opened;
+            return action;
         }
         self.info_line(ui);
         ui.separator();

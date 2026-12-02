@@ -1,5 +1,19 @@
 # LowLab Changelog
 
+## 2026-12-02 — Documentation sync: Library, import, culling, metadata & persistence implemented
+
+Features implemented in `code/` after Phase 1 (built ahead of Phases 2 & 3; docs synced on 2026-12-02):
+
+- **Application shell & navigation** (`ui/app.rs`, `ui/header.rs`, `ui/icons.rs`, `ui/settings.rs`): header with `Library`/`Develop` tabs (rendering diverges in Phase 2) and Settings modal (placeholder); footer status bar; left sidebar (`Folders`, placeholder `Collections`, pinned `Import` button); right metadata & rating sidebar; embedded SVG icon set (`egui_extras`).
+- **Multi-root folder browsing & live watching** (`ui/sidebar.rs`, `ui/folder_tree.rs`, `core/fs_watch.rs`): add/remove root folders, "Show folders only" toggle, "Show in explorer" context menu, recursive debounced filesystem watching (`notify-debouncer-mini`).
+- **Library thumbnail grid** (`ui/library.rs`, `core/thumb_worker.rs`): async background worker streaming embedded RAW previews and downscaled display thumbnails (`≤256px`), followed by metadata and sidecar flags; toggles for subfolders, folder grouping, images-only; sorting (capture date, rating); filtering (camera, lens, minimum rating 1–5★).
+- **Non-RAW display viewing & EXIF metadata** (`core/loader.rs`, `ui/file_info.rs`): viewing support for JPEG, PNG, WebP, BMP, GIF, TIFF with EXIF orientation (`image` crate); embedded EXIF parsing (`kamadak-exif`) combined with LibRaw metadata and verified Nikon lens ID lookup; right-sidebar File, Camera/Exposure, and GPS panels.
+- **Import workflow** (`core/import.rs`, `ui/import_dialog.rs`, `ui/mounts.rs`): 90% modal dialog listing Linux `/proc/mounts` drives with live removable-media mount watching (`MountWatcher`), recursive thumbnail selection grid, destination tree + safe subfolder creation, Move/Copy background transfer with progress bar, collision skipping, cross-device move fallback, and paired `.lowlab` sidecar transfer.
+- **Culling dialog** (`ui/cull_dialog.rs`, `core/pipeline_bridge.rs`): single-image review with background preview decoding, zoom/pan + reset, Red/Yellow/Green/Clear flags (`1`/`2`/`3`/`0`, arrows, `Esc`), horizontal filmstrip, grouped summary screen with drag-and-drop re-flagging, and move-to-OS-trash (`trash` crate).
+- **Sidecar persistence v1 foundation & ratings** (`core/sidecar.rs`, `core/sidecar_worker.rs`, `ui/sidecar_controls.rs`): atomic `image.<ext>.lowlab` TOML files (`schema_version = 1`), global metadata (`rating_override`, `cull_flag`), UUID-keyed multi-edit `VirtualEdit` backend (CRUD + unit tests; UI deferred), debounced async `SidecarWorker` (300 ms + flush on shutdown), and 0–5★ rating controls in the right sidebar. Remaining v1 fields (9 adjustments, frozen preset snapshot, mask & crop/rotate reservations) stay queued for Phases 2–3.
+- **Global preferences persistence** (`core/settings.rs`): bundled SQLite (`rusqlite`, `settings.sqlite3` under XDG config) on a debounced background worker saving library roots, view toggles, sort order, and import mode.
+- **Scope decisions recorded** in `DECISIONS.md` and synced across `PROJECT.md`, `MVP.md`, `ROADMAP.md`, `TASKS.md`, and `code/README.md`.
+
 ## 2026-08-27 — Phase 1 complete
 
 - **Vendored rsraw + rsraw-sys** into `code/vendor/` with static-linking patch (gcc-lib-dir search path via `-print-file-name=libstdc++.a`, checked-in bindings fallback via `RSRAW_SYS_CHECKED_IN_BINDINGS=1`). Decision recorded in DECISIONS.md.

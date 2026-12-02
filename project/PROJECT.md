@@ -1,6 +1,6 @@
 # LowLab
 
-**Status:** MVP confirmed (2026-08-26) — implementation not yet started
+**Status:** In active development (synced 2026-12-02) — Phase 1 + Library/Import/Culling/Sidecar foundation implemented; Phase 2 (Adjustments pipeline) next
 
 ## Destination
 
@@ -33,27 +33,29 @@ Full-spectrum cameras decode like normal RAWs; the issue is color. Standard came
 - High image quality
 - Small, maintainable codebase
 
-## Constraints (from AGENTS.md)
+## Constraints (from AGENTS.md & DECISIONS.md)
 
 - Language: Rust
-- GUI: egui
-- RAW decoding: LibRaw 0.21.3 via the `rsraw` Rust bindings, compiled from source and linked statically — verified by the Phase 0 spike (2026-08-26): final binary needs only glibc; end users install nothing. Build machines need a C++ compiler + libclang-dev (no cmake).
+- GUI: egui (`eframe` + `egui_extras` for SVG icons)
+- RAW decoding: LibRaw 0.21.3 via vendored `rsraw`/`rsraw-sys`, compiled from source and linked statically — verified by the Phase 0 spike (2026-08-26): final binary needs only glibc; end users install nothing. Build machines need a C++ compiler (checked-in bindings default via `.cargo/config.toml`; `libclang-dev` optional, no cmake).
+- Display-only image viewing: JPEG, PNG, WebP, BMP, GIF, TIFF via `image` crate (EXIF orientation applied; no `f32` processing pipeline).
 - Linux-first; self-contained distribution (standalone binary or AppImage)
-- Fully non-destructive pipeline; f32 linear RGB working format
+- Fully non-destructive pipeline; `f32` linear RGB working format
 - Background worker threads; egui update loop never blocks
-- Sidecar persistence (`image.NEF.lowlab`), TOML + serde, multiple edits per sidecar
+- Sidecar persistence (`image.<ext>.lowlab`), TOML + serde, mandatory `schema_version`, multiple edits per sidecar
+- Global app preferences persisted in bundled SQLite (`rusqlite`, `settings.sqlite3` under XDG config) — never an image catalog database
 
 ## Current Scope
 
-Confirmed. See [MVP.md](MVP.md): folder browsing, 9 adjustments (exposure, white balance, contrast, saturation, vibrance, highlights, shadows, whites, blacks), preset-first editing with neutral sliders, sidecar auto-save (multi-edit schema-ready), JPEG export (full-res sRGB), masking backend-readiness without UI.
+Confirmed and updated (2026-12-02). See [MVP.md](MVP.md): multi-root folder browsing with live watching, Library thumbnail grid (sort/filter by date, camera, lens, rating), non-RAW display viewing, optional Import modal (from mounted drives with paired sidecars), Culling modal (Red/Yellow/Green flags + OS trash), right-sidebar file/EXIF/GPS inspector & ratings, 9 adjustments (exposure, white balance, contrast, saturation, vibrance, highlights, shadows, whites, blacks), preset-first editing with neutral sliders, sidecar auto-save (multi-edit schema-ready), JPEG export (full-res sRGB), masking backend-readiness without UI.
 
 ## Out of Scope (established)
 
 - Being a Lightroom / Capture One / Darktable replacement
 - Photoshop-style layer stacks, blend-mode graphs, compositing systems (LowLab is mask-centric, not layer-centric)
-- Catalog/library database, ratings, metadata management
+- Image catalog/library database and general EXIF/IPTC/XMP metadata editing (global SQLite holds app preferences only; star ratings and cull flags live in per-file `.lowlab` sidecars)
 - Masking UI and multiple-edits UI in the MVP (backend/schema prepared)
-- Crop/rotate — pending user confirmation (flagged in MVP.md open questions)
+- Crop/rotate in MVP — deferred to early post-MVP (Phase 5.5)
 - Windows/macOS (Linux-first)
 
 ## Success Criteria

@@ -15,14 +15,15 @@ Project documentation lives in `../project/` (PROJECT.md, MVP.md, ROADMAP.md, DE
 
 ```bash
 cargo build --release
-cargo run --release -- /path/to/photo.NEF
+cargo run --release                         # launch into the Library shell
+cargo run --release -- /path/to/photo.NEF   # launch and immediately open a file
 ```
 
 ## Tests
 
 ```bash
-cargo test                      # unit tests (pure pipeline logic, worker latest-wins)
-cargo test -- --ignored         # decode smoke tests on real RAW files
+cargo test                      # unit tests (pipeline, workers, sidecars, import, settings, UI logic)
+cargo test -- --ignored         # decode & thumbnail metadata smoke tests on real RAW files
 ```
 
 ## Vendored crates
@@ -31,8 +32,8 @@ cargo test -- --ignored         # decode smoke tests on real RAW files
 
 ## Architecture
 
-- `src/ui/` — egui presentation (app shell, viewport, UI state)
-- `src/core/` — application state, image loading, orchestration, worker management
-- `src/pipeline/` — non-destructive image processing (buffers, color transforms, previews)
+- `src/ui/` — egui presentation (app shell, header, left folder sidebar, Library grid, viewport, file/EXIF/GPS/rating sidebar, Import modal, Culling dialog, Settings modal)
+- `src/core/` — application state, RAW/display image loading & EXIF metadata, sidecar persistence & worker, SQLite preferences worker, import planning/execution, thumbnail worker, filesystem/mount watchers, decode worker
+- `src/pipeline/` — non-destructive `f32` linear RGB image processing (buffers, color transforms, previews)
 
 Heavy work runs on background worker threads; the egui update loop never blocks.

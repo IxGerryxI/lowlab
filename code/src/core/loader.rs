@@ -37,7 +37,7 @@ use std::time::UNIX_EPOCH;
 use exif::{Reader as ExifReader, Tag, Value};
 use rsraw::{RawImage, BIT_DEPTH_16};
 
-use crate::pipeline::{ColorMatrix, LinearRgbImage};
+use crate::pipeline::{ColorMatrix, Histogram, LinearRgbImage};
 
 /// Camera/image metadata needed by the pipeline and the UI.
 #[derive(Debug, Clone)]
@@ -119,6 +119,8 @@ pub struct DecodedImage {
     pub metadata: ImageMetadata,
     /// sRGB display bytes (RGB, row-major).
     pub rgb8: Vec<u8>,
+    /// Precomputed 256-bin sRGB + luma histogram (computed off the UI thread).
+    pub histogram: Histogram,
 }
 
 /// What a finished load hands to the UI, for both content kinds.
@@ -130,6 +132,7 @@ pub enum LoadedContent {
         metadata: RawMetadata,
         preview_rgb: Vec<u8>,
         preview_size: [usize; 2],
+        histogram: Histogram,
     },
     /// A display image; `rgb8`/dimensions are the preview payload.
     Display(DecodedImage),
@@ -213,17 +216,26 @@ pub fn load_display_image_with_metadata(
     dynamic.apply_orientation(orientation);
 
     let rgb = dynamic.to_rgb8();
+    let width = rgb.width();
+    let height = rgb.height();
+    let rgb8 = rgb.into_raw();
+    let histogram = if include_metadata {
+        Histogram::from_srgb_rgb8(&rgb8)
+    } else {
+        Histogram::default()
+    };
     Ok(DecodedImage {
         path: path.to_path_buf(),
         format,
-        width: rgb.width(),
-        height: rgb.height(),
+        width,
+        height,
         metadata: if include_metadata {
             read_embedded_metadata(path)
         } else {
             ImageMetadata::default()
         },
-        rgb8: rgb.into_raw(),
+        rgb8,
+        histogram,
     })
 }
 

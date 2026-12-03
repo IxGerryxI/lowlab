@@ -17,12 +17,13 @@ The user selects one or more folders (or imports files from mounted drives), bro
 - Modal Culling dialog provides single-image review with Red/Yellow/Green/Clear flags, keyboard shortcuts, clickable filmstrip, grouped drag-and-drop summary, and move-to-OS-trash.
 - No image catalog database — folders on disk and per-file sidecars remain the source of truth.
 
-### 2. Viewport
+### 2. Viewport & Develop workspace
 - Image viewport is the primary component (per AGENTS.md): zoom/pan, live preview.
 - Preview updates while adjusting, driven by background workers (latest-state-wins).
+- Develop tab includes a top-right RGB + Luminance histogram (computed off the UI thread), visual gradient slider tracks (Exposure, Temperature, Tint), and a bottom horizontal scrollable folder filmstrip for single-click image switching.
 
-### 3. Adjustments — exactly these nine
-Exposure, white balance, contrast, saturation, vibrance, highlights, shadows, whites, blacks.
+### 3. Adjustments — twelve tonal, presence & color sliders
+Exposure, white balance (temperature & tint), contrast, highlights, shadows, whites, blacks, texture, clarity, dehaze, vibrance, saturation.
 
 ### 4. Presets
 - A preset is a saved set of adjustment parameters.

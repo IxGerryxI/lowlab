@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::loader::{self, LoadedContent, RawMetadata};
 use crate::core::sidecar::AdjustmentState;
-use crate::pipeline::{self, LinearRgbImage};
+use crate::pipeline::{self, Histogram, LinearRgbImage};
 
 pub enum WorkerRequest {
     OpenFile {
@@ -53,6 +53,7 @@ pub enum WorkerResponse {
         adjustment_state: AdjustmentState,
         preview_rgb: Vec<u8>,
         preview_size: [usize; 2],
+        histogram: Box<Histogram>,
     },
     Failed {
         generation: u64,
@@ -281,6 +282,7 @@ fn process_open_file(
                 &adjustment_state,
             );
             let preview_size = [preview_base.width, preview_base.height];
+            let histogram = Histogram::from_srgb_rgb8(&preview_rgb);
 
             *cached_raw = Some(CachedRaw {
                 path: loaded_path.clone(),
@@ -294,6 +296,7 @@ fn process_open_file(
                 metadata,
                 preview_rgb,
                 preview_size,
+                histogram,
             }
         })
     } else {
@@ -339,6 +342,7 @@ fn process_render_adjustments(
             &adjustment_state,
         );
         let preview_size = [cached.preview_base.width, cached.preview_base.height];
+        let histogram = Box::new(Histogram::from_srgb_rgb8(&preview_rgb));
         let _ = responses.send(WorkerResponse::Rendered {
             generation,
             path: cached.path.clone(),
@@ -346,6 +350,7 @@ fn process_render_adjustments(
             adjustment_state,
             preview_rgb,
             preview_size,
+            histogram,
         });
         return;
     }

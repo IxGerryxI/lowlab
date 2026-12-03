@@ -120,6 +120,38 @@ impl LibraryState {
         self.request_listing(folder);
     }
 
+    /// Ensures the Library folder listing covers `file` (e.g. when opening a
+    /// photo via CLI or directly from the folder tree without first clicking
+    /// its folder), so the Develop filmstrip always shows its folder siblings.
+    pub fn ensure_folder_for_file(&mut self, file: &Path) {
+        let Some(parent) = file.parent() else {
+            return;
+        };
+        let covered = self.folder.as_deref().is_some_and(|folder| {
+            if self.include_subfolders {
+                file.starts_with(folder)
+            } else {
+                parent == folder
+            }
+        });
+        if !covered {
+            self.request_folder(parent.to_path_buf());
+        }
+    }
+
+    /// Returns the sorted/filtered files and thumbnail textures for the
+    /// Develop filmstrip, refreshing the visible list if pending metadata or
+    /// rating updates marked it dirty.
+    pub fn filmstrip_items(
+        &mut self,
+    ) -> (&[PathBuf], &HashMap<PathBuf, Option<egui::TextureHandle>>) {
+        if self.files_dirty {
+            self.visible_files = self.filtered_sorted_files();
+            self.files_dirty = false;
+        }
+        (&self.visible_files, &self.thumbs)
+    }
+
     pub fn is_loading(&self) -> bool {
         matches!(self.status, ListingState::Loading)
     }

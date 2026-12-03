@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::core::loader::LoadedContent;
 use crate::core::sidecar::AdjustmentState;
 use crate::core::worker::{WorkerHandle, WorkerRequest, WorkerResponse};
+use crate::pipeline::Histogram;
 
 /// What the status bar shows.
 #[derive(Debug, Clone)]
@@ -64,6 +65,13 @@ impl CurrentImage {
         match &self.content {
             LoadedContent::Raw { path, .. } => path,
             LoadedContent::Display(image) => &image.path,
+        }
+    }
+
+    pub fn histogram(&self) -> &Histogram {
+        match &self.content {
+            LoadedContent::Raw { histogram, .. } => histogram,
+            LoadedContent::Display(image) => &image.histogram,
         }
     }
 }
@@ -240,18 +248,21 @@ impl AppState {
                     adjustment_state,
                     preview_rgb,
                     preview_size,
+                    histogram,
                 } if generation == self.generation => {
                     if let Some(current) = self.current.as_mut() {
                         if let LoadedContent::Raw {
                             path: current_path,
                             preview_rgb: current_rgb,
                             preview_size: current_size,
+                            histogram: current_histogram,
                             ..
                         } = &mut current.content
                         {
                             if *current_path == path {
                                 *current_rgb = preview_rgb;
                                 *current_size = preview_size;
+                                *current_histogram = *histogram;
                                 current.render_time = Some(render_time);
                                 current.edit_state = adjustment_state;
                                 self.content_generation = self.content_generation.wrapping_add(1);

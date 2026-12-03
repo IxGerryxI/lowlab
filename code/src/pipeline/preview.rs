@@ -7,7 +7,9 @@
 //!   -> white balance (channel multipliers: normalized cam_mul * temp/tint)
 //!   -> camera -> working color space (swappable 3x3 ColorMatrix -> linear Rec.709/sRGB)
 //!   -> exposure (linear gain 2^EV)
+//!   -> dehaze (atmospheric veil removal/addition in linear light)
 //!   -> tone shaping (blacks, whites, shadows, highlights, contrast)
+//!   -> presence / local contrast (clarity, texture)
 //!   -> color shaping (vibrance, saturation)
 //!   -> sRGB display output (IEC 61966-2-1 transfer, 8-bit)
 //! ```
@@ -19,6 +21,7 @@ use crate::pipeline::color::{
     apply_color_matrix, apply_saturation, apply_vibrance, apply_white_balance,
     compute_white_balance_multipliers, ColorMatrix,
 };
+use crate::pipeline::detail::{apply_clarity, apply_dehaze, apply_texture};
 use crate::pipeline::image::LinearRgbImage;
 use crate::pipeline::tone::{
     apply_blacks, apply_contrast, apply_exposure_compensation, apply_highlights, apply_shadows,
@@ -60,19 +63,26 @@ pub fn render_preview_into(
     // 2. White-balanced camera-linear RGB -> working linear Rec.709/sRGB.
     apply_color_matrix(&mut working, color_matrix);
 
-    // 3. Tonal adjustments in working linear Rec.709/sRGB (HDR-preserving).
+    // 3. Exposure + physical-space atmospheric dehaze in working linear RGB.
     apply_exposure_compensation(&mut working, adjustments.exposure_ev, None);
+    apply_dehaze(&mut working, adjustments.dehaze, None);
+
+    // 4. Global tone shaping in working linear Rec.709/sRGB (HDR-preserving).
     apply_blacks(&mut working, adjustments.blacks, None);
     apply_whites(&mut working, adjustments.whites, None);
     apply_shadows(&mut working, adjustments.shadows, None);
     apply_highlights(&mut working, adjustments.highlights, None);
     apply_contrast(&mut working, adjustments.contrast, None);
 
-    // 4. Color adjustments in working linear Rec.709/sRGB.
+    // 5. Spatial presence / detail shaping (clarity, texture).
+    apply_clarity(&mut working, adjustments.clarity, None);
+    apply_texture(&mut working, adjustments.texture, None);
+
+    // 6. Color adjustments in working linear Rec.709/sRGB.
     apply_vibrance(&mut working, adjustments.vibrance, None);
     apply_saturation(&mut working, adjustments.saturation, None);
 
-    // 5. Final display conversion (working linear Rec.709/sRGB -> 8-bit sRGB).
+    // 7. Final display conversion (working linear Rec.709/sRGB -> 8-bit sRGB).
     let rgb8 = encode_srgb_preview(&working);
 
     // Return the allocation to the caller for reuse on the next render.
@@ -192,6 +202,9 @@ mod tests {
             shadows: 20.0,
             whites: 10.0,
             blacks: -5.0,
+            texture: 15.0,
+            clarity: 20.0,
+            dehaze: 10.0,
         };
 
         let first = render_preview_into(

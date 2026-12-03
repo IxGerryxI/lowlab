@@ -1,5 +1,14 @@
 # LowLab Changelog
 
+## 2026-12-02 — Phase 2 improvements: Presence adjustments, Histogram, Gradient sliders & Develop filmstrip
+
+- **Presence pipeline stages & sidecar fields** (`pipeline/detail.rs`, `pipeline/preview.rs`, `core/sidecar.rs`): added mask-ready, resolution-independent `Dehaze` (1/8-scale dark-channel atmospheric veil), `Clarity` (1/4-scale midtone local contrast), and `Texture` (fine 2-pass O(N) box-blur micro-contrast), extending MVP adjustments from 9 to 12 (scope recorded in `DECISIONS.md` and `MVP.md`).
+- **Worker-computed RGB + Luminance histogram** (`pipeline/histogram.rs`, `core/loader.rs`, `core/worker.rs`, `core/app_state.rs`, `ui/histogram.rs`): 256-bin R/G/B/Luma counts computed off the UI thread on every render/load, rendered pinned at the top of the `Develop` right sidebar with tonal zone guides and shadow/highlight clipping indicators.
+- **Gradient slider tracks** (`ui/develop.rs`): GPU-interpolated multi-stop gradient tracks with neutral center tick for Exposure (dark→bright), Temperature (blue→amber), and Tint (green→magenta), plus the new Presence slider group (`Texture`, `Clarity`, `Dehaze`).
+- **Develop bottom filmstrip** (`ui/filmstrip.rs`, `ui/library.rs`, `ui/app.rs`): horizontal scrollable strip of all images in the active folder (mouse-wheel sideways scroll, auto-center on selection change, click to open in Develop), reusing `LibraryState`'s `ThumbWorker` and textures and auto-populating when launched directly on a file.
+- **Build & graphics polish** (`vendor/rsraw-sys/src/lib.rs`, `src/main.rs`): silenced rustc 1.95+ `suspicious_runtime_symbol_definitions` warnings on bindgen's transitive libc bindings; added Vulkan-first with automatic OpenGL/EGL fallback in `main.rs` (zero `libEGL` / `ZINK` noise on WSLg while keeping Linux GL fallback intact).
+- **Verification (WSL Ubuntu):** `cargo build` (0 warnings), `cargo test` (106/106 passed), `cargo clippy --all-targets` (0 warnings in touched files).
+
 ## 2026-12-02 — Phase 2 implemented: Adjustments pipeline, worker decode/render split & Develop tab
 
 - **Phase 2 design decisions recorded** in `DECISIONS.md`: worker-owned `<=2048 px` downscaled linear preview cache with reused scratch buffer; linear Rec.709/sRGB working space with swappable `ColorMatrix` (populated from LibRaw `rgb_cam` with identity fallback); relative Temperature/Tint UI over channel-level WB multipliers.

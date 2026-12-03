@@ -532,3 +532,29 @@ Neutral `0.0` relative offsets compose cleanly with Phase 3's `neutral + preset 
 ### Consequences
 
 - At `(0.0, 0.0)`, multipliers equal normalized as-shot `cam_mul` identically.
+
+---
+
+## Scope expansion: Texture, Clarity, Dehaze, Histogram & Develop Filmstrip
+
+**Date:** 2026-12-02
+**Status:** Accepted (user-approved)
+
+### Context
+
+During Phase 2 review, the user requested three additional Presence adjustments (Texture, Clarity, Dehaze), an RGB + Luminance histogram at the top of the Develop right sidebar, gradient slider tracks for Exposure/Temperature/Tint, and a bottom horizontal scrollable filmstrip in Develop mode.
+
+### Decision
+
+- Expand MVP adjustments from 9 to **12**: add **Texture**, **Clarity**, and **Dehaze** (`-100..=100`, neutral `0.0`) as mask-ready (`Option<MaskView>`) `f32` linear pipeline stages (`src/pipeline/detail.rs`) persisted in sidecar v1 (`#[serde(default)]`, backward-compatible).
+- Compute the 256-bin RGB + Luminance **Histogram** strictly off the UI thread (`src/pipeline/histogram.rs`) during preview render / display load and render it at the top of the right sidebar in `Develop` (`src/ui/histogram.rs`).
+- Add a bottom horizontal scrollable **Filmstrip** in `Develop` (`src/ui/filmstrip.rs`) reusing `LibraryState`'s existing `ThumbWorker` and thumbnail textures.
+
+### Rationale
+
+Presence controls (Texture, Clarity, Dehaze), a live histogram, visual gradient sliders, and single-click filmstrip navigation significantly speed up real-world RAW development while staying small, fast, and non-destructive.
+
+### Consequences
+
+- `MVP.md`, `TASKS.md`, and `CHANGELOG.md` updated to reflect 12 adjustments + histogram + Develop filmstrip.
+- Spatial radii for Texture, Clarity, and Dehaze scale proportionally to image long-edge so `<=2048 px` previews match Phase 5 full-resolution exports.

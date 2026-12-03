@@ -11,7 +11,12 @@
   - [x] Modular `f32` linear pipeline (`src/pipeline/`): `mask.rs` (`MaskView` + linear interpolation), `downsample.rs` (`<=2048 px` linear box/area filter), `color.rs` (channel-multiplier WB + swappable `ColorMatrix` + saturation + vibrance), `tone.rs` (exposure, blacks, whites, shadows, highlights, contrast), fast sRGB LUT + `render_preview_into` (`preview.rs`), and unit tests for all stages.
   - [x] Worker decode/render split (`src/core/loader.rs`, `src/core/worker.rs`, `src/core/app_state.rs`, `src/core/pipeline_bridge.rs`): extract `camera_to_srgb` from LibRaw `rgb_cam`, cache downscaled linear preview + reused scratch buffer on worker, latest-wins `RenderAdjustments` with `OpenFile` folding, and `PollOutcome::NewImage` vs `PreviewUpdated` to preserve viewport zoom/pan.
   - [x] `Develop` tab & right-sidebar adjustment UI (`src/ui/develop.rs`, `src/ui/app.rs`, `src/ui/header.rs`): diverged `Library` / `Develop` tabs, 9 sliders + double-click reset + Reset All, latest-wins render + 300 ms debounced sidecar auto-save, display-only notice for non-RAW files.
-  - [x] Automated verification: `cargo test` (97/97 passed) + `cargo clippy --all-targets` (0 warnings in Phase 2 code) verified in WSL Ubuntu.
+  - [x] Phase 2 improvements (implemented):
+    - [x] Presence adjustments (`texture`, `clarity`, `dehaze`) in `src/core/sidecar.rs` and `src/pipeline/detail.rs` (mask-ready, resolution-independent, unit-tested).
+    - [x] Worker-computed 256-bin RGB + Luma histogram (`src/pipeline/histogram.rs`, propagated via `worker.rs`/`app_state.rs`) pinned at top of Develop right sidebar (`src/ui/histogram.rs`).
+    - [x] GPU-interpolated gradient slider tracks for Exposure, Temperature, and Tint (`src/ui/develop.rs`).
+    - [x] Bottom horizontal scrollable folder filmstrip in Develop (`src/ui/filmstrip.rs`, reusing `LibraryState` thumbnails).
+  - [x] Automated verification: `cargo build` (0 warnings), `cargo test` (106/106 passed), and `cargo clippy --all-targets` (0 warnings in Phase 2 code) verified in WSL Ubuntu.
   - [ ] Manual GUI check on real RAW + non-RAW + culling dialog.
 - **Sidecar schema v1 remaining (Phase 3–4):** frozen preset-parameter block (Phase 3), reserved mask-definition section, and reserved crop/rotate parameters.
 

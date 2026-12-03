@@ -17,7 +17,7 @@ pub fn show(
     embedded_rating: Option<u8>,
 ) -> SidecarUiResult {
     ui.separator();
-    ui.label(egui::RichText::new("Rating").small().strong());
+    ui.label(egui::RichText::new("Rating").size(15.0).strong());
     if loading {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -47,7 +47,11 @@ pub fn show(
         ui.spacing_mut().item_spacing.x = 0.0;
 
         let label_response = ui
-            .add(egui::Label::new("Rating").sense(egui::Sense::click()))
+            .add(
+                egui::Label::new(egui::RichText::new("Rating").size(13.5))
+                    .sense(egui::Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Double-click to clear rating");
         if label_response.double_clicked() {
             let _ = sidecar.set_rating_override(Some(0));

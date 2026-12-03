@@ -22,7 +22,9 @@ use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
 use crate::core::{AppState, LoadStatus, PollOutcome};
 use crate::ui::develop::{self, DevelopUiResult};
 use crate::ui::file_info::{self, FileInfo};
+use crate::ui::filmstrip::{self, FilmstripState};
 use crate::ui::header::{self, MainTab};
+use crate::ui::histogram;
 use crate::ui::import_dialog::{self, ImportDialogState};
 use crate::ui::library::{LibraryAction, LibraryState};
 use crate::ui::settings;
@@ -33,8 +35,10 @@ use crate::ui::viewport::ViewportState;
 /// Shell panel sizes.
 const HEADER_HEIGHT: f32 = 42.0;
 const FOOTER_HEIGHT: f32 = 24.0;
-const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
-const SIDEBAR_MIN_WIDTH: f32 = 180.0;
+const LEFT_SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
+const LEFT_SIDEBAR_MIN_WIDTH: f32 = 180.0;
+const RIGHT_SIDEBAR_DEFAULT_WIDTH: f32 = 310.0;
+const RIGHT_SIDEBAR_MIN_WIDTH: f32 = 240.0;
 
 pub struct LowLabApp {
     state: AppState,
@@ -56,6 +60,7 @@ pub struct LowLabApp {
     active_sidecar: Option<ActiveSidecar>,
     sidebar: SidebarState,
     library: LibraryState,
+    filmstrip: FilmstripState,
     /// Metadata of the currently selected file, snapshotted at selection
     /// time for the right sidebar.
     file_info: Option<FileInfo>,
@@ -127,6 +132,7 @@ impl LowLabApp {
             settings_open: false,
             sidebar,
             library,
+            filmstrip: FilmstripState::new(),
             settings_worker,
             preferences,
             sidecar_worker,
@@ -192,8 +198,8 @@ impl eframe::App for LowLabApp {
             });
 
         egui::Panel::left("sidebar-left")
-            .default_size(SIDEBAR_DEFAULT_WIDTH)
-            .min_size(SIDEBAR_MIN_WIDTH)
+            .default_size(LEFT_SIDEBAR_DEFAULT_WIDTH)
+            .min_size(LEFT_SIDEBAR_MIN_WIDTH)
             .resizable(true)
             .show(root_ui, |ui| match sidebar::show(ui, &mut self.sidebar) {
                 Some(SidebarAction::OpenFile(path)) => {
@@ -222,60 +228,85 @@ impl eframe::App for LowLabApp {
         let mut sidecar_result = SidecarUiResult::default();
         let mut develop_result = DevelopUiResult::default();
         egui::Panel::right("sidebar-right")
-            .default_size(SIDEBAR_DEFAULT_WIDTH)
-            .min_size(SIDEBAR_MIN_WIDTH)
+            .default_size(RIGHT_SIDEBAR_DEFAULT_WIDTH)
+            .min_size(RIGHT_SIDEBAR_MIN_WIDTH)
             .resizable(true)
             .show(root_ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.active_tab {
-                        MainTab::Library => {
-                            file_info::show(
-                                ui,
-                                &self.file_info,
-                                self.current_image_metadata(),
-                                self.current_raw_metadata(),
-                            );
-                            let selected_image_path =
-                                self.file_info.as_ref().map(|info| info.path.clone());
-                            if let Some(path) = selected_image_path {
-                                if loader::is_importable_image(&path) {
-                                    sidecar_result =
-                                        self.show_sidecar_controls(ui, &path, embedded_rating);
-                                }
-                            }
-                        }
-                        MainTab::Develop => {
-                            let active_path = self
-                                .file_info
-                                .as_ref()
-                                .map(|info| info.path.clone())
-                                .or_else(|| {
-                                    self.state
-                                        .current()
-                                        .map(|current| current.path().to_path_buf())
+                if self.active_tab == MainTab::Develop {
+                    let current_histogram = self.state.current().map(|current| current.histogram());
+                    histogram::show(ui, current_histogram);
+                    ui.separator();
+                }
+                ui.scope(|ui| {
+                    // Solid scrollbar reserves its own gutter so it never
+                    // overlaps sliders or editable numeric inputs.
+                    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: 0,
+                                    right: 6,
+                                    top: 0,
+                                    bottom: 4,
+                                })
+                                .show(ui, |ui| match self.active_tab {
+                                    MainTab::Library => {
+                                        file_info::show(
+                                            ui,
+                                            &self.file_info,
+                                            self.current_image_metadata(),
+                                            self.current_raw_metadata(),
+                                        );
+                                        let selected_image_path =
+                                            self.file_info.as_ref().map(|info| info.path.clone());
+                                        if let Some(path) = selected_image_path {
+                                            if loader::is_importable_image(&path) {
+                                                sidecar_result = self.show_sidecar_controls(
+                                                    ui,
+                                                    &path,
+                                                    embedded_rating,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    MainTab::Develop => {
+                                        let active_path = self
+                                            .file_info
+                                            .as_ref()
+                                            .map(|info| info.path.clone())
+                                            .or_else(|| {
+                                                self.state
+                                                    .current()
+                                                    .map(|current| current.path().to_path_buf())
+                                            });
+                                        develop_result =
+                                            self.show_develop_controls(ui, active_path.as_deref());
+                                        if let Some(path) = active_path {
+                                            if loader::is_importable_image(&path) {
+                                                sidecar_result = self.show_sidecar_controls(
+                                                    ui,
+                                                    &path,
+                                                    embedded_rating,
+                                                );
+                                            }
+                                        }
+                                        ui.separator();
+                                        egui::CollapsingHeader::new("File & Camera Info")
+                                            .default_open(false)
+                                            .show(ui, |ui| {
+                                                file_info::show(
+                                                    ui,
+                                                    &self.file_info,
+                                                    self.current_image_metadata(),
+                                                    self.current_raw_metadata(),
+                                                );
+                                            });
+                                    }
                                 });
-                            develop_result =
-                                self.show_develop_controls(ui, active_path.as_deref());
-                            if let Some(path) = active_path {
-                                if loader::is_importable_image(&path) {
-                                    sidecar_result =
-                                        self.show_sidecar_controls(ui, &path, embedded_rating);
-                                }
-                            }
-                            ui.separator();
-                            egui::CollapsingHeader::new("File & Camera Info")
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    file_info::show(
-                                        ui,
-                                        &self.file_info,
-                                        self.current_image_metadata(),
-                                        self.current_raw_metadata(),
-                                    );
-                                });
-                        }
-                    });
+                        });
+                });
             });
         self.handle_develop_ui_result(develop_result);
         self.handle_sidecar_ui_result(sidecar_result);
@@ -390,6 +421,7 @@ impl LowLabApp {
         self.active_tab = MainTab::Develop;
         self.file_info = FileInfo::from_path(&path);
         self.sidebar.select_file(path.clone());
+        self.library.ensure_folder_for_file(&path);
 
         // Reuse already-loaded sidecar adjustments when opening a file that
         // was selected in Library first, avoiding an extra render pass.
@@ -640,7 +672,7 @@ impl LowLabApp {
         self.uploaded_generation = self.state.content_generation();
     }
 
-    /// Main content: Library grid in Library tab, viewport in Develop tab.
+    /// Main content: Library grid in Library tab, viewport + filmstrip in Develop tab.
     fn main_area(&mut self, ui: &mut egui::Ui) -> Option<LibraryAction> {
         if self.active_tab == MainTab::Library {
             let action = self
@@ -651,7 +683,34 @@ impl LowLabApp {
         }
         self.info_line(ui);
         ui.separator();
-        self.image_view(ui);
+
+        // Reserve space at the bottom for the separator + scrollable filmstrip
+        // so the viewport fills the rest cleanly without clipping it.
+        let filmstrip_reserve = filmstrip::FILMSTRIP_HEIGHT + 12.0;
+        let viewport_height = (ui.available_height() - filmstrip_reserve).max(80.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), viewport_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                self.image_view(ui);
+            },
+        );
+
+        ui.separator();
+        let active_path = self
+            .file_info
+            .as_ref()
+            .map(|info| info.path.clone())
+            .or_else(|| self.state.current().map(|c| c.path().to_path_buf()));
+        let (files, thumbs) = self.library.filmstrip_items();
+        if let Some(clicked) = self
+            .filmstrip
+            .show(ui, files, thumbs, active_path.as_deref())
+        {
+            if active_path.as_deref() != Some(clicked.as_path()) {
+                return Some(LibraryAction::OpenFile(clicked));
+            }
+        }
         None
     }
 

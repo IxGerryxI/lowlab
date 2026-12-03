@@ -28,6 +28,9 @@ pub struct AdjustmentState {
     pub shadows: f32,
     pub whites: f32,
     pub blacks: f32,
+    pub texture: f32,
+    pub clarity: f32,
+    pub dehaze: f32,
 }
 
 impl AdjustmentState {
@@ -46,6 +49,9 @@ impl AdjustmentState {
         validate_range("shadows", self.shadows, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("whites", self.whites, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("blacks", self.blacks, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("texture", self.texture, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("clarity", self.clarity, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("dehaze", self.dehaze, SLIDER_MIN, SLIDER_MAX)?;
         Ok(())
     }
 }
@@ -487,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_all_nine_adjustments() {
+    fn round_trips_all_twelve_adjustments() {
         let directory = temp_dir();
         let path = directory.join("develop.NEF.lowlab");
         let mut sidecar = ImageSidecar::new();
@@ -502,6 +508,9 @@ mod tests {
             shadows: 28.0,
             whites: 12.0,
             blacks: -8.0,
+            texture: 18.0,
+            clarity: 24.0,
+            dehaze: -12.0,
         };
         assert!(!adjustments.is_neutral());
         sidecar.active_edit_mut().unwrap().adjustments = adjustments.clone();
@@ -536,6 +545,9 @@ mod tests {
         assert_eq!(adjustments.shadows, 0.0);
         assert_eq!(adjustments.whites, 0.0);
         assert_eq!(adjustments.blacks, 0.0);
+        assert_eq!(adjustments.texture, 0.0);
+        assert_eq!(adjustments.clarity, 0.0);
+        assert_eq!(adjustments.dehaze, 0.0);
         let _ = fs::remove_dir_all(directory);
     }
 
@@ -564,6 +576,12 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_slider.validate().is_err());
+
+        let bad_dehaze = AdjustmentState {
+            dehaze: 150.0,
+            ..Default::default()
+        };
+        assert!(bad_dehaze.validate().is_err());
 
         assert!(AdjustmentState::default().is_neutral());
         assert!(AdjustmentState::default().validate().is_ok());

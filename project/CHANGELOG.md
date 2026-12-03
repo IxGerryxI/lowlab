@@ -1,5 +1,14 @@
 # LowLab Changelog
 
+## 2026-12-03 — Phase 2.5: Thin 5-Step Develop Workflow Structure
+
+- **5-step workflow architecture & decisions recorded** in `DECISIONS.md` (synced to `ROADMAP.md`, `MVP.md`, `TASKS.md`): thin-structure-first 5-step Develop flow (`Technical Corrections → Exposure & WB → Color Grading → Masks → Effects`), Preset ownership strictly scoped to Steps 3 & 5 (via upcoming Step 3 modal Preset dialog), always-full-composite viewport preview, and self-contained pure-Rust strategy for future Lensfun XML optical math and geometric/luminance masks.
+- **Step-grouped sidecar v1 schema** (`core/sidecar.rs`, `core/app_state.rs`, `core/worker.rs`): split `AdjustmentState` in place into `NormalizationState` (Step 2) and `ColorGradingState` (Step 3), omitting neutral sub-tables in TOML, with full round-trip, partial-table, and validation unit tests.
+- **Step-structured preview pipeline** (`pipeline/preview.rs`): extracted `apply_normalization_stage` and `apply_color_grading_stage` in deterministic `1 → 2 → 3 → 4 → 5 → sRGB` order while preserving reused scratch buffers and adding stage isolation tests.
+- **5-chevron Develop workflow bar** (`ui/workflow_bar.rs`, `ui/mod.rs`, `ui/app.rs`): added a slim (`30 px`) horizontal 5-chevron bar above the Develop viewport using 2-quad `egui::Painter` meshes, non-linear clicking, active & edited-step indicators, compact narrow-width labels, dimmed unbuilt Steps 4 & 5 with hover tooltips, and Step 2 default landing (preserving active step when switching via the filmstrip).
+- **Step-aware Develop right sidebar** (`ui/develop.rs`): Step 1 (`Exposure Aid` linked to Step 2's `exposure_ev`, no Contrast), Step 2 (`White Balance`, `Exposure & Tone`, `Presence`), Step 3 (`Color`: `Vibrance`, `Saturation`), per-step `Reset step`, `← Back` / `Next →` navigation, and global `Reset all`.
+- **Verification (WSL Ubuntu):** `cargo build` (0 warnings), `cargo test` (113 passed, 0 failed, 2 ignored), and `cargo clippy --all-targets` (0 warnings in touched files).
+
 ## 2026-12-02 — Phase 2 improvements: Presence adjustments, Histogram, Gradient sliders & Develop filmstrip
 
 - **Presence pipeline stages & sidecar fields** (`pipeline/detail.rs`, `pipeline/preview.rs`, `core/sidecar.rs`): added mask-ready, resolution-independent `Dehaze` (1/8-scale dark-channel atmospheric veil), `Clarity` (1/4-scale midtone local contrast), and `Texture` (fine 2-pass O(N) box-blur micro-contrast), extending MVP adjustments from 9 to 12 (scope recorded in `DECISIONS.md` and `MVP.md`).

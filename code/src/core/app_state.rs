@@ -305,6 +305,7 @@ impl Drop for AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::sidecar::NormalizationState;
     use std::fs;
     use std::thread;
     use std::time::Instant;
@@ -334,7 +335,10 @@ mod tests {
         );
 
         let adjustments = AdjustmentState {
-            exposure_ev: 1.25,
+            normalization: NormalizationState {
+                exposure_ev: 1.25,
+                ..NormalizationState::default()
+            },
             ..AdjustmentState::default()
         };
         state.open_file_with_adjustments(path.clone(), adjustments.clone());
@@ -378,7 +382,10 @@ mod tests {
         assert!(state.current().is_some());
 
         let adjustments = AdjustmentState {
-            contrast: 30.0,
+            normalization: NormalizationState {
+                contrast: 30.0,
+                ..NormalizationState::default()
+            },
             ..AdjustmentState::default()
         };
         state.render_adjustments(path.clone(), adjustments);

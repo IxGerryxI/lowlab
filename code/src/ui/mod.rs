@@ -17,5 +17,6 @@ mod settings;
 mod sidebar;
 mod sidecar_controls;
 mod viewport;
+mod workflow_bar;
 
 pub use app::LowLabApp;

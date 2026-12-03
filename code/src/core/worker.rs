@@ -63,6 +63,9 @@ pub enum WorkerResponse {
 }
 
 /// Worker-private cache of the currently active RAW image.
+/// When Step 1 spatial operations (lens, crop, blemish repair) land, a second
+/// post-Step-1 cache entry attaches here so Step 2–5 slider drags skip spatial
+/// recomputation.
 struct CachedRaw {
     path: PathBuf,
     metadata: RawMetadata,
@@ -364,6 +367,7 @@ fn process_render_adjustments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::sidecar::{ColorGradingState, NormalizationState};
 
     fn spawn_or_panic() -> WorkerHandle {
         match WorkerHandle::spawn() {
@@ -468,8 +472,11 @@ mod tests {
             adjustment_state: AdjustmentState::default(),
         };
         let edited = AdjustmentState {
-            exposure_ev: 1.5,
-            contrast: 25.0,
+            normalization: NormalizationState {
+                exposure_ev: 1.5,
+                contrast: 25.0,
+                ..NormalizationState::default()
+            },
             ..AdjustmentState::default()
         };
         tx.send(WorkerRequest::RenderAdjustments {
@@ -498,15 +505,23 @@ mod tests {
             generation: 4,
             path: path.clone(),
             adjustment_state: AdjustmentState {
-                exposure_ev: 0.5,
+                normalization: NormalizationState {
+                    exposure_ev: 0.5,
+                    ..NormalizationState::default()
+                },
                 ..AdjustmentState::default()
             },
         })
         .unwrap();
         let final_adj = AdjustmentState {
-            exposure_ev: 2.0,
-            saturation: 30.0,
-            ..AdjustmentState::default()
+            normalization: NormalizationState {
+                exposure_ev: 2.0,
+                ..NormalizationState::default()
+            },
+            color: ColorGradingState {
+                saturation: 30.0,
+                ..ColorGradingState::default()
+            },
         };
         tx.send(WorkerRequest::RenderAdjustments {
             generation: 5,

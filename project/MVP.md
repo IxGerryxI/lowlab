@@ -19,19 +19,24 @@ The user selects one or more folders (or imports files from mounted drives), bro
 
 ### 2. Viewport & Develop workspace
 - Image viewport is the primary component (per AGENTS.md): zoom/pan, live preview.
-- Preview updates while adjusting, driven by background workers (latest-state-wins).
-- Develop tab includes a top-right RGB + Luminance histogram (computed off the UI thread), visual gradient slider tracks (Exposure, Temperature, Tint), and a bottom horizontal scrollable folder filmstrip for single-click image switching.
+- Preview updates while adjusting, driven by background workers (latest-state-wins), always rendering the full composite edit (`1 → 2 → 3 → 4 → 5 → sRGB`).
+- Develop tab includes a slim horizontal **5-step workflow chevron bar** above the viewport (`Technical Corrections → Exposure & WB → Color Grading → Masks → Effects`), a top-right RGB + Luminance histogram (computed off the UI thread), visual gradient slider tracks (Exposure, Temperature, Tint), and a bottom horizontal scrollable folder filmstrip for single-click image switching.
 
-### 3. Adjustments — twelve tonal, presence & color sliders
-Exposure, white balance (temperature & tint), contrast, highlights, shadows, whites, blacks, texture, clarity, dehaze, vibrance, saturation.
+### 3. Adjustments — organized across the 5-step workflow
+- **Step 1 (Technical):** Linked Exposure aid (shared with Step 2 for spotting dust/blemishes), plus upcoming Crop & Straighten, pure-Rust lens corrections, and dust/blemish removal.
+- **Step 2 (Exposure & WB):** White Balance (Temperature & Tint), Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze.
+- **Step 3 (Color Grading):** Presets dialog button (top of sidebar), Vibrance, Saturation, plus upcoming HSL/Color Mixer, Split Toning, and Curves.
+- **Step 4 (Masks):** Upcoming local gradient/brush/luminance masks.
+- **Step 5 (Effects):** Upcoming Sharpening & Masking, Grain, Vignette.
 
 ### 4. Presets
-- A preset is a saved set of adjustment parameters.
+- Opened via a **Presets** button at the top of Step 3's sidebar (modal preset dialog).
+- Presets strictly own **Steps 3 & 5 (Color Grading + Output Effects)** so Steps 1 & 2 normalization and Step 4 masks are never overwritten when choosing or switching presets (see `DECISIONS.md` 2026-12-03).
 - **Applying a preset does NOT move the sliders.** Sliders remain neutral.
 - Sliders are the user's corrections on top of the preset:
   `effective value = neutral + preset offset + user slider offset` (per parameter).
 - Built-in preset set ships with the app.
-- User can create own presets (snapshot of current effective adjustment state).
+- User can create own presets (snapshot of current effective Step 3 & 5 look).
 - Sidecar stores a frozen copy of the applied preset's parameters (edits must stay stable across app versions), plus preset id/name for display.
 
 ### 5. Persistence *(foundation implemented; Develop/Preset/Mask schema fields pending)*

@@ -31,6 +31,7 @@ use crate::ui::settings;
 use crate::ui::sidebar::{self, SidebarAction, SidebarState};
 use crate::ui::sidecar_controls::{self, SidecarUiResult};
 use crate::ui::viewport::ViewportState;
+use crate::ui::workflow_bar::{self, DevelopStep};
 
 /// Shell panel sizes.
 const HEADER_HEIGHT: f32 = 42.0;
@@ -51,6 +52,7 @@ pub struct LowLabApp {
     /// CLI file argument, dispatched exactly once on the first frame.
     initial_file: Option<PathBuf>,
     active_tab: MainTab,
+    develop_step: DevelopStep,
     settings_open: bool,
     settings_worker: Option<SettingsWorker>,
     preferences: AppPreferences,
@@ -129,6 +131,7 @@ impl LowLabApp {
             uploaded_generation: 0,
             initial_file,
             active_tab: MainTab::Library,
+            develop_step: DevelopStep::DEFAULT_ACTIVE,
             settings_open: false,
             sidebar,
             library,
@@ -185,6 +188,7 @@ impl eframe::App for LowLabApp {
                 header::show(ui, &mut self.active_tab, &mut self.settings_open);
             });
         if previous_tab != self.active_tab && self.active_tab == MainTab::Develop {
+            self.develop_step = DevelopStep::DEFAULT_ACTIVE;
             self.ensure_selected_file_opened();
         }
 
@@ -418,7 +422,11 @@ impl LowLabApp {
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        let entering_develop = self.active_tab != MainTab::Develop;
         self.active_tab = MainTab::Develop;
+        if entering_develop {
+            self.develop_step = DevelopStep::DEFAULT_ACTIVE;
+        }
         self.file_info = FileInfo::from_path(&path);
         self.sidebar.select_file(path.clone());
         self.library.ensure_folder_for_file(&path);
@@ -545,30 +553,38 @@ impl LowLabApp {
         ui: &mut egui::Ui,
         path: Option<&Path>,
     ) -> DevelopUiResult {
+        let step = self.develop_step;
         let Some(path) = path else {
-            return develop::show(ui, true, None, false, None);
+            return develop::show(ui, step, true, None, false, None);
         };
         let is_raw = loader::is_raw_path(path);
         if !is_raw {
-            return develop::show(ui, false, None, false, None);
+            return develop::show(ui, step, false, None, false, None);
         }
         let Some(active) = self
             .active_sidecar
             .as_mut()
             .filter(|active| active.path == path)
         else {
-            return develop::show(ui, true, None, true, None);
+            return develop::show(ui, step, true, None, true, None);
         };
         match &mut active.state {
-            ActiveSidecarState::Loading => develop::show(ui, true, None, true, None),
-            ActiveSidecarState::Failed(error) => develop::show(ui, true, None, false, Some(error)),
+            ActiveSidecarState::Loading => develop::show(ui, step, true, None, true, None),
+            ActiveSidecarState::Failed(error) => {
+                develop::show(ui, step, true, None, false, Some(error))
+            }
             ActiveSidecarState::Ready { sidecar, .. } => {
-                develop::show(ui, true, Some(sidecar), false, None)
+                develop::show(ui, step, true, Some(sidecar), false, None)
             }
         }
     }
 
     fn handle_develop_ui_result(&mut self, result: DevelopUiResult) {
+        if let Some(step) = result.selected_step {
+            if step.is_enabled() {
+                self.develop_step = step;
+            }
+        }
         if !result.changed {
             return;
         }
@@ -684,6 +700,26 @@ impl LowLabApp {
         self.info_line(ui);
         ui.separator();
 
+        let active_path = self
+            .file_info
+            .as_ref()
+            .map(|info| info.path.clone())
+            .or_else(|| self.state.current().map(|c| c.path().to_path_buf()));
+        let is_raw = active_path.as_deref().is_some_and(loader::is_raw_path);
+        let active_adjustments = active_path.as_deref().and_then(|path| {
+            self.active_sidecar
+                .as_ref()
+                .filter(|active| active.path == path)
+                .and_then(|active| match &active.state {
+                    ActiveSidecarState::Ready { sidecar, .. } => {
+                        sidecar.active_edit().map(|edit| &edit.adjustments)
+                    }
+                    _ => None,
+                })
+        });
+        workflow_bar::show(ui, &mut self.develop_step, active_adjustments, is_raw);
+        ui.separator();
+
         // Reserve space at the bottom for the separator + scrollable filmstrip
         // so the viewport fills the rest cleanly without clipping it.
         let filmstrip_reserve = filmstrip::FILMSTRIP_HEIGHT + 12.0;
@@ -697,11 +733,6 @@ impl LowLabApp {
         );
 
         ui.separator();
-        let active_path = self
-            .file_info
-            .as_ref()
-            .map(|info| info.path.clone())
-            .or_else(|| self.state.current().map(|c| c.path().to_path_buf()));
         let (files, thumbs) = self.library.filmstrip_items();
         if let Some(clicked) = self
             .filmstrip

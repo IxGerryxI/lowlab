@@ -1,22 +1,28 @@
-//! Ordered preview rendering and 8-bit sRGB display encoding.
+//! Ordered 5-step preview rendering and 8-bit sRGB display encoding.
 //!
-//! Color-space transitions (AGENTS.md "Color Space Handling"):
+//! Deterministic execution order & color-space transitions (AGENTS.md
+//! "Color Space Handling"):
 //!
 //! ```text
 //! camera-linear RGB (f32, from LibRaw; no WB, no matrix, linear gamma)
-//!   -> white balance (channel multipliers: normalized cam_mul * temp/tint)
-//!   -> camera -> working color space (swappable 3x3 ColorMatrix -> linear Rec.709/sRGB)
-//!   -> exposure (linear gain 2^EV)
-//!   -> dehaze (atmospheric veil removal/addition in linear light)
-//!   -> tone shaping (blacks, whites, shadows, highlights, contrast)
-//!   -> presence / local contrast (clarity, texture)
-//!   -> color shaping (vibrance, saturation)
+//!   -> [Step 1: Technical Corrections — future: lens, crop, dust/inpaint]
+//!   -> Step 2: Normalization (apply_normalization_stage)
+//!        - white balance (channel multipliers: normalized cam_mul * temp/tint)
+//!        - camera -> working color space (swappable 3x3 ColorMatrix -> linear Rec.709/sRGB)
+//!        - exposure (linear gain 2^EV)
+//!        - dehaze (atmospheric veil removal/addition in linear light)
+//!        - tone shaping (blacks, whites, shadows, highlights, contrast)
+//!        - presence / local contrast (clarity, texture)
+//!   -> Step 3: Color Grading (apply_color_grading_stage)
+//!        - color shaping (vibrance, saturation; future: HSL, split toning, curves)
+//!   -> [Step 4: Local Adjustments / Masks — future: MaskView-weighted ops]
+//!   -> [Step 5: Output Effects — future: sharpening, grain, vignette]
 //!   -> sRGB display output (IEC 61966-2-1 transfer, 8-bit)
 //! ```
 
 use std::sync::OnceLock;
 
-use crate::core::sidecar::AdjustmentState;
+use crate::core::sidecar::{AdjustmentState, ColorGradingState, NormalizationState};
 use crate::pipeline::color::{
     apply_color_matrix, apply_saturation, apply_vibrance, apply_white_balance,
     compute_white_balance_multipliers, ColorMatrix,
@@ -32,10 +38,11 @@ use crate::pipeline::tone::{
 /// 16384 steps cover `[0.0, 1.0]` with max error <= 1 LSB (exact at endpoints).
 const SRGB_LUT_STEPS: usize = 16384;
 
-/// Runs the full non-destructive Phase 2 adjustment pipeline from an immutable
-/// camera-linear `source` into a caller-owned `scratch` buffer (reused across
-/// slider updates to avoid heap churn), returning packed 8-bit sRGB display
-/// bytes (`width * height * 3`).
+/// Runs the full non-destructive adjustment pipeline in deterministic step
+/// order (`1 -> 2 -> 3 -> 4 -> 5 -> sRGB`) from an immutable camera-linear
+/// `source` into a caller-owned `scratch` buffer (reused across slider updates
+/// to avoid heap churn), returning packed 8-bit sRGB display bytes
+/// (`width * height * 3`).
 pub fn render_preview_into(
     source: &LinearRgbImage,
     scratch: &mut Vec<f32>,
@@ -52,42 +59,65 @@ pub fn render_preview_into(
         data: std::mem::take(scratch),
     };
 
-    // 1. Camera-linear RGB -> white-balanced camera-linear RGB.
-    let wb_multipliers = compute_white_balance_multipliers(
+    // Step 2: Global Exposure, White Balance & Presence (camera-linear -> working linear Rec.709/sRGB).
+    apply_normalization_stage(
+        &mut working,
         camera_wb,
-        adjustments.wb_temperature,
-        adjustments.wb_tint,
+        color_matrix,
+        &adjustments.normalization,
     );
-    apply_white_balance(&mut working, wb_multipliers, None);
 
-    // 2. White-balanced camera-linear RGB -> working linear Rec.709/sRGB.
-    apply_color_matrix(&mut working, color_matrix);
+    // Step 3: Global & Selective Color Adjustments (working linear Rec.709/sRGB).
+    apply_color_grading_stage(&mut working, &adjustments.color);
 
-    // 3. Exposure + physical-space atmospheric dehaze in working linear RGB.
-    apply_exposure_compensation(&mut working, adjustments.exposure_ev, None);
-    apply_dehaze(&mut working, adjustments.dehaze, None);
-
-    // 4. Global tone shaping in working linear Rec.709/sRGB (HDR-preserving).
-    apply_blacks(&mut working, adjustments.blacks, None);
-    apply_whites(&mut working, adjustments.whites, None);
-    apply_shadows(&mut working, adjustments.shadows, None);
-    apply_highlights(&mut working, adjustments.highlights, None);
-    apply_contrast(&mut working, adjustments.contrast, None);
-
-    // 5. Spatial presence / detail shaping (clarity, texture).
-    apply_clarity(&mut working, adjustments.clarity, None);
-    apply_texture(&mut working, adjustments.texture, None);
-
-    // 6. Color adjustments in working linear Rec.709/sRGB.
-    apply_vibrance(&mut working, adjustments.vibrance, None);
-    apply_saturation(&mut working, adjustments.saturation, None);
-
-    // 7. Final display conversion (working linear Rec.709/sRGB -> 8-bit sRGB).
+    // Final display conversion (working linear Rec.709/sRGB -> 8-bit sRGB).
     let rgb8 = encode_srgb_preview(&working);
 
     // Return the allocation to the caller for reuse on the next render.
     *scratch = working.data;
     rgb8
+}
+
+/// Step 2 pipeline stage: converts camera-linear RGB into white-balanced
+/// working linear Rec.709/sRGB, then applies exposure, dehaze, tone shaping,
+/// and presence adjustments.
+pub(crate) fn apply_normalization_stage(
+    image: &mut LinearRgbImage,
+    camera_wb: [f32; 3],
+    color_matrix: &ColorMatrix,
+    normalization: &NormalizationState,
+) {
+    // Camera-linear RGB -> white-balanced camera-linear RGB.
+    let wb_multipliers = compute_white_balance_multipliers(
+        camera_wb,
+        normalization.wb_temperature,
+        normalization.wb_tint,
+    );
+    apply_white_balance(image, wb_multipliers, None);
+
+    // White-balanced camera-linear RGB -> working linear Rec.709/sRGB.
+    apply_color_matrix(image, color_matrix);
+
+    // Exposure + physical-space atmospheric dehaze in working linear RGB.
+    apply_exposure_compensation(image, normalization.exposure_ev, None);
+    apply_dehaze(image, normalization.dehaze, None);
+
+    // Global tone shaping in working linear Rec.709/sRGB (HDR-preserving).
+    apply_blacks(image, normalization.blacks, None);
+    apply_whites(image, normalization.whites, None);
+    apply_shadows(image, normalization.shadows, None);
+    apply_highlights(image, normalization.highlights, None);
+    apply_contrast(image, normalization.contrast, None);
+
+    // Spatial presence / detail shaping (clarity, texture).
+    apply_clarity(image, normalization.clarity, None);
+    apply_texture(image, normalization.texture, None);
+}
+
+/// Step 3 pipeline stage: creative color grading in working linear Rec.709/sRGB.
+pub(crate) fn apply_color_grading_stage(image: &mut LinearRgbImage, color: &ColorGradingState) {
+    apply_vibrance(image, color.vibrance, None);
+    apply_saturation(image, color.saturation, None);
 }
 
 /// Display conversion (final 8-bit step per AGENTS.md): encodes a linear
@@ -192,19 +222,23 @@ mod tests {
         let source = LinearRgbImage::new(2, 1, vec![0.2, 0.3, 0.4, 0.8, 0.6, 0.3]).unwrap();
         let mut scratch = Vec::new();
         let adjustments = AdjustmentState {
-            exposure_ev: 0.5,
-            wb_temperature: 15.0,
-            wb_tint: -5.0,
-            contrast: 20.0,
-            saturation: 10.0,
-            vibrance: 15.0,
-            highlights: -25.0,
-            shadows: 20.0,
-            whites: 10.0,
-            blacks: -5.0,
-            texture: 15.0,
-            clarity: 20.0,
-            dehaze: 10.0,
+            normalization: NormalizationState {
+                exposure_ev: 0.5,
+                wb_temperature: 15.0,
+                wb_tint: -5.0,
+                contrast: 20.0,
+                highlights: -25.0,
+                shadows: 20.0,
+                whites: 10.0,
+                blacks: -5.0,
+                texture: 15.0,
+                clarity: 20.0,
+                dehaze: 10.0,
+            },
+            color: ColorGradingState {
+                vibrance: 15.0,
+                saturation: 10.0,
+            },
         };
 
         let first = render_preview_into(
@@ -226,5 +260,13 @@ mod tests {
         );
         assert_eq!(first, second);
         assert_eq!(scratch.capacity(), capacity_after_first);
+    }
+
+    #[test]
+    fn neutral_color_grading_stage_is_noop() {
+        let mut working = LinearRgbImage::new(2, 1, vec![0.2, 0.4, 0.6, 0.7, 0.3, 0.1]).unwrap();
+        let before = working.data.clone();
+        apply_color_grading_stage(&mut working, &ColorGradingState::default());
+        assert_eq!(working.data, before);
     }
 }

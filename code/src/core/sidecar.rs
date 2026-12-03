@@ -15,15 +15,15 @@ pub const EXPOSURE_MAX: f32 = 5.0;
 pub const SLIDER_MIN: f32 = -100.0;
 pub const SLIDER_MAX: f32 = 100.0;
 
+/// Step 2 — Global Exposure, White Balance & Presence normalization.
+/// Never overwritten by Presets (Presets own Steps 3 & 5 only).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct AdjustmentState {
+pub struct NormalizationState {
     pub exposure_ev: f32,
     pub wb_temperature: f32,
     pub wb_tint: f32,
     pub contrast: f32,
-    pub saturation: f32,
-    pub vibrance: f32,
     pub highlights: f32,
     pub shadows: f32,
     pub whites: f32,
@@ -33,7 +33,7 @@ pub struct AdjustmentState {
     pub dehaze: f32,
 }
 
-impl AdjustmentState {
+impl NormalizationState {
     pub fn is_neutral(&self) -> bool {
         *self == Self::default()
     }
@@ -43,8 +43,6 @@ impl AdjustmentState {
         validate_range("wb_temperature", self.wb_temperature, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("wb_tint", self.wb_tint, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("contrast", self.contrast, SLIDER_MIN, SLIDER_MAX)?;
-        validate_range("saturation", self.saturation, SLIDER_MIN, SLIDER_MAX)?;
-        validate_range("vibrance", self.vibrance, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("highlights", self.highlights, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("shadows", self.shadows, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("whites", self.whites, SLIDER_MIN, SLIDER_MAX)?;
@@ -52,6 +50,50 @@ impl AdjustmentState {
         validate_range("texture", self.texture, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("clarity", self.clarity, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("dehaze", self.dehaze, SLIDER_MIN, SLIDER_MAX)?;
+        Ok(())
+    }
+}
+
+/// Step 3 — Global & Selective Color Adjustments ("The Grade").
+/// Part of the creative look owned by Presets (Steps 3 & 5).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorGradingState {
+    pub vibrance: f32,
+    pub saturation: f32,
+}
+
+impl ColorGradingState {
+    pub fn is_neutral(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range("vibrance", self.vibrance, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("saturation", self.saturation, SLIDER_MIN, SLIDER_MAX)?;
+        Ok(())
+    }
+}
+
+/// Composite per-edit parameters grouped by workflow step.
+/// Future steps (`technical`, `masks`, `effects`) attach as sibling sub-tables.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdjustmentState {
+    #[serde(skip_serializing_if = "NormalizationState::is_neutral")]
+    pub normalization: NormalizationState,
+    #[serde(skip_serializing_if = "ColorGradingState::is_neutral")]
+    pub color: ColorGradingState,
+}
+
+impl AdjustmentState {
+    pub fn is_neutral(&self) -> bool {
+        self.normalization.is_neutral() && self.color.is_neutral()
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        self.normalization.validate()?;
+        self.color.validate()?;
         Ok(())
     }
 }
@@ -413,7 +455,7 @@ mod tests {
         let path = directory.join("image.NEF.lowlab");
         let mut sidecar = ImageSidecar::new();
         let first = sidecar.active_edit_id;
-        sidecar.edits[0].adjustments.exposure_ev = 1.25;
+        sidecar.edits[0].adjustments.normalization.exposure_ev = 1.25;
         sidecar.set_rating_override(Some(4)).unwrap();
         let second = sidecar.duplicate_active().unwrap();
         assert_ne!(first, second);
@@ -493,24 +535,28 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_all_twelve_adjustments() {
+    fn round_trips_all_twelve_grouped_adjustments() {
         let directory = temp_dir();
         let path = directory.join("develop.NEF.lowlab");
         let mut sidecar = ImageSidecar::new();
         let adjustments = AdjustmentState {
-            exposure_ev: 1.25,
-            wb_temperature: -18.5,
-            wb_tint: 9.0,
-            contrast: 22.0,
-            saturation: -15.0,
-            vibrance: 35.0,
-            highlights: -40.0,
-            shadows: 28.0,
-            whites: 12.0,
-            blacks: -8.0,
-            texture: 18.0,
-            clarity: 24.0,
-            dehaze: -12.0,
+            normalization: NormalizationState {
+                exposure_ev: 1.25,
+                wb_temperature: -18.5,
+                wb_tint: 9.0,
+                contrast: 22.0,
+                highlights: -40.0,
+                shadows: 28.0,
+                whites: 12.0,
+                blacks: -8.0,
+                texture: 18.0,
+                clarity: 24.0,
+                dehaze: -12.0,
+            },
+            color: ColorGradingState {
+                vibrance: 35.0,
+                saturation: -15.0,
+            },
         };
         assert!(!adjustments.is_neutral());
         sidecar.active_edit_mut().unwrap().adjustments = adjustments.clone();
@@ -523,65 +569,97 @@ mod tests {
     }
 
     #[test]
-    fn loads_legacy_v1_sidecar_with_partial_adjustments() {
+    fn omits_neutral_step_tables_from_serialized_toml() {
+        let sidecar = ImageSidecar::new();
+        let text = toml::to_string_pretty(&sidecar).unwrap();
+        assert!(!text.contains("normalization"));
+        assert!(!text.contains("color"));
+    }
+
+    #[test]
+    fn loads_v1_sidecar_with_partial_step_tables() {
         let directory = temp_dir();
-        let path = directory.join("legacy.NEF.lowlab");
+        let path = directory.join("partial.NEF.lowlab");
         let id = Uuid::new_v4();
         let toml_text = format!(
-            "schema_version = 1\nactive_edit_id = \"{id}\"\n\n[[edits]]\nid = \"{id}\"\nname = \"Default\"\n\n[edits.adjustments]\nexposure_ev = 0.75\n"
+            "schema_version = 1\nactive_edit_id = \"{id}\"\n\n[[edits]]\nid = \"{id}\"\nname = \"Default\"\n\n[edits.adjustments.normalization]\nexposure_ev = 0.75\n\n[edits.adjustments.color]\nvibrance = 20.0\n"
         );
         fs::write(&path, toml_text).unwrap();
 
         let (loaded, exists) = read_sidecar(&path).unwrap();
         assert!(exists);
         let adjustments = &loaded.active_edit().unwrap().adjustments;
-        assert_eq!(adjustments.exposure_ev, 0.75);
-        assert_eq!(adjustments.wb_temperature, 0.0);
-        assert_eq!(adjustments.wb_tint, 0.0);
-        assert_eq!(adjustments.contrast, 0.0);
-        assert_eq!(adjustments.saturation, 0.0);
-        assert_eq!(adjustments.vibrance, 0.0);
-        assert_eq!(adjustments.highlights, 0.0);
-        assert_eq!(adjustments.shadows, 0.0);
-        assert_eq!(adjustments.whites, 0.0);
-        assert_eq!(adjustments.blacks, 0.0);
-        assert_eq!(adjustments.texture, 0.0);
-        assert_eq!(adjustments.clarity, 0.0);
-        assert_eq!(adjustments.dehaze, 0.0);
+        assert_eq!(adjustments.normalization.exposure_ev, 0.75);
+        assert_eq!(adjustments.normalization.wb_temperature, 0.0);
+        assert_eq!(adjustments.normalization.wb_tint, 0.0);
+        assert_eq!(adjustments.normalization.contrast, 0.0);
+        assert_eq!(adjustments.normalization.highlights, 0.0);
+        assert_eq!(adjustments.normalization.shadows, 0.0);
+        assert_eq!(adjustments.normalization.whites, 0.0);
+        assert_eq!(adjustments.normalization.blacks, 0.0);
+        assert_eq!(adjustments.normalization.texture, 0.0);
+        assert_eq!(adjustments.normalization.clarity, 0.0);
+        assert_eq!(adjustments.normalization.dehaze, 0.0);
+        assert_eq!(adjustments.color.vibrance, 20.0);
+        assert_eq!(adjustments.color.saturation, 0.0);
         let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
     fn rejects_non_finite_and_out_of_range_adjustments() {
         let bad_nan = AdjustmentState {
-            contrast: f32::NAN,
+            normalization: NormalizationState {
+                contrast: f32::NAN,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(bad_nan.validate().is_err());
 
         let bad_inf = AdjustmentState {
-            exposure_ev: f32::INFINITY,
+            normalization: NormalizationState {
+                exposure_ev: f32::INFINITY,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(bad_inf.validate().is_err());
 
         let bad_exposure = AdjustmentState {
-            exposure_ev: 6.0,
+            normalization: NormalizationState {
+                exposure_ev: 6.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(bad_exposure.validate().is_err());
 
         let bad_slider = AdjustmentState {
-            highlights: -120.0,
+            normalization: NormalizationState {
+                highlights: -120.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(bad_slider.validate().is_err());
 
         let bad_dehaze = AdjustmentState {
-            dehaze: 150.0,
+            normalization: NormalizationState {
+                dehaze: 150.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(bad_dehaze.validate().is_err());
+
+        let bad_color = AdjustmentState {
+            color: ColorGradingState {
+                saturation: 110.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_color.validate().is_err());
 
         assert!(AdjustmentState::default().is_neutral());
         assert!(AdjustmentState::default().validate().is_ok());

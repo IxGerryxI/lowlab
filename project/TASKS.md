@@ -6,19 +6,18 @@
 
 ## Ready
 
-- **Phase 2 — Adjustments pipeline (implemented; pending user GUI smoke test on real RAWs):**
-  - [x] Sidecar v1 `AdjustmentState`: extended to all 9 neutral-default (`0.0`) adjustments (`exposure_ev`, `wb_temperature`, `wb_tint`, `contrast`, `saturation`, `vibrance`, `highlights`, `shadows`, `whites`, `blacks`) with finite/bounds validation and round-trip tests (`src/core/sidecar.rs`).
-  - [x] Modular `f32` linear pipeline (`src/pipeline/`): `mask.rs` (`MaskView` + linear interpolation), `downsample.rs` (`<=2048 px` linear box/area filter), `color.rs` (channel-multiplier WB + swappable `ColorMatrix` + saturation + vibrance), `tone.rs` (exposure, blacks, whites, shadows, highlights, contrast), fast sRGB LUT + `render_preview_into` (`preview.rs`), and unit tests for all stages.
-  - [x] Worker decode/render split (`src/core/loader.rs`, `src/core/worker.rs`, `src/core/app_state.rs`, `src/core/pipeline_bridge.rs`): extract `camera_to_srgb` from LibRaw `rgb_cam`, cache downscaled linear preview + reused scratch buffer on worker, latest-wins `RenderAdjustments` with `OpenFile` folding, and `PollOutcome::NewImage` vs `PreviewUpdated` to preserve viewport zoom/pan.
-  - [x] `Develop` tab & right-sidebar adjustment UI (`src/ui/develop.rs`, `src/ui/app.rs`, `src/ui/header.rs`): diverged `Library` / `Develop` tabs, 9 sliders + double-click reset + Reset All, latest-wins render + 300 ms debounced sidecar auto-save, display-only notice for non-RAW files.
-  - [x] Phase 2 improvements (implemented):
-    - [x] Presence adjustments (`texture`, `clarity`, `dehaze`) in `src/core/sidecar.rs` and `src/pipeline/detail.rs` (mask-ready, resolution-independent, unit-tested).
-    - [x] Worker-computed 256-bin RGB + Luma histogram (`src/pipeline/histogram.rs`, propagated via `worker.rs`/`app_state.rs`) pinned at top of Develop right sidebar (`src/ui/histogram.rs`).
-    - [x] GPU-interpolated gradient slider tracks for Exposure, Temperature, and Tint (`src/ui/develop.rs`).
-    - [x] Bottom horizontal scrollable folder filmstrip in Develop (`src/ui/filmstrip.rs`, reusing `LibraryState` thumbnails).
-  - [x] Automated verification: `cargo build` (0 warnings), `cargo test` (106/106 passed), and `cargo clippy --all-targets` (0 warnings in Phase 2 code) verified in WSL Ubuntu.
-  - [ ] Manual GUI check on real RAW + non-RAW + culling dialog.
-- **Sidecar schema v1 remaining (Phase 3–4):** frozen preset-parameter block (Phase 3), reserved mask-definition section, and reserved crop/rotate parameters.
+- **Phase 2.5 — Thin 5-Step Develop Workflow Structure (implemented; pending manual GUI smoke test):**
+  - [x] Step-grouped sidecar v1 schema (`src/core/sidecar.rs`): split `AdjustmentState` into `NormalizationState` (Step 2) and `ColorGradingState` (Step 3) with neutral sub-table omission, validation, and unit tests.
+  - [x] Step-structured preview pipeline (`src/pipeline/preview.rs`): extracted `apply_normalization_stage` and `apply_color_grading_stage` in fixed `1 → 2 → 3 → 4 → 5 → sRGB` order with stage tests; documented post-Step-1 worker cache seam (`src/core/worker.rs`).
+  - [x] 5-chevron Develop workflow bar (`src/ui/workflow_bar.rs`): `DevelopStep` enum, interlocking 2-quad mesh chevrons above viewport, active/edited indicators, dimmed unbuilt Steps 4 & 5, compact narrow-width labels, and unit tests.
+  - [x] Step-aware Develop right sidebar & shell wiring (`src/ui/develop.rs`, `src/ui/app.rs`): Step 1 linked Exposure aid (no Contrast), Step 2 White Balance / Exposure & Tone / Presence, Step 3 Color (Vibrance, Saturation), per-step `Reset step`, `← Back` / `Next →`, `Reset all`, and Step 2 default landing.
+  - [x] Project docs synced (`DECISIONS.md`, `ROADMAP.md`, `MVP.md`, `TASKS.md`, `CHANGELOG.md`).
+  - [x] Automated verification: `cargo build` (0 warnings), `cargo test` (113 passed, 0 failed, 2 ignored), and `cargo clippy --all-targets` (0 warnings in touched files) verified in WSL Ubuntu.
+  - [ ] Manual GUI check on real RAW + non-RAW images across Steps 1–5.
+- **Phase 3 (Next) — Steps 3 & 5 + Step 3 Presets dialog:** HSL/Color Mixer, Split Toning, RGB/Channel Curves, Sharpening & Masking, Grain, Vignette, and layered neutral-slider Presets modal (frozen Steps 3 & 5 snapshot in sidecar v1).
+- **Phase 4 — Step 1 (Technical Corrections):** Crop & Straighten, pure-Rust Lensfun XML lens corrections, Sensor Dust/Blemish Removal, and post-Step-1 worker cache.
+- **Phase 5 — Step 4 (Local Adjustments / Masks):** Radial/linear gradients & brush/luminance masks on `MaskView` interfaces (AI masking deferred as optional add-on).
+- **Phase 6 — Export & Packaging:** Full-res sRGB JPEG export + quality slider, Settings dialog, standalone binary / AppImage.
 
 ## Open design items (for their phases, not actionable yet)
 
@@ -53,3 +52,5 @@
   - Culling dialog (`src/ui/cull_dialog.rs`, `src/core/pipeline_bridge.rs`): single-image review with background preview decoding, zoom/pan, Red/Yellow/Green/Clear flags with keyboard shortcuts, horizontal filmstrip, and grouped summary view with drag-and-drop re-flagging and OS trash deletion.
   - Sidecar persistence v1 foundation (`src/core/sidecar.rs`, `src/core/sidecar_worker.rs`, `src/ui/sidecar_controls.rs`): `image.<ext>.lowlab` TOML with `schema_version = 1`, global `rating_override` & `cull_flag`, UUID-keyed multi-edit `VirtualEdit` backend (CRUD + unit tests; UI deferred), atomic writes, debounced async worker (300ms + flush on shutdown), and 0–5 star rating controls in the right sidebar.
   - Global preferences persistence (`src/core/settings.rs`): bundled SQLite database (`settings.sqlite3`) on a debounced background worker storing library roots, sidebar/library toggles, sort order, and import mode.
+- **Phase 2 — Adjustments pipeline & Develop polish (2026-12-02):**
+  - Modular `f32` linear pipeline (`src/pipeline/mask.rs`, `downsample.rs`, `color.rs`, `tone.rs`, `detail.rs`, `histogram.rs`, `preview.rs`) with 12 mask-ready stages, swappable `ColorMatrix`, worker-owned `<=2048 px` cache + scratch reuse, worker-computed RGB + Luma histogram, gradient slider tracks, and Develop bottom filmstrip.

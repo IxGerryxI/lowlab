@@ -16,25 +16,24 @@
   - Sidecar v1 foundation (`schema_version = 1`, atomic TOML writes, global `rating_override`/`cull_flag`, UUID-keyed multi-edit `VirtualEdit` backend, debounced async `SidecarWorker`) and right-sidebar 0–5★ rating controls.
   - Global app preferences persisted in bundled SQLite (`rusqlite`, `settings.sqlite3` on a debounced background worker).
 
+- **Phase 2 — Adjustments pipeline & Develop polish** (2026-12-02): 12 mask-ready `f32` linear adjustment stages (Exposure, WB Temp/Tint, Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze, Vibrance, Saturation) with swappable `ColorMatrix`; worker-owned `<=2048 px` linear cache + scratch reuse; worker-computed RGB + Luma histogram; gradient slider tracks; Develop bottom filmstrip.
+
 ## Current
 
-- **Phase 2 — Adjustments pipeline:** nine adjustment stages on `f32` linear buffers (with mask-weight-ready stage interfaces and swappable camera→working color matrix); latest-wins interactive preview rendering; wire `Develop` tab UI; extend sidecar v1 `AdjustmentState` beyond `exposure_ev`. Open design item: viewport-resolution preview strategy (spike showed half-size is 1–2s, too slow for live sliders).
+- **Phase 2.5 — Thin 5-Step Develop Workflow Structure (2026-12-03):** 5-chevron workflow bar above the Develop viewport (`Technical → Exposure & WB → Color Grading → Masks → Effects`), step-aware right sidebar (Step 1 linked Exposure aid, Step 2 normalization, Step 3 Color; Steps 4 & 5 dimmed until built), step-grouped sidecar v1 schema (`normalization` + `color`), and step-structured pipeline (`apply_normalization_stage` → `apply_color_grading_stage`).
 
 ## Next — implementation phases (order = dependency order, detail in TASKS.md)
 
-- **Phase 3 — Presets:** layered adjustment model (neutral sliders), built-in set, user preset creation, preset application logic (unit-tested), frozen preset-parameter block in sidecar v1.
-- **Phase 4 — Remaining sidecar & shell polish:** reserve mask-definition and crop/rotate blocks in sidecar v1 (if not completed in Phases 2–3); complete Settings dialog; move synchronous culling flag/trash I/O off the UI thread.
-- **Phase 5 — Export + packaging:** full-res sRGB JPEG export with quality slider; standalone binary / AppImage; pre-release LibRaw license compliance review.
+- **Phase 3 — Steps 3 & 5 + Presets dialog:** Complete Step 3 (HSL/Color Mixer, Color Grading/Split Toning, RGB & Channel Curves), Step 5 (Sharpening & Masking, Grain, Vignette), and the Step 3 modal Presets dialog (layered neutral-slider model scoped strictly to Steps 3 & 5, built-in & user presets, frozen preset snapshot in sidecar v1).
+- **Phase 4 — Step 1 (Technical Corrections):** Crop & Straighten, pure-Rust lens profile corrections using Lensfun XML profiles (self-contained, no C++/`glib-2.0` dep), Sensor Dust/Blemish Removal (inpainting), and a post-Step-1 worker cache so Step 2–5 slider drags skip spatial recomputation.
+- **Phase 5 — Step 4 (Local Adjustments / Masks):** Radial & linear gradients and brush/luminance masks on the prepared `MaskView` pipeline interfaces (Subject/Sky AI masking deferred as an optional later add-on).
+- **Phase 6 — Export, shell polish & packaging:** Full-res sRGB JPEG export with quality slider; complete Settings dialog; move remaining synchronous culling flag/trash I/O off the UI thread; standalone binary / AppImage; pre-release LibRaw license compliance review.
 
 ## Later
 
 - Multiple-edits (virtual copies) UI.
-- Masking UI on the prepared pipeline interfaces.
+- Optional AI Subject/Sky masking add-on (on-demand models).
 - Additional export formats.
-
-## Post-MVP (Phase 5.5)
-
-- Crop/rotate (user-confirmed: early post-MVP, immediately after MVP completion).
 
 ## Blocked
 

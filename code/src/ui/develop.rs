@@ -1,17 +1,19 @@
-//! Develop adjustment sliders panel (right sidebar in the Develop tab).
+//! Step-aware Develop adjustment controls (right sidebar in the Develop tab).
 //!
 //! Pure presentation (AGENTS.md): mutates only the active edit's
-//! `AdjustmentState` parameters and returns `DevelopUiResult::changed` so
-//! `ui::app` can dispatch latest-wins worker renders and debounced sidecar
-//! auto-saves. Never touches image buffers or performs image processing.
+//! `AdjustmentState` parameters and returns `DevelopUiResult` so `ui::app` can
+//! dispatch latest-wins worker renders, debounced sidecar auto-saves, and step
+//! changes. Never touches image buffers or performs image processing.
 
 use std::ops::RangeInclusive;
 
 use eframe::egui;
 
 use crate::core::sidecar::{
-    AdjustmentState, ImageSidecar, EXPOSURE_MAX, EXPOSURE_MIN, SLIDER_MAX, SLIDER_MIN,
+    AdjustmentState, ColorGradingState, ImageSidecar, NormalizationState, EXPOSURE_MAX,
+    EXPOSURE_MIN, SLIDER_MAX, SLIDER_MIN,
 };
+use crate::ui::workflow_bar::DevelopStep;
 
 const SECTION_HEADER_SIZE: f32 = 15.0;
 const GROUP_HEADER_SIZE: f32 = 13.5;
@@ -23,13 +25,21 @@ const GRADIENT_TRACK_HEIGHT: f32 = 8.0;
 const GRADIENT_INTERACT_HEIGHT: f32 = 18.0;
 const GRADIENT_THUMB_RADIUS: f32 = 6.5;
 
+const EXPOSURE_GRADIENT_STOPS: [egui::Color32; 3] = [
+    egui::Color32::from_rgb(0x1E, 0x1E, 0x24),
+    egui::Color32::from_rgb(0x7C, 0x7C, 0x84),
+    egui::Color32::from_rgb(0xF2, 0xF2, 0xF6),
+];
+
 #[derive(Default)]
 pub struct DevelopUiResult {
     pub changed: bool,
+    pub selected_step: Option<DevelopStep>,
 }
 
 pub fn show(
     ui: &mut egui::Ui,
+    active_step: DevelopStep,
     is_raw: bool,
     sidecar: Option<&mut ImageSidecar>,
     loading: bool,
@@ -52,7 +62,7 @@ pub fn show(
 
     if loading {
         ui.label(
-            egui::RichText::new("Adjustments")
+            egui::RichText::new(active_step.heading())
                 .size(SECTION_HEADER_SIZE)
                 .strong(),
         );
@@ -66,7 +76,7 @@ pub fn show(
 
     if let Some(error) = error {
         ui.label(
-            egui::RichText::new("Adjustments")
+            egui::RichText::new(active_step.heading())
                 .size(SECTION_HEADER_SIZE)
                 .strong(),
         );
@@ -81,7 +91,7 @@ pub fn show(
         .map(|edit| &mut edit.adjustments)
     else {
         ui.label(
-            egui::RichText::new("Adjustments")
+            egui::RichText::new(active_step.heading())
                 .size(SECTION_HEADER_SIZE)
                 .strong(),
         );
@@ -95,22 +105,74 @@ pub fn show(
     };
 
     let mut changed = false;
+    let mut selected_step = None;
 
     ui.horizontal(|ui| {
         ui.set_min_height(HEADER_ROW_MIN_HEIGHT);
         ui.label(
-            egui::RichText::new("Adjustments")
+            egui::RichText::new(active_step.heading())
                 .size(SECTION_HEADER_SIZE)
                 .strong(),
         );
-        if !adjustments.is_neutral() {
+        if active_step.has_edits(adjustments) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
                 if ui
                     .add(egui::Button::new(
-                        egui::RichText::new("Reset all").size(12.5),
+                        egui::RichText::new("Reset step").size(12.0),
                     ))
-                    .on_hover_text("Reset all adjustments to neutral")
+                    .on_hover_text("Reset this step's adjustments to neutral")
+                    .clicked()
+                {
+                    reset_step(active_step, adjustments);
+                    changed = true;
+                }
+            });
+        }
+    });
+
+    ui.add_space(6.0);
+    match active_step {
+        DevelopStep::Technical => {
+            changed |= show_technical_step(ui, &mut adjustments.normalization);
+        }
+        DevelopStep::ExposureWb => {
+            changed |= show_normalization_step(ui, &mut adjustments.normalization);
+        }
+        DevelopStep::ColorGrading => {
+            changed |= show_color_grading_step(ui, &mut adjustments.color);
+        }
+        DevelopStep::Masks | DevelopStep::Effects => {}
+    }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+        if let Some(prev) = active_step.prev_enabled() {
+            if ui
+                .button(egui::RichText::new("← Back").size(12.0))
+                .on_hover_text(prev.heading())
+                .clicked()
+            {
+                selected_step = Some(prev);
+            }
+        }
+        if let Some(next) = active_step.next_enabled() {
+            if ui
+                .button(egui::RichText::new("Next →").size(12.0))
+                .on_hover_text(next.heading())
+                .clicked()
+            {
+                selected_step = Some(next);
+            }
+        }
+        if !adjustments.is_neutral() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(egui::RichText::new("Reset all").size(12.0))
+                    .on_hover_text("Reset all steps to neutral")
                     .clicked()
                 {
                     *adjustments = AdjustmentState::default();
@@ -120,9 +182,87 @@ pub fn show(
         }
     });
 
-    ui.add_space(6.0);
+    DevelopUiResult {
+        changed,
+        selected_step,
+    }
+}
+
+fn reset_step(step: DevelopStep, adjustments: &mut AdjustmentState) {
+    match step {
+        DevelopStep::ExposureWb => adjustments.normalization = NormalizationState::default(),
+        DevelopStep::ColorGrading => adjustments.color = ColorGradingState::default(),
+        DevelopStep::Technical | DevelopStep::Masks | DevelopStep::Effects => {}
+    }
+}
+
+fn show_technical_step(ui: &mut egui::Ui, normalization: &mut NormalizationState) -> bool {
     ui.label(
-        egui::RichText::new("Light")
+        egui::RichText::new("Exposure Aid")
+            .size(GROUP_HEADER_SIZE)
+            .weak()
+            .strong(),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new(
+            "Shared with Step 2 — adjust temporarily to spot blemishes and sensor dust.",
+        )
+        .size(12.0)
+        .weak(),
+    );
+    ui.add_space(6.0);
+    gradient_slider(
+        ui,
+        "Exposure",
+        &mut normalization.exposure_ev,
+        EXPOSURE_MIN..=EXPOSURE_MAX,
+        0.05,
+        SliderFormat::ExposureEv,
+        EXPOSURE_GRADIENT_STOPS,
+    )
+}
+
+fn show_normalization_step(ui: &mut egui::Ui, normalization: &mut NormalizationState) -> bool {
+    let mut changed = false;
+
+    ui.label(
+        egui::RichText::new("White Balance")
+            .size(GROUP_HEADER_SIZE)
+            .weak()
+            .strong(),
+    );
+    ui.add_space(3.0);
+    changed |= gradient_slider(
+        ui,
+        "Temperature",
+        &mut normalization.wb_temperature,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+        [
+            egui::Color32::from_rgb(0x3B, 0x82, 0xD6),
+            egui::Color32::from_rgb(0x7D, 0x80, 0x86),
+            egui::Color32::from_rgb(0xE2, 0x9B, 0x38),
+        ],
+    );
+    changed |= gradient_slider(
+        ui,
+        "Tint",
+        &mut normalization.wb_tint,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+        [
+            egui::Color32::from_rgb(0x3C, 0xA8, 0x5A),
+            egui::Color32::from_rgb(0x80, 0x7C, 0x84),
+            egui::Color32::from_rgb(0xC9, 0x4B, 0xB8),
+        ],
+    );
+
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new("Exposure & Tone")
             .size(GROUP_HEADER_SIZE)
             .weak()
             .strong(),
@@ -131,20 +271,16 @@ pub fn show(
     changed |= gradient_slider(
         ui,
         "Exposure",
-        &mut adjustments.exposure_ev,
+        &mut normalization.exposure_ev,
         EXPOSURE_MIN..=EXPOSURE_MAX,
         0.05,
         SliderFormat::ExposureEv,
-        [
-            egui::Color32::from_rgb(0x1E, 0x1E, 0x24),
-            egui::Color32::from_rgb(0x7C, 0x7C, 0x84),
-            egui::Color32::from_rgb(0xF2, 0xF2, 0xF6),
-        ],
+        EXPOSURE_GRADIENT_STOPS,
     );
     changed |= adjustment_slider(
         ui,
         "Contrast",
-        &mut adjustments.contrast,
+        &mut normalization.contrast,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
@@ -152,7 +288,7 @@ pub fn show(
     changed |= adjustment_slider(
         ui,
         "Highlights",
-        &mut adjustments.highlights,
+        &mut normalization.highlights,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
@@ -160,7 +296,7 @@ pub fn show(
     changed |= adjustment_slider(
         ui,
         "Shadows",
-        &mut adjustments.shadows,
+        &mut normalization.shadows,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
@@ -168,7 +304,7 @@ pub fn show(
     changed |= adjustment_slider(
         ui,
         "Whites",
-        &mut adjustments.whites,
+        &mut normalization.whites,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
@@ -176,7 +312,7 @@ pub fn show(
     changed |= adjustment_slider(
         ui,
         "Blacks",
-        &mut adjustments.blacks,
+        &mut normalization.blacks,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
@@ -193,7 +329,7 @@ pub fn show(
     changed |= adjustment_slider(
         ui,
         "Texture",
-        &mut adjustments.texture,
+        &mut normalization.texture,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
@@ -201,7 +337,7 @@ pub fn show(
     changed |= adjustment_slider(
         ui,
         "Clarity",
-        &mut adjustments.clarity,
+        &mut normalization.clarity,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
@@ -209,13 +345,18 @@ pub fn show(
     changed |= adjustment_slider(
         ui,
         "Dehaze",
-        &mut adjustments.dehaze,
+        &mut normalization.dehaze,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
     );
 
-    ui.add_space(8.0);
+    changed
+}
+
+fn show_color_grading_step(ui: &mut egui::Ui, color: &mut ColorGradingState) -> bool {
+    let mut changed = false;
+
     ui.label(
         egui::RichText::new("Color")
             .size(GROUP_HEADER_SIZE)
@@ -223,36 +364,10 @@ pub fn show(
             .strong(),
     );
     ui.add_space(3.0);
-    changed |= gradient_slider(
-        ui,
-        "Temperature",
-        &mut adjustments.wb_temperature,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-        [
-            egui::Color32::from_rgb(0x3B, 0x82, 0xD6),
-            egui::Color32::from_rgb(0x7D, 0x80, 0x86),
-            egui::Color32::from_rgb(0xE2, 0x9B, 0x38),
-        ],
-    );
-    changed |= gradient_slider(
-        ui,
-        "Tint",
-        &mut adjustments.wb_tint,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-        [
-            egui::Color32::from_rgb(0x3C, 0xA8, 0x5A),
-            egui::Color32::from_rgb(0x80, 0x7C, 0x84),
-            egui::Color32::from_rgb(0xC9, 0x4B, 0xB8),
-        ],
-    );
     changed |= adjustment_slider(
         ui,
         "Vibrance",
-        &mut adjustments.vibrance,
+        &mut color.vibrance,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
@@ -260,13 +375,13 @@ pub fn show(
     changed |= adjustment_slider(
         ui,
         "Saturation",
-        &mut adjustments.saturation,
+        &mut color.saturation,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
     );
 
-    DevelopUiResult { changed }
+    changed
 }
 
 #[derive(Clone, Copy)]
@@ -621,5 +736,32 @@ mod tests {
         assert_eq!(fraction_to_value(1.0, -100.0, 100.0, 1.0), 100.0);
         assert_eq!(fraction_to_value(-0.5, -100.0, 100.0, 1.0), -100.0);
         assert_eq!(fraction_to_value(1.5, -100.0, 100.0, 1.0), 100.0);
+    }
+
+    #[test]
+    fn reset_step_only_clears_owned_step_state() {
+        let mut adjustments = AdjustmentState {
+            normalization: NormalizationState {
+                exposure_ev: 1.25,
+                contrast: 20.0,
+                ..NormalizationState::default()
+            },
+            color: ColorGradingState {
+                vibrance: 30.0,
+                saturation: -15.0,
+            },
+        };
+
+        reset_step(DevelopStep::ColorGrading, &mut adjustments);
+        assert!(adjustments.color.is_neutral());
+        assert_eq!(adjustments.normalization.exposure_ev, 1.25);
+        assert_eq!(adjustments.normalization.contrast, 20.0);
+
+        reset_step(DevelopStep::Technical, &mut adjustments);
+        assert_eq!(adjustments.normalization.exposure_ev, 1.25);
+
+        reset_step(DevelopStep::ExposureWb, &mut adjustments);
+        assert!(adjustments.normalization.is_neutral());
+        assert!(adjustments.is_neutral());
     }
 }

@@ -558,3 +558,41 @@ Presence controls (Texture, Clarity, Dehaze), a live histogram, visual gradient 
 
 - `MVP.md`, `TASKS.md`, and `CHANGELOG.md` updated to reflect 12 adjustments + histogram + Develop filmstrip.
 - Spatial radii for Texture, Clarity, and Dehaze scale proportionally to image long-edge so `<=2048 px` previews match Phase 5 full-resolution exports.
+
+---
+
+## 5-Step Develop Workflow, Preset Scope & Self-Contained Dependency Strategy
+
+**Date:** 2026-12-03
+**Status:** Accepted (user-confirmed)
+
+### Context
+
+To organize RAW development cleanly as LowLab grows beyond Phase 2's 12 sliders, the user defined a 5-step development workflow (`Technical Corrections → Exposure & White Balance → Color Grading → Masks → Effects`) and evaluated whether to scaffold the workflow structure first or implement features first.
+
+### Decision
+
+1. **Thin structure first, then vertical slices:** Introduce the lightweight 5-step UI navigation, step-grouped sidecar v1 schema, and step-structured pipeline now without dead placeholder panels or speculative schemas for unbuilt tools, then build remaining steps incrementally.
+2. **5-step boundaries & user flow:**
+   - **Step 1 (Technical Corrections):** Linked `Exposure` aid slider (bound to the same `exposure_ev` as Step 2 to spot blemishes/dust; no Contrast slider here), plus future Lens Corrections, Crop & Straighten, and Sensor Dust/Blemish Removal.
+   - **Step 2 (Exposure & White Balance):** Pure per-photo normalization — White Balance (`Temperature`/`Tint`), Exposure (shared `exposure_ev`), future Auto Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze.
+   - **Step 3 (Color Grading):** Presets button at top of sidebar (opens modal Preset dialog), Vibrance & Saturation (moved from Step 2), plus future HSL/Color Mixer, Split Toning, and RGB/Channel Curves.
+   - **Step 4 (Local Adjustments / Masks):** Radial/Linear gradients and local exposure/contrast/color masks.
+   - **Step 5 (Output Effects):** Sharpening & Masking, Grain, Vignette.
+3. **Preset ownership:** Presets strictly own **Steps 3 & 5 (Color Grading + Output Effects)**, preserving the neutral-slider additive model from 2026-08-26. Steps 1, 2, and 4 remain per-photo normalization/geometry/masking and are never overwritten by presets.
+4. **UI & Preview rules:**
+   - Slim horizontal 5-chevron bar above the Develop viewport (non-linear clickable, all 5 names visible; unbuilt Steps 4 & 5 dimmed/disabled until their first real controls land; default Step 2 until Step 1's core tools exist).
+   - Right sidebar displays only the active step's controls below the pinned Histogram, with per-step reset, Back/Next navigation, and global Reset all.
+   - Viewport always renders the full composite edit (`1 → 2 → 3 → 4 → 5 → sRGB`) regardless of active step (except spatial overlays like Crop/Dust in Step 1).
+5. **Sidecar v1 in-place grouping:** Group `AdjustmentState` into `normalization` (Step 2) and `color` (Step 3) sub-tables in `schema_version = 1` (pre-release, no v1→v2 migration). Future steps (`technical`, `masks`, `effects`) and frozen `preset` snapshots (`color` + `effects`) attach cleanly alongside them.
+6. **Self-contained dependency strategy:** Stay aligned with `AGENTS.md` static-linking / zero-runtime-dependency goals — evaluate Lensfun's optical math in pure Rust against bundled/loaded Lensfun XML profiles (avoiding C++/`glib-2.0` runtime deps), and build Step 4 with pure-Rust geometric/luminance/brush masks first while deferring Subject/Sky AI masking as an optional add-on.
+7. **Implementation order:** Thin 5-step structure → Steps 3 & 5 + Step 3 Presets dialog (before Export) → Step 1 (Technical Corrections) → Step 4 (Masks) → Export & Packaging.
+
+### Rationale
+
+Separating normalization (Steps 1–2) from creative grading/effects (Steps 3 & 5) makes presets safe to swap without disturbing exposure or white balance, avoids retrofitting `AdjustmentState` and `develop.rs` later, and keeps the Linux binary self-contained.
+
+### Consequences
+
+- `ROADMAP.md`, `MVP.md`, `TASKS.md`, and `CHANGELOG.md` updated to reflect the 5-step workflow structure and revised milestone order.
+- Existing pre-release `.lowlab` sidecars keep ratings/cull flags; legacy flat adjustment keys are ignored in favor of grouped `normalization`/`color` tables.

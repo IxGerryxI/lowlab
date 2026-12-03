@@ -229,6 +229,16 @@ impl eframe::App for LowLabApp {
         let embedded_rating = self
             .current_image_metadata()
             .and_then(|metadata| metadata.rating);
+        let develop_active_path = (self.active_tab == MainTab::Develop).then(|| {
+            self.file_info
+                .as_ref()
+                .map(|info| info.path.clone())
+                .or_else(|| self.state.current().map(|c| c.path().to_path_buf()))
+        });
+        let develop_active_path = develop_active_path.flatten();
+        let develop_is_raw = develop_active_path
+            .as_deref()
+            .is_some_and(loader::is_raw_path);
         let mut sidecar_result = SidecarUiResult::default();
         let mut develop_result = DevelopUiResult::default();
         egui::Panel::right("sidebar-right")
@@ -240,6 +250,23 @@ impl eframe::App for LowLabApp {
                     let current_histogram = self.state.current().map(|current| current.histogram());
                     histogram::show(ui, current_histogram);
                     ui.separator();
+
+                    // Pinned bottom Back / Next bar inside the Develop right
+                    // sidebar, declared before the ScrollArea so it stays fixed
+                    // over/outside scrolling sliders (matching sidebar.rs's
+                    // pinned Import bar).
+                    if develop_is_raw {
+                        egui::Panel::bottom("develop-step-nav")
+                            .exact_size(develop::STEP_NAV_BAR_HEIGHT)
+                            .resizable(false)
+                            .show(ui, |ui| {
+                                if let Some(step) =
+                                    develop::show_step_nav_bar(ui, self.develop_step)
+                                {
+                                    self.develop_step = step;
+                                }
+                            });
+                    }
                 }
                 ui.scope(|ui| {
                     // Solid scrollbar reserves its own gutter so it never
@@ -276,37 +303,10 @@ impl eframe::App for LowLabApp {
                                         }
                                     }
                                     MainTab::Develop => {
-                                        let active_path = self
-                                            .file_info
-                                            .as_ref()
-                                            .map(|info| info.path.clone())
-                                            .or_else(|| {
-                                                self.state
-                                                    .current()
-                                                    .map(|current| current.path().to_path_buf())
-                                            });
-                                        develop_result =
-                                            self.show_develop_controls(ui, active_path.as_deref());
-                                        if let Some(path) = active_path {
-                                            if loader::is_importable_image(&path) {
-                                                sidecar_result = self.show_sidecar_controls(
-                                                    ui,
-                                                    &path,
-                                                    embedded_rating,
-                                                );
-                                            }
-                                        }
-                                        ui.separator();
-                                        egui::CollapsingHeader::new("File & Camera Info")
-                                            .default_open(false)
-                                            .show(ui, |ui| {
-                                                file_info::show(
-                                                    ui,
-                                                    &self.file_info,
-                                                    self.current_image_metadata(),
-                                                    self.current_raw_metadata(),
-                                                );
-                                            });
+                                        develop_result = self.show_develop_controls(
+                                            ui,
+                                            develop_active_path.as_deref(),
+                                        );
                                     }
                                 });
                         });
@@ -580,11 +580,6 @@ impl LowLabApp {
     }
 
     fn handle_develop_ui_result(&mut self, result: DevelopUiResult) {
-        if let Some(step) = result.selected_step {
-            if step.is_enabled() {
-                self.develop_step = step;
-            }
-        }
         if !result.changed {
             return;
         }

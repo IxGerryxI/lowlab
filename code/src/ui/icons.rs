@@ -122,6 +122,14 @@ pub enum Chevron {
     Right,
 }
 
+pub fn chevron_icon(direction: Chevron, size: f32, tint: egui::Color32) -> egui::Image<'static> {
+    let (uri, bytes) = match direction {
+        Chevron::Left => ("bytes://chevron-left.svg", CHEVRON_LEFT),
+        Chevron::Right => ("bytes://chevron-right.svg", CHEVRON_RIGHT),
+    };
+    svg_image(uri, bytes, egui::vec2(size, size), tint)
+}
+
 pub fn chevron_button(ui: &mut egui::Ui, direction: Chevron, tooltip: &str) -> egui::Response {
     let (uri, bytes) = match direction {
         Chevron::Left => ("bytes://chevron-left.svg", CHEVRON_LEFT),

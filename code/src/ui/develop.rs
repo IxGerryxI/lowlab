@@ -13,7 +13,12 @@ use crate::core::sidecar::{
     AdjustmentState, ColorGradingState, ImageSidecar, NormalizationState, EXPOSURE_MAX,
     EXPOSURE_MIN, SLIDER_MAX, SLIDER_MIN,
 };
+use crate::ui::icons::{self, Chevron};
 use crate::ui::workflow_bar::DevelopStep;
+
+/// Height reserved for the fixed Back / Next step navigation bar at the bottom
+/// of the Develop right sidebar.
+pub const STEP_NAV_BAR_HEIGHT: f32 = 44.0;
 
 const SECTION_HEADER_SIZE: f32 = 15.0;
 const GROUP_HEADER_SIZE: f32 = 13.5;
@@ -34,7 +39,6 @@ const EXPOSURE_GRADIENT_STOPS: [egui::Color32; 3] = [
 #[derive(Default)]
 pub struct DevelopUiResult {
     pub changed: bool,
-    pub selected_step: Option<DevelopStep>,
 }
 
 pub fn show(
@@ -105,7 +109,6 @@ pub fn show(
     };
 
     let mut changed = false;
-    let mut selected_step = None;
 
     ui.horizontal(|ui| {
         ui.set_min_height(HEADER_ROW_MIN_HEIGHT);
@@ -145,31 +148,13 @@ pub fn show(
         DevelopStep::Masks | DevelopStep::Effects => {}
     }
 
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-        if let Some(prev) = active_step.prev_enabled() {
-            if ui
-                .button(egui::RichText::new("← Back").size(12.0))
-                .on_hover_text(prev.heading())
-                .clicked()
-            {
-                selected_step = Some(prev);
-            }
-        }
-        if let Some(next) = active_step.next_enabled() {
-            if ui
-                .button(egui::RichText::new("Next →").size(12.0))
-                .on_hover_text(next.heading())
-                .clicked()
-            {
-                selected_step = Some(next);
-            }
-        }
-        if !adjustments.is_neutral() {
+    if !adjustments.is_neutral() {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
                 if ui
                     .button(egui::RichText::new("Reset all").size(12.0))
                     .on_hover_text("Reset all steps to neutral")
@@ -179,13 +164,150 @@ pub fn show(
                     changed = true;
                 }
             });
+        });
+    }
+
+    DevelopUiResult { changed }
+}
+
+/// Fixed bottom bar for the Develop right sidebar: highlighted Back and Next
+/// buttons with bundled SVG chevron icons, anchored in equal-width slots.
+pub fn show_step_nav_bar(ui: &mut egui::Ui, active_step: DevelopStep) -> Option<DevelopStep> {
+    let mut selected = None;
+    let prev = active_step.prev_enabled();
+    let next = active_step.next_enabled();
+    let gap = 8.0;
+
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let button_width = ((ui.available_width() - gap) * 0.5).max(72.0);
+        let button_size = egui::vec2(button_width, 28.0);
+
+        let back_tooltip = prev
+            .map(DevelopStep::heading)
+            .unwrap_or("Already at the first step");
+        if highlight_step_button(
+            ui,
+            button_size,
+            "Back",
+            Chevron::Left,
+            prev.is_some(),
+            back_tooltip,
+        ) {
+            selected = prev;
+        }
+
+        let next_tooltip = next
+            .map(DevelopStep::heading)
+            .unwrap_or("Later steps are not yet enabled");
+        if highlight_step_button(
+            ui,
+            button_size,
+            "Next",
+            Chevron::Right,
+            next.is_some(),
+            next_tooltip,
+        ) {
+            selected = next;
         }
     });
 
-    DevelopUiResult {
-        changed,
-        selected_step,
+    selected
+}
+
+fn highlight_step_button(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    label: &str,
+    direction: Chevron,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(size, sense);
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
+    response = response.on_hover_text(tooltip);
+
+    let visuals = ui.visuals();
+    let (fill, stroke, text_color) = if !enabled {
+        (
+            visuals.widgets.noninteractive.bg_fill,
+            visuals.widgets.noninteractive.bg_stroke,
+            visuals.weak_text_color(),
+        )
+    } else if response.is_pointer_button_down_on() {
+        (
+            darken_color(visuals.selection.bg_fill, 12),
+            egui::Stroke::new(1.25, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    } else if response.hovered() {
+        (
+            brighten_color(visuals.selection.bg_fill, 18),
+            egui::Stroke::new(1.25, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            visuals.selection.bg_fill,
+            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, fill);
+    painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+
+    let icon_size = 14.0;
+    let icon_gap = 4.0;
+    let galley = painter.layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.5),
+        text_color,
+    );
+    let content_w = icon_size + icon_gap + galley.size().x;
+    let start_x = rect.center().x - content_w * 0.5;
+    let center_y = rect.center().y;
+
+    let (icon_x, text_x) = match direction {
+        Chevron::Left => (start_x, start_x + icon_size + icon_gap),
+        Chevron::Right => (start_x + galley.size().x + icon_gap, start_x),
+    };
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(icon_x, center_y - icon_size * 0.5),
+        egui::vec2(icon_size, icon_size),
+    );
+    let text_pos = egui::pos2(text_x, center_y - galley.size().y * 0.5);
+
+    icons::chevron_icon(direction, icon_size, text_color).paint_at(ui, icon_rect);
+    painter.galley(text_pos, galley, text_color);
+
+    enabled && response.clicked()
+}
+
+fn brighten_color(color: egui::Color32, delta: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        color.r().saturating_add(delta),
+        color.g().saturating_add(delta),
+        color.b().saturating_add(delta),
+        color.a(),
+    )
+}
+
+fn darken_color(color: egui::Color32, delta: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        color.r().saturating_sub(delta),
+        color.g().saturating_sub(delta),
+        color.b().saturating_sub(delta),
+        color.a(),
+    )
 }
 
 fn reset_step(step: DevelopStep, adjustments: &mut AdjustmentState) {

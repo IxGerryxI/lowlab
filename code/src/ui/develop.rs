@@ -42,9 +42,10 @@ const HEADER_ROW_MIN_HEIGHT: f32 = 24.0;
 /// hierarchy is clear while keeping sliders flush with the right edge.
 const SECTION_CONTENT_INDENT: f32 = 10.0;
 
-const GRADIENT_TRACK_HEIGHT: f32 = 8.0;
-const GRADIENT_INTERACT_HEIGHT: f32 = 18.0;
-const GRADIENT_THUMB_RADIUS: f32 = 6.5;
+const SLIDER_TRACK_HEIGHT: f32 = 8.0;
+const SLIDER_INTERACT_HEIGHT: f32 = 18.0;
+const SLIDER_THUMB_RADIUS: f32 = 6.5;
+const DEFAULT_SPOT_RADIUS: f32 = 0.012;
 
 const EXPOSURE_GRADIENT_STOPS: [egui::Color32; 3] = [
     egui::Color32::from_rgb(0x1E, 0x1E, 0x24),
@@ -90,7 +91,7 @@ impl Default for TechnicalUiState {
             horizon_drawing: false,
             straightening_drag: false,
             spot_mode: BlemishMode::Heal,
-            spot_radius: 0.012,
+            spot_radius: DEFAULT_SPOT_RADIUS,
             spot_feather: DEFAULT_SPOT_FEATHER,
             spot_opacity: DEFAULT_SPOT_OPACITY,
             show_spot_pins: true,
@@ -1139,10 +1140,11 @@ fn show_spot_section(
     });
 
     ui.add_space(3.0);
-    if adjustment_slider(
+    if adjustment_slider_default(
         ui,
         "Size",
         &mut radius_pct,
+        DEFAULT_SPOT_RADIUS * 100.0,
         (SPOT_RADIUS_MIN * 100.0)..=(SPOT_RADIUS_MAX * 100.0),
         0.1,
         SliderFormat::Percent1,
@@ -1155,10 +1157,11 @@ fn show_spot_section(
             res.needs_render = true;
         }
     }
-    if adjustment_slider(
+    if adjustment_slider_default(
         ui,
         "Feather",
         &mut feather_pct,
+        DEFAULT_SPOT_FEATHER * 100.0,
         0.0..=100.0,
         1.0,
         SliderFormat::Percent0,
@@ -1171,10 +1174,11 @@ fn show_spot_section(
             res.needs_render = true;
         }
     }
-    if adjustment_slider(
+    if adjustment_slider_default(
         ui,
         "Opacity",
         &mut opacity_pct,
+        DEFAULT_SPOT_OPACITY * 100.0,
         0.0..=100.0,
         1.0,
         SliderFormat::Percent0,
@@ -1261,19 +1265,22 @@ fn straighten_slider(ui: &mut egui::Ui, value: &mut f32) -> (bool, bool) {
             0.1,
             SliderFormat::Degrees,
         );
-        ui.spacing_mut().slider_width = ui.available_width();
-        let slider = egui::Slider::new(value, STRAIGHTEN_MIN..=STRAIGHTEN_MAX)
-            .step_by(0.1)
-            .clamping(egui::SliderClamping::Always)
-            .show_value(false);
-        let response = ui.add(slider);
-        dragging = response.dragged();
-        if response.changed() {
-            if *value == 0.0 {
-                *value = 0.0;
-            }
-            changed = true;
-        }
+        let outcome = slider_track(
+            ui,
+            value,
+            STRAIGHTEN_MIN..=STRAIGHTEN_MAX,
+            TrackConfig {
+                default_value: 0.0,
+                step: 0.1,
+                logarithmic: false,
+                background: TrackBackground::Neutral {
+                    anchor_fraction: value_to_fraction(0.0, STRAIGHTEN_MIN, STRAIGHTEN_MAX),
+                },
+                tick_value: Some(0.0),
+            },
+        );
+        dragging = outcome.dragging;
+        changed |= outcome.changed;
     });
     ui.add_space(3.0);
     (changed, dragging)
@@ -1543,27 +1550,36 @@ fn show_normalization_step(
 /// Logarithmic channel-multiplier slider (`0.05..=16.0`) for full-spectrum WB.
 fn wb_gain_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, default_val: f32) -> bool {
     let mut changed = false;
+    let min = 0.05_f32;
+    let max = 16.0_f32;
+    let clamped_default = default_val.clamp(min, max);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         changed |= slider_header_with_default(
             ui,
             label,
             value,
-            default_val,
-            0.05..=16.0,
+            clamped_default,
+            min..=max,
             0.01,
             SliderFormat::Decimal2,
             false,
         );
-        ui.spacing_mut().slider_width = ui.available_width();
-        let slider = egui::Slider::new(value, 0.05..=16.0)
-            .logarithmic(true)
-            .clamping(egui::SliderClamping::Always)
-            .show_value(false);
-        if ui.add(slider).changed() {
-            *value = (*value * 100.0).round() / 100.0;
-            changed = true;
-        }
+        let outcome = slider_track(
+            ui,
+            value,
+            min..=max,
+            TrackConfig {
+                default_value: clamped_default,
+                step: 0.01,
+                logarithmic: true,
+                background: TrackBackground::Neutral {
+                    anchor_fraction: value_to_log_fraction(clamped_default, min, max),
+                },
+                tick_value: neutral_tick_value(min, max, clamped_default),
+            },
+        );
+        changed |= outcome.changed;
     });
     ui.add_space(2.0);
     changed
@@ -2039,6 +2055,7 @@ fn tint_wheel(ui: &mut egui::Ui, tint: &mut ToneTint) -> bool {
         }
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::click_and_drag());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         wheel_rect = rect;
 
         let center = rect.center();
@@ -2676,6 +2693,13 @@ fn adjustment_slider_default(
     format: SliderFormat,
 ) -> bool {
     let mut changed = false;
+    let min = *range.start();
+    let max = *range.end();
+    let anchor_fraction = if min < 0.0 && max > 0.0 {
+        value_to_fraction(0.0, min, max)
+    } else {
+        0.0
+    };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         changed |= slider_header_with_default(
@@ -2688,17 +2712,19 @@ fn adjustment_slider_default(
             format,
             false,
         );
-        ui.spacing_mut().slider_width = ui.available_width();
-        let slider = egui::Slider::new(value, range)
-            .step_by(f64::from(step))
-            .clamping(egui::SliderClamping::Always)
-            .show_value(false);
-        if ui.add(slider).changed() {
-            if *value == 0.0 {
-                *value = 0.0;
-            }
-            changed = true;
-        }
+        let outcome = slider_track(
+            ui,
+            value,
+            range,
+            TrackConfig {
+                default_value,
+                step,
+                logarithmic: false,
+                background: TrackBackground::Neutral { anchor_fraction },
+                tick_value: neutral_tick_value(min, max, default_value),
+            },
+        );
+        changed |= outcome.changed;
     });
     ui.add_space(3.0);
 
@@ -2753,6 +2779,26 @@ fn gradient_slider_with_title(
     changed
 }
 
+enum TrackBackground {
+    /// Neutral dark trough with a subtle accent fill from `anchor_fraction` to the thumb.
+    Neutral { anchor_fraction: f32 },
+    /// 3-stop GPU-interpolated color gradient (Exposure, Temperature, Tint, HSL).
+    Gradient([egui::Color32; 3]),
+}
+
+struct TrackConfig {
+    default_value: f32,
+    step: f32,
+    logarithmic: bool,
+    background: TrackBackground,
+    tick_value: Option<f32>,
+}
+
+struct TrackOutcome {
+    changed: bool,
+    dragging: bool,
+}
+
 /// Interactive 3-stop GPU-interpolated gradient track with neutral center tick,
 /// double-click reset to `0.0`, and arrow-key nudging.
 fn gradient_track(
@@ -2762,33 +2808,65 @@ fn gradient_track(
     step: f32,
     stops: [egui::Color32; 3],
 ) -> bool {
+    let min = *range.start();
+    let max = *range.end();
+    slider_track(
+        ui,
+        value,
+        range,
+        TrackConfig {
+            default_value: 0.0,
+            step,
+            logarithmic: false,
+            background: TrackBackground::Gradient(stops),
+            tick_value: neutral_tick_value(min, max, 0.0),
+        },
+    )
+    .changed
+}
+
+/// Unified Develop slider track used by every slider in the sidebar:
+/// consistent pointing-hand cursor, circular thumb, optional center/neutral
+/// tick mark, subtle bipolar/unipolar fill, track double-click reset, and
+/// arrow-key nudging.
+fn slider_track(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    config: TrackConfig,
+) -> TrackOutcome {
     let mut changed = false;
     let min = *range.start();
     let max = *range.end();
     let width = ui.available_width().max(48.0);
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, GRADIENT_INTERACT_HEIGHT),
+        egui::vec2(width, SLIDER_INTERACT_HEIGHT),
         egui::Sense::click_and_drag(),
     );
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-    let track_left = rect.left() + GRADIENT_THUMB_RADIUS;
-    let track_right = (rect.right() - GRADIENT_THUMB_RADIUS).max(track_left + 1.0);
+    let track_left = rect.left() + SLIDER_THUMB_RADIUS;
+    let track_right = (rect.right() - SLIDER_THUMB_RADIUS).max(track_left + 1.0);
     let track_rect = egui::Rect::from_min_max(
-        egui::pos2(track_left, rect.center().y - GRADIENT_TRACK_HEIGHT * 0.5),
-        egui::pos2(track_right, rect.center().y + GRADIENT_TRACK_HEIGHT * 0.5),
+        egui::pos2(track_left, rect.center().y - SLIDER_TRACK_HEIGHT * 0.5),
+        egui::pos2(track_right, rect.center().y + SLIDER_TRACK_HEIGHT * 0.5),
     );
 
     if response.double_clicked() {
-        if *value != 0.0 {
-            *value = 0.0;
+        let reset = snap_and_clamp(config.default_value, min, max, config.step);
+        if (*value - reset).abs() > f32::EPSILON {
+            *value = reset;
             changed = true;
         }
     } else if response.dragged() || response.clicked() {
         if let Some(pointer) = response.interact_pointer_pos() {
             let fraction =
                 ((pointer.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
-            let snapped = fraction_to_value(fraction, min, max, step);
+            let snapped = if config.logarithmic {
+                log_fraction_to_value(fraction, min, max, config.step)
+            } else {
+                fraction_to_value(fraction, min, max, config.step)
+            };
             if (snapped - *value).abs() > f32::EPSILON {
                 *value = snapped;
                 changed = true;
@@ -2801,13 +2879,13 @@ fn gradient_track(
             let left = input.key_pressed(egui::Key::ArrowLeft);
             let right = input.key_pressed(egui::Key::ArrowRight);
             match (left, right) {
-                (true, false) => -step,
-                (false, true) => step,
+                (true, false) => -config.step,
+                (false, true) => config.step,
                 _ => 0.0,
             }
         });
         if delta != 0.0 {
-            let next = snap_and_clamp(*value + delta, min, max, step);
+            let next = snap_and_clamp(*value + delta, min, max, config.step);
             if (next - *value).abs() > f32::EPSILON {
                 *value = next;
                 changed = true;
@@ -2815,29 +2893,64 @@ fn gradient_track(
         }
     }
 
+    let t = if config.logarithmic {
+        value_to_log_fraction(*value, min, max)
+    } else {
+        value_to_fraction(*value, min, max)
+    };
+    let thumb_x = track_left + (track_right - track_left) * t;
+    let fill_color = ui.visuals().selection.bg_fill;
     let painter = ui.painter();
-    paint_horizontal_gradient(painter, track_rect, stops);
-    painter.rect_stroke(
-        track_rect,
-        2.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
-        egui::StrokeKind::Inside,
-    );
 
-    // Subtle neutral tick at 0.0.
-    let zero_t = value_to_fraction(0.0, min, max);
-    let zero_x = track_left + (track_right - track_left) * zero_t;
-    painter.line_segment(
-        [
-            egui::pos2(zero_x, track_rect.top() - 2.0),
-            egui::pos2(zero_x, track_rect.bottom() + 2.0),
-        ],
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
-    );
+    match config.background {
+        TrackBackground::Gradient(stops) => {
+            paint_horizontal_gradient(painter, track_rect, stops);
+            painter.rect_stroke(
+                track_rect,
+                2.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        TrackBackground::Neutral { anchor_fraction } => {
+            painter.rect_filled(track_rect, 3.0, egui::Color32::from_rgb(0x2A, 0x2D, 0x34));
+            let anchor_x =
+                track_left + (track_right - track_left) * anchor_fraction.clamp(0.0, 1.0);
+            if (thumb_x - anchor_x).abs() > 0.5 {
+                let active_rect = egui::Rect::from_min_max(
+                    egui::pos2(anchor_x.min(thumb_x), track_rect.top()),
+                    egui::pos2(anchor_x.max(thumb_x), track_rect.bottom()),
+                );
+                painter.rect_filled(active_rect, 3.0, fill_color);
+            }
+            painter.rect_stroke(
+                track_rect,
+                3.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
 
-    // Draggable thumb.
-    let t = value_to_fraction(*value, min, max);
-    let thumb_center = egui::pos2(track_left + (track_right - track_left) * t, rect.center().y);
+    // Subtle neutral/center tick mark when the neutral point sits inside `(min, max)`.
+    if let Some(tick) = config.tick_value {
+        let tick_t = if config.logarithmic {
+            value_to_log_fraction(tick, min, max)
+        } else {
+            value_to_fraction(tick, min, max)
+        };
+        let tick_x = track_left + (track_right - track_left) * tick_t;
+        painter.line_segment(
+            [
+                egui::pos2(tick_x, track_rect.top() - 2.0),
+                egui::pos2(tick_x, track_rect.bottom() + 2.0),
+            ],
+            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+        );
+    }
+
+    // Draggable circular thumb.
+    let thumb_center = egui::pos2(thumb_x, rect.center().y);
     let thumb_fill = if response.dragged() {
         egui::Color32::WHITE
     } else if response.hovered() {
@@ -2847,12 +2960,45 @@ fn gradient_track(
     };
     painter.circle(
         thumb_center,
-        GRADIENT_THUMB_RADIUS,
+        SLIDER_THUMB_RADIUS,
         thumb_fill,
         egui::Stroke::new(1.5, egui::Color32::from_rgb(0x18, 0x1A, 0x1E)),
     );
 
-    changed
+    TrackOutcome {
+        changed,
+        dragging: response.dragged(),
+    }
+}
+
+/// Returns the neutral/center tick value for a slider range:
+/// - Bipolar ranges (`min < 0 < max`): always marks `0.0`.
+/// - Unipolar/positive ranges: marks `default_value` when it sits strictly
+///   inside `(min, max)` (e.g., Radius `1.0`, Midpoint `50`, or `As Shot` WB gain).
+fn neutral_tick_value(min: f32, max: f32, default_value: f32) -> Option<f32> {
+    if min < 0.0 && max > 0.0 {
+        Some(0.0)
+    } else if default_value > min + 1e-4 && default_value < max - 1e-4 {
+        Some(default_value)
+    } else {
+        None
+    }
+}
+
+fn value_to_log_fraction(value: f32, min: f32, max: f32) -> f32 {
+    if min <= 0.0 || max <= min {
+        return value_to_fraction(value, min, max);
+    }
+    let clamped = value.clamp(min, max);
+    ((clamped / min).ln() / (max / min).ln()).clamp(0.0, 1.0)
+}
+
+fn log_fraction_to_value(fraction: f32, min: f32, max: f32, step: f32) -> f32 {
+    if min <= 0.0 || max <= min {
+        return fraction_to_value(fraction, min, max, step);
+    }
+    let raw = min * (max / min).powf(fraction.clamp(0.0, 1.0));
+    snap_and_clamp(raw, min, max, step)
 }
 
 fn paint_horizontal_gradient(
@@ -3066,5 +3212,40 @@ mod tests {
             assert!(luma(lum_stops[0]) < luma(lum_stops[1]));
             assert!(luma(lum_stops[1]) < luma(lum_stops[2]));
         }
+    }
+
+    #[test]
+    fn log_slider_mapping_round_trips_and_snaps() {
+        assert_eq!(value_to_log_fraction(0.05, 0.05, 16.0), 0.0);
+        assert_eq!(value_to_log_fraction(16.0, 0.05, 16.0), 1.0);
+        assert_eq!(log_fraction_to_value(0.0, 0.05, 16.0, 0.01), 0.05);
+        assert_eq!(log_fraction_to_value(1.0, 0.05, 16.0, 0.01), 16.0);
+
+        for target in [0.10_f32, 0.50, 1.00, 1.85, 4.25, 10.00] {
+            let frac = value_to_log_fraction(target, 0.05, 16.0);
+            let back = log_fraction_to_value(frac, 0.05, 16.0, 0.01);
+            assert!(
+                (back - target).abs() <= 0.01,
+                "log roundtrip mismatch for {target}: got {back}"
+            );
+        }
+    }
+
+    #[test]
+    fn neutral_tick_placement_for_bipolar_and_unipolar_ranges() {
+        // Bipolar sliders always get a center mark at 0.0.
+        assert_eq!(neutral_tick_value(-100.0, 100.0, 0.0), Some(0.0));
+        assert_eq!(neutral_tick_value(-45.0, 45.0, 0.0), Some(0.0));
+        assert_eq!(neutral_tick_value(-200.0, 200.0, 0.0), Some(0.0));
+
+        // Unipolar sliders with interior defaults get a neutral tick at default.
+        assert_eq!(neutral_tick_value(0.5, 3.0, 1.0), Some(1.0));
+        assert_eq!(neutral_tick_value(0.0, 100.0, 50.0), Some(50.0));
+        assert_eq!(neutral_tick_value(0.05, 16.0, 1.8), Some(1.8));
+
+        // Endpoint-default unipolar sliders omit the interior tick.
+        assert_eq!(neutral_tick_value(0.0, 150.0, 0.0), None);
+        assert_eq!(neutral_tick_value(0.0, 100.0, 0.0), None);
+        assert_eq!(neutral_tick_value(0.0, 100.0, 100.0), None);
     }
 }

@@ -4,6 +4,7 @@
 mod app_state;
 pub mod fs_watch;
 pub mod import;
+pub mod lens_db;
 pub mod loader;
 pub mod pipeline_bridge;
 pub mod settings;
@@ -13,3 +14,4 @@ pub mod thumb_worker;
 mod worker;
 
 pub use app_state::{AppState, LoadStatus, PollOutcome};
+pub use worker::RenderMode;

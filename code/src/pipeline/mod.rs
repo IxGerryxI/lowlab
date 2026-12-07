@@ -5,17 +5,30 @@
 //! one so local masking can land later without refactoring pipeline internals
 //! (AGENTS.md).
 
+mod blemish;
 mod color;
+mod crop;
 mod detail;
 mod downsample;
 mod histogram;
 mod image;
+mod lens;
 mod mask;
 mod preview;
 mod tone;
 
+pub use blemish::apply_blemish_removal;
 pub use color::ColorMatrix;
+pub use crop::{
+    apply_crop_and_straighten, clamp_crop_to_rotated_bounds, max_inscribed_crop,
+    oriented_dimensions, point_inside_rotated_image, post_crop_to_pre_crop, pre_crop_to_post_crop,
+};
 pub use downsample::{downscale_linear_to_max_edge, PREVIEW_MAX_LONG_EDGE};
 pub use histogram::Histogram;
 pub use image::LinearRgbImage;
-pub use preview::render_preview_into;
+pub use lens::{
+    apply_lens_correction, interpolate_distortion, interpolate_tca, interpolate_vignetting,
+    DistortionCalib, DistortionModel, ResolvedLensProfile, TcaCalib, TcaModel, VignettingCalib,
+    VignettingModel,
+};
+pub use preview::{render_post_step1_into, render_preview_into};

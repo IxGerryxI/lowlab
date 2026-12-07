@@ -15,12 +15,6 @@ use eframe::egui;
 fn main() -> ExitCode {
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
 
-    let state = crate::core::AppState::new();
-    if let Some(error) = state.startup_error() {
-        eprintln!("[lowlab] worker failed: {error}");
-        return ExitCode::FAILURE;
-    }
-
     let (settings_worker, preferences, settings_error) =
         match crate::core::settings::SettingsWorker::open() {
             Ok((worker, preferences)) => (Some(worker), preferences, None),
@@ -33,6 +27,12 @@ fn main() -> ExitCode {
                 )
             }
         };
+
+    let state = crate::core::AppState::with_lensfun_dir(preferences.lensfun_dir.clone());
+    if let Some(error) = state.startup_error() {
+        eprintln!("[lowlab] worker failed: {error}");
+        return ExitCode::FAILURE;
+    }
 
     let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     wgpu_setup.instance_descriptor.backends = preferred_wgpu_backends();

@@ -64,6 +64,9 @@ pub struct RawMetadata {
     pub focal_len: f32,
     /// 35-mm-format equivalent focal length, when the camera recorded one.
     pub focal_len_35mm_equiv: Option<u16>,
+    /// Subject/focus distance in meters when recorded in EXIF; `None` lets
+    /// Lensfun vignetting fall back to its standard 1000 m infinity default.
+    pub focus_distance: Option<f32>,
     /// GPS coordinates extracted by LibRaw; `None` when the file has no
     /// GPS data.
     pub gps: Option<rsraw::GpsInfo>,
@@ -132,6 +135,11 @@ pub enum LoadedContent {
         metadata: RawMetadata,
         preview_rgb: Vec<u8>,
         preview_size: [usize; 2],
+        /// Dimensions of the pre-crop `<=2048 px` working preview base (used
+        /// by Step 1 crop/spot coordinate transforms).
+        pre_crop_size: [usize; 2],
+        /// Matched/applied Lensfun profile label when lens correction ran.
+        applied_lens_label: Option<String>,
         histogram: Histogram,
     },
     /// A display image; `rgb8`/dimensions are the preview payload.
@@ -302,7 +310,8 @@ pub fn load_preview(path: &Path) -> Result<LoadedRaw, LoadError> {
     })?;
 
     let exif_metadata = read_exif_metadata_from_bytes(&file_bytes);
-    let metadata = read_raw_metadata(&raw, exif_metadata);
+    let mut metadata = read_raw_metadata(&raw, exif_metadata);
+    metadata.focus_distance = read_exif_focus_distance(&file_bytes);
 
     let processed = raw
         .process::<BIT_DEPTH_16>()
@@ -426,6 +435,7 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
             0 => None,
             value => Some(value),
         },
+        focus_distance: None,
         // `Err` means LibRaw found no GPS EXIF block.
         gps: rsraw::GpsInfo::try_from_raw(data.other.parsed_gps).ok(),
     }
@@ -607,6 +617,24 @@ pub(crate) fn read_exif_metadata_from_bytes(bytes: &[u8]) -> ImageMetadata {
         return ImageMetadata::default();
     };
     image_metadata_from_exif(&exif)
+}
+
+fn read_exif_focus_distance(bytes: &[u8]) -> Option<f32> {
+    let exif = ExifReader::new()
+        .read_from_container(&mut Cursor::new(bytes))
+        .ok()?;
+    let field = exif
+        .fields()
+        .find(|field| field.tag == Tag::SubjectDistance)?;
+    let Value::Rational(values) = &field.value else {
+        return None;
+    };
+    let r = values.first()?;
+    if r.denom == 0 || r.num == 0 || r.num == u32::MAX {
+        return None;
+    }
+    let meters = r.to_f32();
+    (meters.is_finite() && meters > 0.0).then_some(meters)
 }
 
 fn image_metadata_from_exif(exif: &exif::Exif) -> ImageMetadata {

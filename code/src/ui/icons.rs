@@ -11,6 +11,16 @@ const CHEVRON_LEFT: &[u8] = include_bytes!("../../assets/icons/chevron-left.svg"
 const CHEVRON_RIGHT: &[u8] = include_bytes!("../../assets/icons/chevron-right.svg");
 const ZOOM_RESET: &[u8] = include_bytes!("../../assets/icons/zoom-reset.svg");
 const ADD_FOLDER: &[u8] = include_bytes!("../../assets/icons/add-folder.svg");
+const CROP: &[u8] = include_bytes!("../../assets/icons/crop.svg");
+const RULER: &[u8] = include_bytes!("../../assets/icons/ruler.svg");
+const ORIENTATION_LANDSCAPE: &[u8] =
+    include_bytes!("../../assets/icons/orientation-landscape.svg");
+const ORIENTATION_PORTRAIT: &[u8] =
+    include_bytes!("../../assets/icons/orientation-portrait.svg");
+const ROTATE_CCW: &[u8] = include_bytes!("../../assets/icons/rotate-ccw.svg");
+const ROTATE_CW: &[u8] = include_bytes!("../../assets/icons/rotate-cw.svg");
+const FLIP_HORIZONTAL: &[u8] = include_bytes!("../../assets/icons/flip-horizontal.svg");
+const FLIP_VERTICAL: &[u8] = include_bytes!("../../assets/icons/flip-vertical.svg");
 
 fn svg_image(
     uri: &'static str,
@@ -165,4 +175,92 @@ pub fn add_folder_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     );
     ui.add_enabled(enabled, egui::Button::image(image).frame(false))
         .on_hover_text("Add folder")
+}
+
+/// Monochrome toolbar icons used in Step 1 (Crop & Straighten).
+#[derive(Clone, Copy)]
+pub enum StepIcon {
+    Crop,
+    Ruler,
+    Landscape,
+    Portrait,
+    RotateCcw,
+    RotateCw,
+    FlipHorizontal,
+    FlipVertical,
+}
+
+impl StepIcon {
+    fn asset(self) -> (&'static str, &'static [u8]) {
+        match self {
+            Self::Crop => ("bytes://crop.svg", CROP),
+            Self::Ruler => ("bytes://ruler.svg", RULER),
+            Self::Landscape => ("bytes://orientation-landscape.svg", ORIENTATION_LANDSCAPE),
+            Self::Portrait => ("bytes://orientation-portrait.svg", ORIENTATION_PORTRAIT),
+            Self::RotateCcw => ("bytes://rotate-ccw.svg", ROTATE_CCW),
+            Self::RotateCw => ("bytes://rotate-cw.svg", ROTATE_CW),
+            Self::FlipHorizontal => ("bytes://flip-horizontal.svg", FLIP_HORIZONTAL),
+            Self::FlipVertical => ("bytes://flip-vertical.svg", FLIP_VERTICAL),
+        }
+    }
+}
+
+/// Compact square icon toggle/action button (`30×28 px`, 18px SVG) for tool
+/// rows in the Develop right sidebar.
+pub fn icon_toggle_button(
+    ui: &mut egui::Ui,
+    icon: StepIcon,
+    selected: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let size = egui::vec2(32.0, 28.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(size, sense);
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    response = response.on_hover_text(tooltip);
+
+    let visuals = ui.visuals();
+    let (fill, stroke, tint) = if !enabled {
+        (
+            visuals.widgets.noninteractive.bg_fill,
+            visuals.widgets.noninteractive.bg_stroke,
+            visuals.weak_text_color(),
+        )
+    } else if selected {
+        (
+            visuals.selection.bg_fill,
+            egui::Stroke::new(1.25, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    } else if response.hovered() {
+        (
+            visuals.widgets.hovered.bg_fill,
+            visuals.widgets.hovered.bg_stroke,
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            visuals.widgets.inactive.bg_fill,
+            visuals.widgets.inactive.bg_stroke,
+            visuals.text_color(),
+        )
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, fill);
+    painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+
+    let (uri, bytes) = icon.asset();
+    let icon_size = egui::vec2(17.0, 17.0);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), icon_size);
+    svg_image(uri, bytes, icon_size, tint).paint_at(ui, icon_rect);
+
+    response
 }

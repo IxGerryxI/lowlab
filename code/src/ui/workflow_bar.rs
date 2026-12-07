@@ -39,9 +39,8 @@ impl DevelopStep {
         Self::Effects,
     ];
 
-    /// Default landing step until Step 1's core spatial tools (crop, lens,
-    /// dust removal) are implemented.
-    pub const DEFAULT_ACTIVE: Self = Self::ExposureWb;
+    /// Default landing step in Develop (Step 1: Technical Corrections).
+    pub const DEFAULT_ACTIVE: Self = Self::Technical;
 
     pub const fn number(self) -> u8 {
         match self {
@@ -92,7 +91,7 @@ impl DevelopStep {
 
     pub const fn tooltip(self) -> &'static str {
         match self {
-            Self::Technical => "Technical Corrections (Exposure aid; Crop, Lens & Dust coming next)",
+            Self::Technical => "Lens Corrections, Crop & Straighten, and Sensor Dust Removal",
             Self::ExposureWb => "Global Exposure, White Balance, Tone Mapping & Presence",
             Self::ColorGrading => "Global & Selective Color Adjustments (The Grade)",
             Self::Masks => "Coming soon — Local Adjustments (Gradients & Masks)",
@@ -102,10 +101,10 @@ impl DevelopStep {
 
     /// True when the step itself owns non-neutral parameters.
     /// Step 1's linked Exposure aid belongs to Step 2 (`normalization`), so
-    /// Step 1 reports `false` until Step 1-owned tools land.
+    /// Step 1 tracks `adjustments.technical` exclusively.
     pub fn has_edits(self, adjustments: &AdjustmentState) -> bool {
         match self {
-            Self::Technical => false,
+            Self::Technical => !adjustments.technical.is_neutral(),
             Self::ExposureWb => !adjustments.normalization.is_neutral(),
             Self::ColorGrading => !adjustments.color.is_neutral(),
             Self::Masks | Self::Effects => false,
@@ -347,7 +346,7 @@ mod tests {
     fn workflow_steps_are_ordered_one_through_five() {
         let numbers: Vec<u8> = DevelopStep::ALL.iter().map(|s| s.number()).collect();
         assert_eq!(numbers, vec![1, 2, 3, 4, 5]);
-        assert_eq!(DevelopStep::DEFAULT_ACTIVE, DevelopStep::ExposureWb);
+        assert_eq!(DevelopStep::DEFAULT_ACTIVE, DevelopStep::Technical);
     }
 
     #[test]

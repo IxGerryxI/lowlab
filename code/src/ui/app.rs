@@ -19,17 +19,21 @@ use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::settings::{AppPreferences, SettingsUpdate, SettingsWorker};
 use crate::core::sidecar::ImageSidecar;
 use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
-use crate::core::{AppState, LoadStatus, PollOutcome};
-use crate::ui::develop::{self, DevelopUiResult};
+use crate::core::{AppState, LoadStatus, PollOutcome, RenderMode};
+use crate::ui::crop_overlay::{self, CropOverlayState};
+use crate::ui::develop::{
+    self, DevelopUiResult, TechnicalContext, TechnicalTool, TechnicalUiState,
+};
 use crate::ui::file_info::{self, FileInfo};
 use crate::ui::filmstrip::{self, FilmstripState};
 use crate::ui::header::{self, MainTab};
 use crate::ui::histogram;
 use crate::ui::import_dialog::{self, ImportDialogState};
 use crate::ui::library::{LibraryAction, LibraryState};
-use crate::ui::settings;
+use crate::ui::settings::{self, SettingsDialogState};
 use crate::ui::sidebar::{self, SidebarAction, SidebarState};
 use crate::ui::sidecar_controls::{self, SidecarUiResult};
+use crate::ui::spot_overlay::{self, SpotOverlayState, SpotToolSettings};
 use crate::ui::viewport::ViewportState;
 use crate::ui::workflow_bar::{self, DevelopStep};
 
@@ -53,7 +57,11 @@ pub struct LowLabApp {
     initial_file: Option<PathBuf>,
     active_tab: MainTab,
     develop_step: DevelopStep,
+    tech_ui: TechnicalUiState,
+    crop_overlay: CropOverlayState,
+    spot_overlay: SpotOverlayState,
     settings_open: bool,
+    settings_dialog: SettingsDialogState,
     settings_worker: Option<SettingsWorker>,
     preferences: AppPreferences,
     settings_error: Option<String>,
@@ -132,7 +140,11 @@ impl LowLabApp {
             initial_file,
             active_tab: MainTab::Library,
             develop_step: DevelopStep::DEFAULT_ACTIVE,
+            tech_ui: TechnicalUiState::default(),
+            crop_overlay: CropOverlayState::default(),
+            spot_overlay: SpotOverlayState::default(),
             settings_open: false,
+            settings_dialog: SettingsDialogState::default(),
             sidebar,
             library,
             filmstrip: FilmstripState::new(),
@@ -154,8 +166,13 @@ impl eframe::App for LowLabApp {
         self.dispatch_initial_file();
 
         match self.state.poll_worker() {
-            PollOutcome::NewImage => self.viewport.notify_new_image(),
-            PollOutcome::PreviewUpdated | PollOutcome::None => {}
+            PollOutcome::NewImage | PollOutcome::PreviewUpdated { size_changed: true } => {
+                self.viewport.notify_new_image();
+            }
+            PollOutcome::PreviewUpdated {
+                size_changed: false,
+            }
+            | PollOutcome::None => {}
         }
         self.upload_texture_if_needed(ctx);
         self.library.poll(ctx);
@@ -187,9 +204,14 @@ impl eframe::App for LowLabApp {
             .show(root_ui, |ui| {
                 header::show(ui, &mut self.active_tab, &mut self.settings_open);
             });
-        if previous_tab != self.active_tab && self.active_tab == MainTab::Develop {
-            self.develop_step = DevelopStep::DEFAULT_ACTIVE;
-            self.ensure_selected_file_opened();
+        if previous_tab != self.active_tab {
+            if self.active_tab == MainTab::Develop {
+                self.develop_step = DevelopStep::DEFAULT_ACTIVE;
+                self.exit_technical_tools(false);
+                self.ensure_selected_file_opened();
+            } else {
+                self.exit_technical_tools(true);
+            }
         }
 
         egui::Panel::bottom("footer")
@@ -255,17 +277,23 @@ impl eframe::App for LowLabApp {
                     // sidebar, declared before the ScrollArea so it stays fixed
                     // over/outside scrolling sliders (matching sidebar.rs's
                     // pinned Import bar).
+                    let mut step_nav_selected = None;
                     if develop_is_raw {
                         egui::Panel::bottom("develop-step-nav")
                             .exact_size(develop::STEP_NAV_BAR_HEIGHT)
                             .resizable(false)
                             .show(ui, |ui| {
-                                if let Some(step) =
-                                    develop::show_step_nav_bar(ui, self.develop_step)
-                                {
-                                    self.develop_step = step;
-                                }
+                                step_nav_selected =
+                                    develop::show_step_nav_bar(ui, self.develop_step);
                             });
+                    }
+                    if let Some(step) = step_nav_selected {
+                        if step != self.develop_step {
+                            self.develop_step = step;
+                            if step != DevelopStep::Technical {
+                                self.exit_technical_tools(true);
+                            }
+                        }
                     }
                 }
                 ui.scope(|ui| {
@@ -326,7 +354,24 @@ impl eframe::App for LowLabApp {
         }
 
         if self.settings_open {
-            settings::show(root_ui.ctx(), &mut self.settings_open);
+            let settings_res = settings::show(
+                root_ui.ctx(),
+                &mut self.settings_open,
+                &mut self.settings_dialog,
+                self.preferences.lensfun_dir.as_deref(),
+                self.state.lens_db().map(std::sync::Arc::as_ref),
+            );
+            if let Some(next_dir) = settings_res.lensfun_dir_changed {
+                self.preferences.lensfun_dir = next_dir.clone();
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.save(self.preferences.clone());
+                }
+                self.state.reload_lens_db(next_dir);
+                if self.active_tab == MainTab::Develop {
+                    let mode = self.active_render_mode();
+                    self.dispatch_active_render(mode);
+                }
+            }
         }
 
         let mut close_import = false;
@@ -342,6 +387,7 @@ impl eframe::App for LowLabApp {
 
         if matches!(self.state.status(), LoadStatus::Loading { .. })
             || self.state.is_rendering()
+            || self.state.lens_db().is_none()
             || self.library.is_loading()
             || self.import.is_some()
         {
@@ -364,6 +410,7 @@ impl LowLabApp {
             show_only_images,
             import_mode: self.preferences.import_mode,
             library_sort,
+            lensfun_dir: self.preferences.lensfun_dir.clone(),
         };
         if preferences != self.preferences {
             self.preferences = preferences.clone();
@@ -427,6 +474,7 @@ impl LowLabApp {
         if entering_develop {
             self.develop_step = DevelopStep::DEFAULT_ACTIVE;
         }
+        self.exit_technical_tools(false);
         self.file_info = FileInfo::from_path(&path);
         self.sidebar.select_file(path.clone());
         self.library.ensure_folder_for_file(&path);
@@ -548,41 +596,31 @@ impl LowLabApp {
         }
     }
 
-    fn show_develop_controls(
-        &mut self,
-        ui: &mut egui::Ui,
-        path: Option<&Path>,
-    ) -> DevelopUiResult {
-        let step = self.develop_step;
-        let Some(path) = path else {
-            return develop::show(ui, step, true, None, false, None);
-        };
-        let is_raw = loader::is_raw_path(path);
-        if !is_raw {
-            return develop::show(ui, step, false, None, false, None);
-        }
-        let Some(active) = self
-            .active_sidecar
-            .as_mut()
-            .filter(|active| active.path == path)
-        else {
-            return develop::show(ui, step, true, None, true, None);
-        };
-        match &mut active.state {
-            ActiveSidecarState::Loading => develop::show(ui, step, true, None, true, None),
-            ActiveSidecarState::Failed(error) => {
-                develop::show(ui, step, true, None, false, Some(error))
-            }
-            ActiveSidecarState::Ready { sidecar, .. } => {
-                develop::show(ui, step, true, Some(sidecar), false, None)
-            }
+    fn active_render_mode(&self) -> RenderMode {
+        if self.active_tab == MainTab::Develop
+            && self.develop_step == DevelopStep::Technical
+            && self.tech_ui.active_tool == TechnicalTool::Crop
+        {
+            RenderMode::CropPreview
+        } else {
+            RenderMode::Final
         }
     }
 
-    fn handle_develop_ui_result(&mut self, result: DevelopUiResult) {
-        if !result.changed {
-            return;
+    fn exit_technical_tools(&mut self, trigger_final_render: bool) {
+        let was_crop = self.tech_ui.active_tool == TechnicalTool::Crop;
+        self.tech_ui.active_tool = TechnicalTool::None;
+        self.tech_ui.horizon_drawing = false;
+        self.tech_ui.straightening_drag = false;
+        self.tech_ui.selected_spot = None;
+        self.crop_overlay.reset();
+        self.spot_overlay.reset();
+        if trigger_final_render && was_crop {
+            self.dispatch_active_render(RenderMode::Final);
         }
+    }
+
+    fn dispatch_active_render(&mut self, mode: RenderMode) {
         let Some(active) = self.active_sidecar.as_ref() else {
             return;
         };
@@ -590,13 +628,147 @@ impl LowLabApp {
             return;
         };
         let path = active.path.clone();
+        if !loader::is_raw_path(&path) {
+            return;
+        }
         let adjustments = sidecar
             .active_edit()
             .map(|edit| edit.adjustments.clone())
             .unwrap_or_default();
-        self.state.render_adjustments(path.clone(), adjustments);
+        self.state.render_adjustments_with_mode(path, adjustments, mode);
+    }
+
+    fn save_active_sidecar(&self) {
+        let Some(active) = self.active_sidecar.as_ref() else {
+            return;
+        };
+        let ActiveSidecarState::Ready { sidecar, .. } = &active.state else {
+            return;
+        };
         if let Some(worker) = self.sidecar_worker.as_ref() {
-            worker.save(path, sidecar.clone());
+            worker.save(active.path.clone(), sidecar.clone());
+        }
+    }
+
+    fn show_develop_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: Option<&Path>,
+    ) -> DevelopUiResult {
+        let step = self.develop_step;
+        let raw_metadata = self.file_info.as_ref().and_then(|info| {
+            let current = self.state.current()?;
+            match &current.content {
+                LoadedContent::Raw {
+                    path: raw_path,
+                    metadata,
+                    ..
+                } if raw_path == &info.path => Some(metadata),
+                _ => None,
+            }
+        });
+        let tech_ctx = TechnicalContext {
+            lens_db: self.state.lens_db().map(std::sync::Arc::as_ref),
+            raw_metadata,
+            applied_lens_label: self
+                .state
+                .current()
+                .and_then(|current| current.applied_lens_label()),
+            pre_crop_size: self
+                .state
+                .current()
+                .and_then(|current| current.pre_crop_size()),
+        };
+
+        let Some(path) = path else {
+            return develop::show(
+                ui,
+                step,
+                true,
+                None,
+                false,
+                None,
+                &mut self.tech_ui,
+                &tech_ctx,
+            );
+        };
+        let is_raw = loader::is_raw_path(path);
+        if !is_raw {
+            return develop::show(
+                ui,
+                step,
+                false,
+                None,
+                false,
+                None,
+                &mut self.tech_ui,
+                &tech_ctx,
+            );
+        }
+        let Some(active) = self
+            .active_sidecar
+            .as_mut()
+            .filter(|active| active.path == path)
+        else {
+            return develop::show(
+                ui,
+                step,
+                true,
+                None,
+                true,
+                None,
+                &mut self.tech_ui,
+                &tech_ctx,
+            );
+        };
+        match &mut active.state {
+            ActiveSidecarState::Loading => develop::show(
+                ui,
+                step,
+                true,
+                None,
+                true,
+                None,
+                &mut self.tech_ui,
+                &tech_ctx,
+            ),
+            ActiveSidecarState::Failed(error) => develop::show(
+                ui,
+                step,
+                true,
+                None,
+                false,
+                Some(error),
+                &mut self.tech_ui,
+                &tech_ctx,
+            ),
+            ActiveSidecarState::Ready { sidecar, .. } => develop::show(
+                ui,
+                step,
+                true,
+                Some(sidecar),
+                false,
+                None,
+                &mut self.tech_ui,
+                &tech_ctx,
+            ),
+        }
+    }
+
+    fn handle_develop_ui_result(&mut self, result: DevelopUiResult) {
+        if result.tool_changed {
+            self.crop_overlay.reset();
+            self.spot_overlay.reset();
+        }
+        if !result.changed && !result.needs_render && !result.tool_changed {
+            return;
+        }
+        if result.needs_render || result.tool_changed {
+            let mode = self.active_render_mode();
+            self.dispatch_active_render(mode);
+        }
+        if result.changed {
+            self.save_active_sidecar();
         }
     }
 
@@ -712,7 +884,11 @@ impl LowLabApp {
                     _ => None,
                 })
         });
+        let previous_step = self.develop_step;
         workflow_bar::show(ui, &mut self.develop_step, active_adjustments, is_raw);
+        if previous_step != self.develop_step && self.develop_step != DevelopStep::Technical {
+            self.exit_technical_tools(true);
+        }
         ui.separator();
 
         // Reserve space at the bottom for the separator + scrollable filmstrip
@@ -812,14 +988,118 @@ impl LowLabApp {
     }
 
     fn image_view(&mut self, ui: &mut egui::Ui) {
-        let preview_size = self
-            .state
-            .current()
-            .map(|current| current.preview_bytes().1);
+        let current_info = self.state.current().map(|current| {
+            (
+                current.preview_bytes().1,
+                current.path().to_path_buf(),
+                current.pre_crop_size(),
+            )
+        });
 
-        match (preview_size, self.texture.as_ref()) {
-            (Some(size), Some(texture)) => {
-                self.viewport.show(ui, texture.id(), size);
+        match (current_info, self.texture.as_ref()) {
+            (Some((size, current_path, pre_crop_size)), Some(texture)) => {
+                let sidecar_ready = self.active_sidecar.as_ref().is_some_and(|active| {
+                    active.path == current_path
+                        && matches!(active.state, ActiveSidecarState::Ready { .. })
+                });
+                let overlay_tool = if sidecar_ready
+                    && pre_crop_size.is_some()
+                    && self.develop_step == DevelopStep::Technical
+                {
+                    self.tech_ui.active_tool
+                } else {
+                    TechnicalTool::None
+                };
+                let overlay_active = overlay_tool != TechnicalTool::None;
+                let suppress_scroll_zoom = overlay_tool == TechnicalTool::SpotRemoval
+                    && ui.input(|input| input.modifiers.shift);
+
+                let frame = self.viewport.show(
+                    ui,
+                    texture.id(),
+                    size,
+                    overlay_active,
+                    suppress_scroll_zoom,
+                );
+
+                match overlay_tool {
+                    TechnicalTool::Crop => {
+                        let mut crop_res = crop_overlay::CropOverlayResult::default();
+                        if let Some(active) = self
+                            .active_sidecar
+                            .as_mut()
+                            .filter(|active| active.path == current_path)
+                        {
+                            if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                                if let Some(edit) = sidecar.active_edit_mut() {
+                                    crop_res = crop_overlay::show(
+                                        ui,
+                                        &frame,
+                                        &mut edit.adjustments.technical.crop,
+                                        &mut self.crop_overlay,
+                                        &mut self.tech_ui.horizon_drawing,
+                                        self.tech_ui.straightening_drag,
+                                    );
+                                }
+                            }
+                        }
+                        if crop_res.commit_requested {
+                            if crop_res.crop_changed {
+                                self.save_active_sidecar();
+                            }
+                            self.exit_technical_tools(true);
+                        } else {
+                            if crop_res.angle_changed {
+                                self.dispatch_active_render(RenderMode::CropPreview);
+                            }
+                            if crop_res.crop_changed {
+                                self.save_active_sidecar();
+                            }
+                        }
+                    }
+                    TechnicalTool::SpotRemoval => {
+                        let pre_dims = pre_crop_size.unwrap_or(size);
+                        let mut spot_res = spot_overlay::SpotOverlayResult::default();
+                        let mut settings = SpotToolSettings {
+                            mode: self.tech_ui.spot_mode,
+                            radius: self.tech_ui.spot_radius,
+                            feather: self.tech_ui.spot_feather,
+                            opacity: self.tech_ui.spot_opacity,
+                            show_pins: self.tech_ui.show_spot_pins,
+                            selected_spot: self.tech_ui.selected_spot,
+                        };
+                        if let Some(active) = self
+                            .active_sidecar
+                            .as_mut()
+                            .filter(|active| active.path == current_path)
+                        {
+                            if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                                if let Some(edit) = sidecar.active_edit_mut() {
+                                    let crop_snapshot = edit.adjustments.technical.crop.clone();
+                                    spot_res = spot_overlay::show(
+                                        ui,
+                                        &frame,
+                                        pre_dims,
+                                        &crop_snapshot,
+                                        &mut edit.adjustments.technical.spots,
+                                        &mut settings,
+                                        &mut self.spot_overlay,
+                                    );
+                                }
+                            }
+                        }
+                        self.tech_ui.spot_radius = settings.radius;
+                        self.tech_ui.selected_spot = settings.selected_spot;
+                        if spot_res.exit_requested {
+                            self.exit_technical_tools(false);
+                        }
+                        if spot_res.changed {
+                            self.dispatch_active_render(RenderMode::Final);
+                            self.save_active_sidecar();
+                        }
+                    }
+                    TechnicalTool::None => {}
+                }
             }
             _ => {
                 let hint = match self.state.status() {

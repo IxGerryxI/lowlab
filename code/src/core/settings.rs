@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::core::import::ImportMode;
 
-const DATABASE_SCHEMA_VERSION: i64 = 1;
+const DATABASE_SCHEMA_VERSION: i64 = 2;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub struct AppPreferences {
     pub show_only_images: bool,
     pub import_mode: ImportMode,
     pub library_sort: LibrarySort,
+    /// Optional user directory containing additional Lensfun XML profile files.
+    pub lensfun_dir: Option<PathBuf>,
 }
 
 impl Default for AppPreferences {
@@ -61,6 +63,7 @@ impl Default for AppPreferences {
             show_only_images: true,
             import_mode: ImportMode::Move,
             library_sort: LibrarySort::CaptureDate,
+            lensfun_dir: None,
         }
     }
 }
@@ -185,22 +188,30 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
     }
 
     let transaction = connection.unchecked_transaction()?;
-    transaction.execute_batch(
-        "CREATE TABLE IF NOT EXISTS app_preferences (
-            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-            folders_only INTEGER NOT NULL,
-            include_subfolders INTEGER NOT NULL,
-            separate_by_folder INTEGER NOT NULL,
-            show_only_images INTEGER NOT NULL,
-            import_mode TEXT NOT NULL,
-            library_sort TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS library_roots (
-            position INTEGER PRIMARY KEY,
-            path BLOB NOT NULL UNIQUE
-        );
-        PRAGMA user_version = 1;",
-    )?;
+    if version == 0 {
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_preferences (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                folders_only INTEGER NOT NULL,
+                include_subfolders INTEGER NOT NULL,
+                separate_by_folder INTEGER NOT NULL,
+                show_only_images INTEGER NOT NULL,
+                import_mode TEXT NOT NULL,
+                library_sort TEXT NOT NULL,
+                lensfun_dir BLOB
+            );
+            CREATE TABLE IF NOT EXISTS library_roots (
+                position INTEGER PRIMARY KEY,
+                path BLOB NOT NULL UNIQUE
+            );
+            PRAGMA user_version = 2;",
+        )?;
+    } else if version == 1 {
+        transaction.execute_batch(
+            "ALTER TABLE app_preferences ADD COLUMN lensfun_dir BLOB;
+            PRAGMA user_version = 2;",
+        )?;
+    }
     transaction.commit()?;
     Ok(())
 }
@@ -209,7 +220,7 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
     let stored = connection
         .query_row(
             "SELECT folders_only, include_subfolders, separate_by_folder,
-                    show_only_images, import_mode, library_sort
+                    show_only_images, import_mode, library_sort, lensfun_dir
              FROM app_preferences WHERE singleton = 1",
             [],
             |row| {
@@ -220,12 +231,20 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
                     row.get::<_, bool>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<Vec<u8>>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((folders_only, include_subfolders, separate_by_folder, show_only_images, mode, sort)) =
-        stored
+    let Some((
+        folders_only,
+        include_subfolders,
+        separate_by_folder,
+        show_only_images,
+        mode,
+        sort,
+        lensfun_dir_bytes,
+    )) = stored
     else {
         return Ok(AppPreferences::default());
     };
@@ -252,6 +271,7 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         show_only_images,
         import_mode,
         library_sort: LibrarySort::parse(&sort)?,
+        lensfun_dir: lensfun_dir_bytes.map(path_from_bytes),
     })
 }
 
@@ -269,18 +289,20 @@ fn write_preferences_transaction(
     transaction: &Transaction<'_>,
     preferences: &AppPreferences,
 ) -> Result<(), SettingsError> {
+    let lensfun_dir_bytes = preferences.lensfun_dir.as_deref().map(path_to_bytes);
     transaction.execute(
         "INSERT INTO app_preferences
             (singleton, folders_only, include_subfolders, separate_by_folder,
-             show_only_images, import_mode, library_sort)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             show_only_images, import_mode, library_sort, lensfun_dir)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(singleton) DO UPDATE SET
             folders_only=excluded.folders_only,
             include_subfolders=excluded.include_subfolders,
             separate_by_folder=excluded.separate_by_folder,
             show_only_images=excluded.show_only_images,
             import_mode=excluded.import_mode,
-            library_sort=excluded.library_sort",
+            library_sort=excluded.library_sort,
+            lensfun_dir=excluded.lensfun_dir",
         params![
             preferences.folders_only,
             preferences.include_subfolders,
@@ -291,6 +313,7 @@ fn write_preferences_transaction(
                 ImportMode::Copy => "copy",
             },
             preferences.library_sort.as_db_value(),
+            lensfun_dir_bytes,
         ],
     )?;
     transaction.execute("DELETE FROM library_roots", [])?;
@@ -412,12 +435,48 @@ mod tests {
             show_only_images: false,
             import_mode: ImportMode::Copy,
             library_sort: LibrarySort::Rating,
+            lensfun_dir: Some(PathBuf::from("/custom/lensfun")),
         };
         worker.save(preferences.clone());
         drop(worker); // shutdown flushes the latest snapshot
 
         let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
         assert_eq!(loaded, preferences);
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_preserving_preferences() {
+        let path = temporary_database();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        library_sort TEXT NOT NULL
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    INSERT INTO app_preferences VALUES (1, 1, 0, 1, 0, 'copy', 'rating');
+                    PRAGMA user_version = 1;",
+                )
+                .unwrap();
+        }
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert!(loaded.folders_only);
+        assert!(!loaded.include_subfolders);
+        assert_eq!(loaded.import_mode, ImportMode::Copy);
+        assert_eq!(loaded.library_sort, LibrarySort::Rating);
+        assert_eq!(loaded.lensfun_dir, None);
         drop(worker);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

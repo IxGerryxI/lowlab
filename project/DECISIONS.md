@@ -596,3 +596,34 @@ Separating normalization (Steps 1–2) from creative grading/effects (Steps 3 & 
 
 - `ROADMAP.md`, `MVP.md`, `TASKS.md`, and `CHANGELOG.md` updated to reflect the 5-step workflow structure and revised milestone order.
 - Existing pre-release `.lowlab` sidecars keep ratings/cull flags; legacy flat adjustment keys are ignored in favor of grouped `normalization`/`color` tables.
+
+---
+
+## Step 1 (Technical Corrections): Pure-Rust Lensfun XML, Poisson Dust Healing, Crop & Straighten, and Post-Step-1 Worker Cache
+
+**Date:** 2026-12-04
+**Status:** Accepted (user-approved plan, implemented)
+
+### Context
+
+Step 1 needed Crop & Straighten, Lensfun lens profile corrections, sensor dust/blemish removal, and fast interactive Step 2–5 slider performance without introducing C++/`glib-2.0` runtime dependencies.
+
+### Decision
+
+1. **Step 1 execution order (all in camera-linear RGB `f32`, pre-WB/pre-ColorMatrix):**
+   `1a. Lens Corrections (Vignetting in linear light -> single-pass Catmull-Rom Distortion + TCA)` → `1b. Sensor Dust / Blemish Removal (pre-crop, post-lens normalized coordinates)` → `1c. Crop & Straighten (90° turns, flips, fine straighten angle, crop rect)`.
+2. **Pure-Rust Lensfun XML support:** Promote `roxmltree = "0.20"` and `flate2` (pure-Rust `rust_backend`, both already in `Cargo.lock` with zero new transitive crates) to embed a gzip-compressed snapshot of all 56 upstream Lensfun XML files (`code/assets/lensfun/lensfun-db.xmls.gz`, 544 KB, `CC-BY-SA-3.0` attributed in `ATTRIBUTION.md`) directly into the binary via `include_bytes!`, layered with standard Linux/XDG/portable dirs, `LOWLAB_LENSFUN_DIR`, and an optional user-configured directory in Settings (`settings.sqlite3` v2 `lensfun_dir`, live-reloaded off the UI thread). Enable `roxmltree`'s `allow_dtd: true` option for upstream Lensfun `<!DOCTYPE>` declarations. Support `poly3`/`poly5`/`ptlens`/`acm` distortion, `linear`/`poly3`/`acm` TCA, and `pa` vignetting with focal/aperture/distance interpolation.
+3. **Sensor dust / blemish removal:** Deterministic auto-donor concentric-ring search (with optional manual donor override) supporting `Heal` (gradient-domain Laplace/Poisson residual solved via fast local SOR so donor grain is preserved while target illumination gradients match seamlessly) and `Clone` (direct feathered transfer).
+4. **Crop & Straighten UX (`RenderMode::CropPreview` vs `Final`):** Interactive crop-handle dragging runs at 60+ FPS purely in egui over the uncropped rotated canvas without dispatching worker renders; committing or leaving Step 1 runs `RenderMode::Final` with Catmull-Rom resampling and re-fits the viewport when output dimensions change (`PollOutcome::PreviewUpdated { size_changed }`).
+5. **Two-tier worker cache (`CachedRaw`):** Worker keeps an immutable `preview_base`, an optional `post_lens` buffer (only when lens + dust/crop are both active), and a `post_step1` buffer keyed by `Step1CacheKey`. Step 2–5 slider drags hit `post_step1` (0 ms Step 1 overhead), and zero extra memory is allocated when Step 1 is neutral.
+6. **Sidecar v1 schema extension:** Attach `[edits.adjustments.technical]` (`lens`, `crop`, `spots`) alongside `normalization` and `color` in `schema_version = 1`, omitted when neutral. Default Develop landing step moves to Step 1 (`DevelopStep::Technical`).
+
+### Rationale
+
+Keeps the Linux binary completely self-contained, prevents dust coordinates from drifting when cropping/straightening, delivers instant 60 FPS crop handle interaction, and preserves Phase 2's 10–25 ms Step 2–5 slider speed.
+
+### Consequences
+
+- `ROADMAP.md`, `TASKS.md`, `MVP.md`, and `CHANGELOG.md` updated to record Step 1 completion.
+- Export (Phase 6) will run the same deterministic `apply_technical_stage` at full sensor resolution.
+

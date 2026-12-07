@@ -2,6 +2,7 @@
 //! (AGENTS.md architecture).
 
 mod app;
+mod crop_overlay;
 mod cull_dialog;
 mod develop;
 mod file_info;
@@ -16,6 +17,7 @@ mod mounts;
 mod settings;
 mod sidebar;
 mod sidecar_controls;
+mod spot_overlay;
 mod viewport;
 mod workflow_bar;
 

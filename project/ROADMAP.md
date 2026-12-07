@@ -17,15 +17,15 @@
   - Global app preferences persisted in bundled SQLite (`rusqlite`, `settings.sqlite3` on a debounced background worker).
 
 - **Phase 2 — Adjustments pipeline & Develop polish** (2026-12-02): 12 mask-ready `f32` linear adjustment stages (Exposure, WB Temp/Tint, Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze, Vibrance, Saturation) with swappable `ColorMatrix`; worker-owned `<=2048 px` linear cache + scratch reuse; worker-computed RGB + Luma histogram; gradient slider tracks; Develop bottom filmstrip.
+- **Phase 2.5 — Thin 5-Step Develop Workflow Structure** (2026-12-03): 5-chevron workflow bar above the Develop viewport (`Technical → Exposure & WB → Color Grading → Masks → Effects`), step-aware right sidebar, step-grouped sidecar v1 schema (`normalization` + `color`), and step-structured pipeline.
 
 ## Current
 
-- **Phase 2.5 — Thin 5-Step Develop Workflow Structure (2026-12-03):** 5-chevron workflow bar above the Develop viewport (`Technical → Exposure & WB → Color Grading → Masks → Effects`), step-aware right sidebar (Step 1 linked Exposure aid, Step 2 normalization, Step 3 Color; Steps 4 & 5 dimmed until built), step-grouped sidecar v1 schema (`normalization` + `color`), and step-structured pipeline (`apply_normalization_stage` → `apply_color_grading_stage`).
+- **Phase 4 — Step 1 (Technical Corrections) (2026-12-04):** Pure-Rust Lensfun XML loader & optical corrections (`poly3`/`poly5`/`ptlens`/`acm` distortion, `linear`/`poly3`/`acm` TCA, `pa` vignetting via `roxmltree`, zero C++/`glib-2.0` dep), Crop & Straighten (`RenderMode::CropPreview` 60 FPS overlay, horizon line leveling, 90°/flip, aspect lock, rotated-bounds clamping), Sensor Dust/Blemish Removal (seamless Poisson `Heal` + `Clone` with auto-donor & draggable donor pins), and a two-tier post-Step-1 worker cache so Steps 2–5 stay fast.
 
 ## Next — implementation phases (order = dependency order, detail in TASKS.md)
 
 - **Phase 3 — Steps 3 & 5 + Presets dialog:** Complete Step 3 (HSL/Color Mixer, Color Grading/Split Toning, RGB & Channel Curves), Step 5 (Sharpening & Masking, Grain, Vignette), and the Step 3 modal Presets dialog (layered neutral-slider model scoped strictly to Steps 3 & 5, built-in & user presets, frozen preset snapshot in sidecar v1).
-- **Phase 4 — Step 1 (Technical Corrections):** Crop & Straighten, pure-Rust lens profile corrections using Lensfun XML profiles (self-contained, no C++/`glib-2.0` dep), Sensor Dust/Blemish Removal (inpainting), and a post-Step-1 worker cache so Step 2–5 slider drags skip spatial recomputation.
 - **Phase 5 — Step 4 (Local Adjustments / Masks):** Radial & linear gradients and brush/luminance masks on the prepared `MaskView` pipeline interfaces (Subject/Sky AI masking deferred as an optional later add-on).
 - **Phase 6 — Export, shell polish & packaging:** Full-res sRGB JPEG export with quality slider; complete Settings dialog; move remaining synchronous culling flag/trash I/O off the UI thread; standalone binary / AppImage; pre-release LibRaw license compliance review.
 

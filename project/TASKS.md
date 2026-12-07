@@ -14,8 +14,15 @@
   - [x] Project docs synced (`DECISIONS.md`, `ROADMAP.md`, `MVP.md`, `TASKS.md`, `CHANGELOG.md`).
   - [x] Automated verification: `cargo build` (0 warnings), `cargo test` (113 passed, 0 failed, 2 ignored), and `cargo clippy --all-targets` (0 warnings in touched files) verified in WSL Ubuntu.
   - [ ] Manual GUI check on real RAW + non-RAW images across Steps 1–5.
+- **Phase 4 — Step 1 (Technical Corrections) (implemented 2026-12-04; pending manual GUI smoke test):**
+  - [x] Sidecar v1 `TechnicalState` schema (`src/core/sidecar.rs`): `LensCorrectionState`, `CropState`, `BlemishSpot` with validation, neutral omission, and round-trip tests; EXIF `focus_distance` extraction (`src/core/loader.rs`).
+  - [x] Pure-Rust Lensfun XML loader, bundled DB & optical math (`src/core/lens_db.rs`, `src/pipeline/lens.rs`, `assets/lensfun/`): promoted `roxmltree = "0.20"` + `flate2` (pure-Rust backend), bundled all 56 upstream Lensfun XML files (`lensfun-db.xmls.gz`, 544 KB, CC-BY-SA-3.0), Settings additional Lensfun XML directory (`settings.sqlite3` v2 + live `ReloadLensDb`), camera/lens auto-match + manual override, `poly3`/`poly5`/`ptlens`/`acm` distortion + auto-scale, `linear`/`poly3`/`acm` TCA, and `pa` vignetting in camera-linear RGB.
+  - [x] Sensor dust/blemish removal (`src/pipeline/blemish.rs`): deterministic auto-donor concentric-ring search + manual donor override, seamless Poisson `Heal` (local SOR solver) and `Clone` modes.
+  - [x] Crop & Straighten (`src/pipeline/crop.rs`, `src/ui/crop_overlay.rs`): 90° turns, H/V flips, `-45°..+45°` straighten, inscribed rotated-bounds clamping, aspect lock, interactive 60 FPS crop overlay, and horizon line leveling.
+  - [x] Two-tier post-Step-1 worker cache (`src/core/worker.rs`, `src/core/app_state.rs`): `post_lens` + `post_step1` cache (`Step1CacheKey`), `RenderMode::Final`/`CropPreview`, async Lensfun DB load, and `PollOutcome::PreviewUpdated { size_changed }`.
+  - [x] Step 1 Develop UI & overlays (`src/ui/develop.rs`, `src/ui/spot_overlay.rs`, `src/ui/viewport.rs`, `src/ui/workflow_bar.rs`, `src/ui/app.rs`): Exposure Aid, Lens Corrections, Crop & Straighten, Spot Removal controls & overlays, Step 1 default landing.
+  - [ ] Manual GUI check on real RAW images (Lensfun profile match, interactive crop/horizon, spot heal/clone at 200% zoom, Step 2 slider speed on post-Step-1 cache hit).
 - **Phase 3 (Next) — Steps 3 & 5 + Step 3 Presets dialog:** HSL/Color Mixer, Split Toning, RGB/Channel Curves, Sharpening & Masking, Grain, Vignette, and layered neutral-slider Presets modal (frozen Steps 3 & 5 snapshot in sidecar v1).
-- **Phase 4 — Step 1 (Technical Corrections):** Crop & Straighten, pure-Rust Lensfun XML lens corrections, Sensor Dust/Blemish Removal, and post-Step-1 worker cache.
 - **Phase 5 — Step 4 (Local Adjustments / Masks):** Radial/linear gradients & brush/luminance masks on `MaskView` interfaces (AI masking deferred as optional add-on).
 - **Phase 6 — Export & Packaging:** Full-res sRGB JPEG export + quality slider, Settings dialog, standalone binary / AppImage.
 

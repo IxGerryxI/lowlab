@@ -14,6 +14,393 @@ pub const EXPOSURE_MIN: f32 = -5.0;
 pub const EXPOSURE_MAX: f32 = 5.0;
 pub const SLIDER_MIN: f32 = -100.0;
 pub const SLIDER_MAX: f32 = 100.0;
+pub const STRAIGHTEN_MIN: f32 = -45.0;
+pub const STRAIGHTEN_MAX: f32 = 45.0;
+pub const MIN_CROP_SPAN: f32 = 0.02;
+pub const CUSTOM_ASPECT_MIN: f32 = 0.1;
+pub const CUSTOM_ASPECT_MAX: f32 = 1000.0;
+pub const DEFAULT_CUSTOM_ASPECT_W: f32 = 3.0;
+pub const DEFAULT_CUSTOM_ASPECT_H: f32 = 2.0;
+pub const SPOT_RADIUS_MIN: f32 = 0.001;
+pub const SPOT_RADIUS_MAX: f32 = 0.15;
+pub const DEFAULT_SPOT_FEATHER: f32 = 0.35;
+pub const DEFAULT_SPOT_OPACITY: f32 = 1.0;
+pub const MAX_BLEMISH_SPOTS: usize = 512;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_custom_aspect_w() -> f32 {
+    DEFAULT_CUSTOM_ASPECT_W
+}
+
+fn default_custom_aspect_h() -> f32 {
+    DEFAULT_CUSTOM_ASPECT_H
+}
+
+fn is_default_custom_aspect_w(value: &f32) -> bool {
+    (*value - DEFAULT_CUSTOM_ASPECT_W).abs() <= f32::EPSILON
+}
+
+fn is_default_custom_aspect_h(value: &f32) -> bool {
+    (*value - DEFAULT_CUSTOM_ASPECT_H).abs() <= f32::EPSILON
+}
+
+fn default_spot_feather() -> f32 {
+    DEFAULT_SPOT_FEATHER
+}
+
+fn default_spot_opacity() -> f32 {
+    DEFAULT_SPOT_OPACITY
+}
+
+/// Identifies a Lensfun XML lens profile by maker and model string.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LensProfileId {
+    pub maker: String,
+    pub model: String,
+}
+
+impl LensProfileId {
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if self.maker.trim().is_empty() || self.model.trim().is_empty() {
+            return Err(SidecarError::Invalid(
+                "lens profile override requires non-empty maker and model".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Step 1a — Pure-Rust Lensfun XML lens correction settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LensCorrectionState {
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub distortion: bool,
+    #[serde(default = "default_true")]
+    pub tca: bool,
+    #[serde(default = "default_true")]
+    pub vignetting: bool,
+    #[serde(default = "default_true")]
+    pub auto_scale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_override: Option<LensProfileId>,
+}
+
+impl Default for LensCorrectionState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            distortion: true,
+            tca: true,
+            vignetting: true,
+            auto_scale: true,
+            profile_override: None,
+        }
+    }
+}
+
+impl LensCorrectionState {
+    pub fn is_neutral(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled && (self.distortion || self.tca || self.vignetting)
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if let Some(profile) = self.profile_override.as_ref() {
+            profile.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Aspect-ratio lock options for the Step 1 Crop tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CropAspectRatio {
+    #[default]
+    Original,
+    Free,
+    Square,
+    Ratio3x2,
+    Ratio4x3,
+    Ratio16x9,
+    Custom,
+}
+
+impl CropAspectRatio {
+    pub const ALL: [Self; 7] = [
+        Self::Original,
+        Self::Free,
+        Self::Square,
+        Self::Ratio3x2,
+        Self::Ratio4x3,
+        Self::Ratio16x9,
+        Self::Custom,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Free => "Free",
+            Self::Square => "1:1",
+            Self::Ratio3x2 => "3:2",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio16x9 => "16:9",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+/// Step 1c — Non-destructive crop rectangle, fine straighten angle, 90° turns,
+/// and flips. Stored in normalized `[0.0, 1.0]` coordinates of the oriented
+/// and straightened frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CropState {
+    pub left: f32,
+    pub top: f32,
+    #[serde(default = "default_one")]
+    pub right: f32,
+    #[serde(default = "default_one")]
+    pub bottom: f32,
+    pub angle_deg: f32,
+    pub quarter_turns: u8,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub aspect_ratio: CropAspectRatio,
+    pub aspect_portrait: bool,
+    #[serde(
+        default = "default_custom_aspect_w",
+        skip_serializing_if = "is_default_custom_aspect_w"
+    )]
+    pub custom_aspect_w: f32,
+    #[serde(
+        default = "default_custom_aspect_h",
+        skip_serializing_if = "is_default_custom_aspect_h"
+    )]
+    pub custom_aspect_h: f32,
+}
+
+impl Default for CropState {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+            angle_deg: 0.0,
+            quarter_turns: 0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            aspect_ratio: CropAspectRatio::Original,
+            aspect_portrait: false,
+            custom_aspect_w: DEFAULT_CUSTOM_ASPECT_W,
+            custom_aspect_h: DEFAULT_CUSTOM_ASPECT_H,
+        }
+    }
+}
+
+impl CropState {
+    /// True when no crop, straighten, rotation, or flip alters pixels.
+    pub fn is_neutral(&self) -> bool {
+        self.left == 0.0
+            && self.top == 0.0
+            && self.right == 1.0
+            && self.bottom == 1.0
+            && self.angle_deg == 0.0
+            && self.quarter_turns == 0
+            && !self.flip_horizontal
+            && !self.flip_vertical
+    }
+
+    pub fn has_orientation_or_straighten(&self) -> bool {
+        self.angle_deg != 0.0
+            || self.quarter_turns != 0
+            || self.flip_horizontal
+            || self.flip_vertical
+    }
+
+    /// Target width/height aspect ratio, or `None` for freeform cropping.
+    pub fn target_aspect_ratio(&self, original_aspect: f32) -> Option<f32> {
+        if self.aspect_ratio == CropAspectRatio::Custom {
+            let w = self.custom_aspect_w.clamp(CUSTOM_ASPECT_MIN, CUSTOM_ASPECT_MAX);
+            let h = self.custom_aspect_h.clamp(CUSTOM_ASPECT_MIN, CUSTOM_ASPECT_MAX);
+            return Some(w / h);
+        }
+        let base = match self.aspect_ratio {
+            CropAspectRatio::Free => return None,
+            CropAspectRatio::Original => original_aspect.max(1e-3),
+            CropAspectRatio::Square => 1.0,
+            CropAspectRatio::Ratio3x2 => 3.0 / 2.0,
+            CropAspectRatio::Ratio4x3 => 4.0 / 3.0,
+            CropAspectRatio::Ratio16x9 => 16.0 / 9.0,
+            CropAspectRatio::Custom => unreachable!(),
+        };
+        if self.aspect_portrait && (base - 1.0).abs() > 1e-4 {
+            Some(1.0 / base)
+        } else {
+            Some(base)
+        }
+    }
+
+    /// True when the active aspect-ratio lock supports toggling between
+    /// landscape and portrait orientation.
+    pub fn can_toggle_orientation(&self) -> bool {
+        match self.aspect_ratio {
+            CropAspectRatio::Free | CropAspectRatio::Square => false,
+            CropAspectRatio::Custom => {
+                (self.custom_aspect_w - self.custom_aspect_h).abs() > 1e-4
+            }
+            _ => true,
+        }
+    }
+
+    /// True when the active aspect-ratio lock is currently portrait (`H > W`).
+    pub fn is_portrait_orientation(&self) -> bool {
+        match self.aspect_ratio {
+            CropAspectRatio::Free | CropAspectRatio::Square => false,
+            CropAspectRatio::Custom => self.custom_aspect_h > self.custom_aspect_w + 1e-4,
+            _ => self.aspect_portrait,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range("crop.left", self.left, 0.0, 1.0)?;
+        validate_range("crop.top", self.top, 0.0, 1.0)?;
+        validate_range("crop.right", self.right, 0.0, 1.0)?;
+        validate_range("crop.bottom", self.bottom, 0.0, 1.0)?;
+        if self.right - self.left < MIN_CROP_SPAN {
+            return Err(SidecarError::Invalid(format!(
+                "crop horizontal span must be at least {MIN_CROP_SPAN}"
+            )));
+        }
+        if self.bottom - self.top < MIN_CROP_SPAN {
+            return Err(SidecarError::Invalid(format!(
+                "crop vertical span must be at least {MIN_CROP_SPAN}"
+            )));
+        }
+        validate_range(
+            "crop.angle_deg",
+            self.angle_deg,
+            STRAIGHTEN_MIN,
+            STRAIGHTEN_MAX,
+        )?;
+        if self.quarter_turns > 3 {
+            return Err(SidecarError::Invalid(
+                "crop.quarter_turns must be between 0 and 3".to_string(),
+            ));
+        }
+        validate_range(
+            "crop.custom_aspect_w",
+            self.custom_aspect_w,
+            CUSTOM_ASPECT_MIN,
+            CUSTOM_ASPECT_MAX,
+        )?;
+        validate_range(
+            "crop.custom_aspect_h",
+            self.custom_aspect_h,
+            CUSTOM_ASPECT_MIN,
+            CUSTOM_ASPECT_MAX,
+        )?;
+        Ok(())
+    }
+}
+
+/// Dust / blemish removal blending mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlemishMode {
+    #[default]
+    Heal,
+    Clone,
+}
+
+/// A single circular sensor-dust or blemish repair spot in pre-crop, post-lens
+/// normalized image coordinates (`[0.0, 1.0]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlemishSpot {
+    pub x: f32,
+    pub y: f32,
+    /// Radius normalized to the pre-crop image long edge.
+    pub radius: f32,
+    #[serde(default = "default_spot_feather")]
+    pub feather: f32,
+    #[serde(default = "default_spot_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub mode: BlemishMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_y: Option<f32>,
+}
+
+impl BlemishSpot {
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range("spot.x", self.x, 0.0, 1.0)?;
+        validate_range("spot.y", self.y, 0.0, 1.0)?;
+        validate_range("spot.radius", self.radius, SPOT_RADIUS_MIN, SPOT_RADIUS_MAX)?;
+        validate_range("spot.feather", self.feather, 0.0, 1.0)?;
+        validate_range("spot.opacity", self.opacity, 0.0, 1.0)?;
+        match (self.source_x, self.source_y) {
+            (Some(sx), Some(sy)) => {
+                validate_range("spot.source_x", sx, 0.0, 1.0)?;
+                validate_range("spot.source_y", sy, 0.0, 1.0)?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(SidecarError::Invalid(
+                    "spot.source_x and spot.source_y must both be set or both omitted".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Step 1 — Technical Corrections (lens profile, sensor dust/blemishes, crop &
+/// straighten). Per-photo geometry/optics; never overwritten by Presets.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TechnicalState {
+    #[serde(skip_serializing_if = "LensCorrectionState::is_neutral")]
+    pub lens: LensCorrectionState,
+    #[serde(skip_serializing_if = "CropState::is_neutral")]
+    pub crop: CropState,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spots: Vec<BlemishSpot>,
+}
+
+impl TechnicalState {
+    pub fn is_neutral(&self) -> bool {
+        self.lens.is_neutral() && self.crop.is_neutral() && self.spots.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        self.lens.validate()?;
+        self.crop.validate()?;
+        if self.spots.len() > MAX_BLEMISH_SPOTS {
+            return Err(SidecarError::Invalid(format!(
+                "at most {MAX_BLEMISH_SPOTS} blemish spots are supported"
+            )));
+        }
+        for spot in &self.spots {
+            spot.validate()?;
+        }
+        Ok(())
+    }
+}
 
 /// Step 2 — Global Exposure, White Balance & Presence normalization.
 /// Never overwritten by Presets (Presets own Steps 3 & 5 only).
@@ -76,10 +463,12 @@ impl ColorGradingState {
 }
 
 /// Composite per-edit parameters grouped by workflow step.
-/// Future steps (`technical`, `masks`, `effects`) attach as sibling sub-tables.
+/// Future steps (`masks`, `effects`) attach as sibling sub-tables.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdjustmentState {
+    #[serde(skip_serializing_if = "TechnicalState::is_neutral")]
+    pub technical: TechnicalState,
     #[serde(skip_serializing_if = "NormalizationState::is_neutral")]
     pub normalization: NormalizationState,
     #[serde(skip_serializing_if = "ColorGradingState::is_neutral")]
@@ -88,10 +477,11 @@ pub struct AdjustmentState {
 
 impl AdjustmentState {
     pub fn is_neutral(&self) -> bool {
-        self.normalization.is_neutral() && self.color.is_neutral()
+        self.technical.is_neutral() && self.normalization.is_neutral() && self.color.is_neutral()
     }
 
     pub fn validate(&self) -> Result<(), SidecarError> {
+        self.technical.validate()?;
         self.normalization.validate()?;
         self.color.validate()?;
         Ok(())
@@ -540,6 +930,7 @@ mod tests {
         let path = directory.join("develop.NEF.lowlab");
         let mut sidecar = ImageSidecar::new();
         let adjustments = AdjustmentState {
+            technical: TechnicalState::default(),
             normalization: NormalizationState {
                 exposure_ev: 1.25,
                 wb_temperature: -18.5,
@@ -566,6 +957,142 @@ mod tests {
         assert!(exists);
         assert_eq!(loaded.active_edit().unwrap().adjustments, adjustments);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn round_trips_step1_technical_corrections_and_omits_when_neutral() {
+        let sidecar = ImageSidecar::new();
+        let text = toml::to_string_pretty(&sidecar).unwrap();
+        assert!(!text.contains("technical"));
+
+        let directory = temp_dir();
+        let path = directory.join("step1.NEF.lowlab");
+        let mut edited = ImageSidecar::new();
+        let technical = TechnicalState {
+            lens: LensCorrectionState {
+                enabled: true,
+                distortion: true,
+                tca: true,
+                vignetting: false,
+                auto_scale: true,
+                profile_override: Some(LensProfileId {
+                    maker: "Nikon".to_string(),
+                    model: "Nikkor Z 24-70mm f/4 S".to_string(),
+                }),
+            },
+            crop: CropState {
+                left: 0.1,
+                top: 0.05,
+                right: 0.9,
+                bottom: 0.85,
+                angle_deg: -2.4,
+                quarter_turns: 1,
+                flip_horizontal: true,
+                flip_vertical: false,
+                aspect_ratio: CropAspectRatio::Custom,
+                aspect_portrait: false,
+                custom_aspect_w: 2.39,
+                custom_aspect_h: 1.0,
+            },
+            spots: vec![
+                BlemishSpot {
+                    x: 0.25,
+                    y: 0.35,
+                    radius: 0.012,
+                    feather: 0.4,
+                    opacity: 0.9,
+                    mode: BlemishMode::Heal,
+                    source_x: None,
+                    source_y: None,
+                },
+                BlemishSpot {
+                    x: 0.62,
+                    y: 0.48,
+                    radius: 0.02,
+                    feather: 0.25,
+                    opacity: 1.0,
+                    mode: BlemishMode::Clone,
+                    source_x: Some(0.58),
+                    source_y: Some(0.45),
+                },
+            ],
+        };
+        assert!(!technical.is_neutral());
+        edited.active_edit_mut().unwrap().adjustments.technical = technical.clone();
+        write_sidecar(&path, &edited).unwrap();
+
+        let (loaded, exists) = read_sidecar(&path).unwrap();
+        assert!(exists);
+        assert_eq!(loaded.active_edit().unwrap().adjustments.technical, technical);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn rejects_invalid_technical_corrections() {
+        let mut bad_crop = AdjustmentState::default();
+        bad_crop.technical.crop.left = 0.8;
+        bad_crop.technical.crop.right = 0.81;
+        assert!(bad_crop.validate().is_err());
+
+        let mut bad_angle = AdjustmentState::default();
+        bad_angle.technical.crop.angle_deg = 60.0;
+        assert!(bad_angle.validate().is_err());
+
+        let mut bad_turns = AdjustmentState::default();
+        bad_turns.technical.crop.quarter_turns = 4;
+        assert!(bad_turns.validate().is_err());
+
+        let mut bad_spot_source = AdjustmentState::default();
+        bad_spot_source.technical.spots.push(BlemishSpot {
+            x: 0.5,
+            y: 0.5,
+            radius: 0.02,
+            feather: 0.35,
+            opacity: 1.0,
+            mode: BlemishMode::Heal,
+            source_x: Some(0.4),
+            source_y: None,
+        });
+        assert!(bad_spot_source.validate().is_err());
+
+        let mut bad_profile = AdjustmentState::default();
+        bad_profile.technical.lens.profile_override = Some(LensProfileId {
+            maker: "   ".to_string(),
+            model: "Lens".to_string(),
+        });
+        assert!(bad_profile.validate().is_err());
+
+        let mut bad_custom_zero = AdjustmentState::default();
+        bad_custom_zero.technical.crop.aspect_ratio = CropAspectRatio::Custom;
+        bad_custom_zero.technical.crop.custom_aspect_w = 0.0;
+        assert!(bad_custom_zero.validate().is_err());
+
+        let mut bad_custom_nan = AdjustmentState::default();
+        bad_custom_nan.technical.crop.aspect_ratio = CropAspectRatio::Custom;
+        bad_custom_nan.technical.crop.custom_aspect_h = f32::NAN;
+        assert!(bad_custom_nan.validate().is_err());
+    }
+
+    #[test]
+    fn custom_aspect_ratio_computes_target_and_orientation_cleanly() {
+        let mut crop = CropState {
+            aspect_ratio: CropAspectRatio::Custom,
+            custom_aspect_w: 5.0,
+            custom_aspect_h: 4.0,
+            ..CropState::default()
+        };
+        assert!((crop.target_aspect_ratio(1.5).unwrap() - 1.25).abs() < 1e-5);
+        assert!(crop.can_toggle_orientation());
+        assert!(!crop.is_portrait_orientation());
+
+        std::mem::swap(&mut crop.custom_aspect_w, &mut crop.custom_aspect_h);
+        assert!((crop.target_aspect_ratio(1.5).unwrap() - 0.8).abs() < 1e-5);
+        assert!(crop.is_portrait_orientation());
+
+        crop.custom_aspect_w = 4.0;
+        crop.custom_aspect_h = 4.0;
+        assert!(!crop.can_toggle_orientation());
+        assert!(!crop.is_portrait_orientation());
     }
 
     #[test]

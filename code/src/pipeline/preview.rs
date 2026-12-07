@@ -5,7 +5,10 @@
 //!
 //! ```text
 //! camera-linear RGB (f32, from LibRaw; no WB, no matrix, linear gamma)
-//!   -> [Step 1: Technical Corrections — future: lens, crop, dust/inpaint]
+//!   -> Step 1: Technical Corrections (apply_technical_stage, cached on worker)
+//!        - 1a. Lens Profile Corrections (Lensfun XML: vignetting -> distortion + TCA)
+//!        - 1b. Sensor Dust / Blemish Removal (pre-crop normalized coords, Heal/Clone)
+//!        - 1c. Crop & Straighten (90° turns, flip, straighten angle, crop rect)
 //!   -> Step 2: Normalization (apply_normalization_stage)
 //!        - white balance (channel multipliers: normalized cam_mul * temp/tint)
 //!        - camera -> working color space (swappable 3x3 ColorMatrix -> linear Rec.709/sRGB)
@@ -22,13 +25,18 @@
 
 use std::sync::OnceLock;
 
-use crate::core::sidecar::{AdjustmentState, ColorGradingState, NormalizationState};
+use crate::core::sidecar::{
+    AdjustmentState, ColorGradingState, NormalizationState, TechnicalState,
+};
+use crate::pipeline::blemish::apply_blemish_removal;
 use crate::pipeline::color::{
     apply_color_matrix, apply_saturation, apply_vibrance, apply_white_balance,
     compute_white_balance_multipliers, ColorMatrix,
 };
+use crate::pipeline::crop::apply_crop_and_straighten;
 use crate::pipeline::detail::{apply_clarity, apply_dehaze, apply_texture};
 use crate::pipeline::image::LinearRgbImage;
+use crate::pipeline::lens::{apply_lens_correction, ResolvedLensProfile};
 use crate::pipeline::tone::{
     apply_blacks, apply_contrast, apply_exposure_compensation, apply_highlights, apply_shadows,
     apply_whites,
@@ -38,24 +46,52 @@ use crate::pipeline::tone::{
 /// 16384 steps cover `[0.0, 1.0]` with max error <= 1 LSB (exact at endpoints).
 const SRGB_LUT_STEPS: usize = 16384;
 
-/// Runs the full non-destructive adjustment pipeline in deterministic step
-/// order (`1 -> 2 -> 3 -> 4 -> 5 -> sRGB`) from an immutable camera-linear
-/// `source` into a caller-owned `scratch` buffer (reused across slider updates
-/// to avoid heap churn), returning packed 8-bit sRGB display bytes
-/// (`width * height * 3`).
-pub fn render_preview_into(
+/// Runs Step 1 (Technical Corrections) in camera-linear RGB (`f32`):
+/// Lens Corrections -> Sensor Dust / Blemish Removal -> Crop & Straighten.
+///
+/// Returns `None` when Step 1 is an effective no-op so callers can reuse
+/// `source` directly with zero extra allocation.
+pub fn apply_technical_stage(
     source: &LinearRgbImage,
+    technical: &TechnicalState,
+    lens_profile: Option<&ResolvedLensProfile>,
+    apply_crop_rect: bool,
+    high_quality: bool,
+) -> Option<LinearRgbImage> {
+    let mut current: Option<LinearRgbImage> =
+        apply_lens_correction(source, &technical.lens, lens_profile);
+
+    if !technical.spots.is_empty() {
+        let mut working = current.take().unwrap_or_else(|| source.clone());
+        apply_blemish_removal(&mut working, &technical.spots);
+        current = Some(working);
+    }
+
+    let crop_input = current.as_ref().unwrap_or(source);
+    if let Some(cropped) =
+        apply_crop_and_straighten(crop_input, &technical.crop, apply_crop_rect, high_quality)
+    {
+        current = Some(cropped);
+    }
+
+    current
+}
+
+/// Runs Steps 2–5 + 8-bit sRGB display encoding from a post-Step-1
+/// camera-linear RGB image into a caller-owned reusable `scratch` buffer.
+pub fn render_post_step1_into(
+    post_step1: &LinearRgbImage,
     scratch: &mut Vec<f32>,
     camera_wb: [f32; 3],
     color_matrix: &ColorMatrix,
     adjustments: &AdjustmentState,
 ) -> Vec<u8> {
     scratch.clear();
-    scratch.extend_from_slice(&source.data);
+    scratch.extend_from_slice(&post_step1.data);
 
     let mut working = LinearRgbImage {
-        width: source.width,
-        height: source.height,
+        width: post_step1.width,
+        height: post_step1.height,
         data: std::mem::take(scratch),
     };
 
@@ -76,6 +112,27 @@ pub fn render_preview_into(
     // Return the allocation to the caller for reuse on the next render.
     *scratch = working.data;
     rgb8
+}
+
+/// Convenience wrapper running the full `1 -> 2 -> 3 -> 4 -> 5 -> sRGB`
+/// pipeline without an external Step 1 cache (used by Culling previews and
+/// unit tests).
+pub fn render_preview_into(
+    source: &LinearRgbImage,
+    scratch: &mut Vec<f32>,
+    camera_wb: [f32; 3],
+    color_matrix: &ColorMatrix,
+    adjustments: &AdjustmentState,
+) -> Vec<u8> {
+    let post_step1 = apply_technical_stage(source, &adjustments.technical, None, true, true);
+    let stage2_input = post_step1.as_ref().unwrap_or(source);
+    render_post_step1_into(
+        stage2_input,
+        scratch,
+        camera_wb,
+        color_matrix,
+        adjustments,
+    )
 }
 
 /// Step 2 pipeline stage: converts camera-linear RGB into white-balanced
@@ -222,6 +279,7 @@ mod tests {
         let source = LinearRgbImage::new(2, 1, vec![0.2, 0.3, 0.4, 0.8, 0.6, 0.3]).unwrap();
         let mut scratch = Vec::new();
         let adjustments = AdjustmentState {
+            technical: TechnicalState::default(),
             normalization: NormalizationState {
                 exposure_ev: 0.5,
                 wb_temperature: 15.0,

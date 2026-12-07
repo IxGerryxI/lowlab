@@ -2016,9 +2016,11 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_extras",
+ "flate2",
  "image",
  "kamadak-exif",
  "notify-debouncer-mini",
+ "roxmltree",
  "rsraw",
  "rusqlite",
  "serde",

@@ -13,13 +13,24 @@ use eframe::egui;
 const MIN_ZOOM: f32 = 0.01;
 const MAX_ZOOM: f32 = 32.0;
 
+/// Screen-space geometry of the rendered viewport frame, returned so active
+/// Step 1 overlays (`crop_overlay`, `spot_overlay`) can map coordinates cleanly
+/// without coupling business logic into `ViewportState`.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewportFrame {
+    pub viewport_rect: egui::Rect,
+    pub image_rect: egui::Rect,
+    pub image_size: [usize; 2],
+}
+
 /// Zoom/pan state in image-space coordinates.
 pub struct ViewportState {
     /// Screen pixels per image pixel.
     zoom: f32,
     /// Image-space point (pixels, origin top-left) shown at viewport center.
     center: egui::Pos2,
-    /// Cleared when a new image arrives so the next frame fits it.
+    /// Cleared when a new image arrives (or cropped output dimensions change)
+    /// so the next frame fits it.
     fitted: bool,
 }
 
@@ -32,18 +43,32 @@ impl ViewportState {
         }
     }
 
-    /// Call when new image content was loaded; the next `show` fits it.
+    /// Call when new image content was loaded (or dimensions changed); the
+    /// next `show` fits it.
     pub fn notify_new_image(&mut self) {
         self.fitted = false;
     }
 
     /// Renders the texture and handles zoom/pan interaction.
-    pub fn show(&mut self, ui: &mut egui::Ui, texture_id: egui::TextureId, image_size: [usize; 2]) {
+    ///
+    /// When `overlay_active` is `true`, primary left-click/drag is yielded to
+    /// the active Step 1 viewport overlay; wheel/pinch still zooms, and
+    /// middle-drag, right-drag, or `Space + left-drag` pans the image.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        texture_id: egui::TextureId,
+        image_size: [usize; 2],
+        overlay_active: bool,
+        suppress_scroll_zoom: bool,
+    ) -> ViewportFrame {
         let image = egui::vec2(image_size[0] as f32, image_size[1] as f32);
-        let (response, painter) = ui.allocate_painter(
-            ui.available_size_before_wrap(),
-            egui::Sense::click_and_drag(),
-        );
+        let sense = if overlay_active {
+            egui::Sense::hover()
+        } else {
+            egui::Sense::click_and_drag()
+        };
+        let (response, painter) = ui.allocate_painter(ui.available_size_before_wrap(), sense);
         let rect = response.rect;
 
         if !self.fitted {
@@ -51,10 +76,16 @@ impl ViewportState {
             self.fitted = true;
         }
 
-        self.handle_zoom(ui, &response, rect);
-        self.handle_pan(&response);
-        if response.double_clicked() {
-            self.fit_to_rect(image, rect);
+        if !suppress_scroll_zoom {
+            self.handle_zoom(ui, rect);
+        }
+        if overlay_active {
+            self.handle_overlay_pan(ui, rect);
+        } else {
+            self.handle_pan(&response);
+            if response.double_clicked() {
+                self.fit_to_rect(image, rect);
+            }
         }
 
         // Map the image-space origin to screen space and draw.
@@ -75,7 +106,15 @@ impl ViewportState {
             ui.visuals().weak_text_color(),
         );
 
-        response.on_hover_cursor(egui::CursorIcon::Grab);
+        if !overlay_active {
+            response.on_hover_cursor(egui::CursorIcon::Grab);
+        }
+
+        ViewportFrame {
+            viewport_rect: rect,
+            image_rect,
+            image_size,
+        }
     }
 
     fn fit_to_rect(&mut self, image: egui::Vec2, rect: egui::Rect) {
@@ -84,8 +123,9 @@ impl ViewportState {
         self.center = egui::pos2(image.x / 2.0, image.y / 2.0);
     }
 
-    fn handle_zoom(&mut self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
-        let Some(cursor) = response.hover_pos() else {
+    fn handle_zoom(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        let hover_pos = ui.input(|input| input.pointer.hover_pos());
+        let Some(cursor) = hover_pos.filter(|pos| rect.contains(*pos)) else {
             return;
         };
 
@@ -118,6 +158,28 @@ impl ViewportState {
         }
         self.center.x -= delta.x / self.zoom;
         self.center.y -= delta.y / self.zoom;
+    }
+
+    fn handle_overlay_pan(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        let pan_delta = ui.input(|input| {
+            let pos = input.pointer.interact_pos().or(input.pointer.hover_pos());
+            if !pos.is_some_and(|p| rect.contains(p)) {
+                return egui::Vec2::ZERO;
+            }
+            let middle = input.pointer.button_down(egui::PointerButton::Middle);
+            let secondary = input.pointer.button_down(egui::PointerButton::Secondary);
+            let space_primary = input.key_down(egui::Key::Space)
+                && input.pointer.button_down(egui::PointerButton::Primary);
+            if middle || secondary || space_primary {
+                input.pointer.delta()
+            } else {
+                egui::Vec2::ZERO
+            }
+        });
+        if pan_delta != egui::Vec2::ZERO {
+            self.center.x -= pan_delta.x / self.zoom;
+            self.center.y -= pan_delta.y / self.zoom;
+        }
     }
 
     fn screen_to_image(&self, screen: egui::Pos2, rect: egui::Rect) -> egui::Pos2 {

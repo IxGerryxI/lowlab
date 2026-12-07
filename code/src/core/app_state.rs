@@ -5,11 +5,13 @@
 //! never holding image buffers behind locks.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::core::lens_db::LensDatabase;
 use crate::core::loader::LoadedContent;
 use crate::core::sidecar::AdjustmentState;
-use crate::core::worker::{WorkerHandle, WorkerRequest, WorkerResponse};
+use crate::core::worker::{RenderMode, WorkerHandle, WorkerRequest, WorkerResponse};
 use crate::pipeline::Histogram;
 
 /// What the status bar shows.
@@ -27,12 +29,13 @@ pub enum LoadStatus {
 }
 
 /// Distinguishes a newly opened image (viewport should re-fit) from an
-/// in-place preview refresh (viewport zoom/pan must stay locked).
+/// in-place preview refresh (viewport zoom/pan stays locked unless output
+/// dimensions changed, e.g. applying a crop or 90° turn).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollOutcome {
     None,
     NewImage,
-    PreviewUpdated,
+    PreviewUpdated { size_changed: bool },
 }
 
 /// Everything the UI needs to display the most recently loaded image.
@@ -74,12 +77,30 @@ impl CurrentImage {
             LoadedContent::Display(image) => &image.histogram,
         }
     }
+
+    pub fn pre_crop_size(&self) -> Option<[usize; 2]> {
+        match &self.content {
+            LoadedContent::Raw { pre_crop_size, .. } => Some(*pre_crop_size),
+            LoadedContent::Display(_) => None,
+        }
+    }
+
+    pub fn applied_lens_label(&self) -> Option<&str> {
+        match &self.content {
+            LoadedContent::Raw {
+                applied_lens_label, ..
+            } => applied_lens_label.as_deref(),
+            LoadedContent::Display(_) => None,
+        }
+    }
 }
 
 pub struct AppState {
     worker: Option<WorkerHandle>,
     /// Worker-start failure, surfaced once by the UI.
     startup_error: Option<String>,
+    /// Read-only Lensfun XML profile database loaded off the UI thread.
+    lens_db: Option<Arc<LensDatabase>>,
     /// Id of the most recent request sent; stale responses carry older ids.
     generation: u64,
     /// Bumped whenever `current` or its preview bytes change; the UI compares
@@ -89,15 +110,21 @@ pub struct AppState {
     /// True while a `RenderAdjustments` request is in flight.
     rendering: bool,
     current: Option<CurrentImage>,
-    last_request: Option<(PathBuf, AdjustmentState)>,
+    last_request: Option<(PathBuf, AdjustmentState, RenderMode)>,
 }
 
 impl AppState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Self {
-        match WorkerHandle::spawn() {
+        Self::with_lensfun_dir(None)
+    }
+
+    pub fn with_lensfun_dir(extra_dir: Option<PathBuf>) -> Self {
+        match WorkerHandle::spawn_with_lensfun_dir(extra_dir) {
             Ok(worker) => Self {
                 worker: Some(worker),
                 startup_error: None,
+                lens_db: None,
                 generation: 0,
                 content_generation: 0,
                 status: LoadStatus::Idle,
@@ -108,6 +135,7 @@ impl AppState {
             Err(error) => Self {
                 worker: None,
                 startup_error: Some(format!("failed to start the decode worker: {error}")),
+                lens_db: None,
                 generation: 0,
                 content_generation: 0,
                 status: LoadStatus::Idle,
@@ -115,6 +143,18 @@ impl AppState {
                 current: None,
                 last_request: None,
             },
+        }
+    }
+
+    pub fn lens_db(&self) -> Option<&Arc<LensDatabase>> {
+        self.lens_db.as_ref()
+    }
+
+    /// Asks the decode worker to reload the Lensfun XML database with an
+    /// updated optional extra directory (off the UI thread).
+    pub fn reload_lens_db(&mut self, extra_dir: Option<PathBuf>) {
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send_request(WorkerRequest::ReloadLensDb { extra_dir });
         }
     }
 
@@ -139,7 +179,7 @@ impl AppState {
     }
 
     pub fn requested_path(&self) -> Option<&Path> {
-        self.last_request.as_ref().map(|(path, _)| path.as_path())
+        self.last_request.as_ref().map(|(path, _, _)| path.as_path())
     }
 
     /// Requests a file to be opened on the worker thread (latest wins).
@@ -150,9 +190,10 @@ impl AppState {
     pub fn request_matches(&self, path: &Path, adjustments: &AdjustmentState) -> bool {
         self.last_request
             .as_ref()
-            .is_some_and(|(requested_path, requested)| {
+            .is_some_and(|(requested_path, requested, mode)| {
                 requested_path == path
                     && requested == adjustments
+                    && *mode == RenderMode::Final
                     && self
                         .current
                         .as_ref()
@@ -166,7 +207,7 @@ impl AppState {
         self.generation = self.generation.wrapping_add(1);
         self.current = None;
         self.content_generation = self.content_generation.wrapping_add(1);
-        self.last_request = Some((path.clone(), adjustments.clone()));
+        self.last_request = Some((path.clone(), adjustments.clone(), RenderMode::Final));
         self.rendering = false;
 
         let Some(worker) = self.worker.as_ref() else {
@@ -191,8 +232,19 @@ impl AppState {
     /// Dispatches a latest-wins preview re-render for the active RAW without
     /// re-decoding from disk or clearing the visible preview texture.
     pub fn render_adjustments(&mut self, path: PathBuf, adjustments: AdjustmentState) {
+        self.render_adjustments_with_mode(path, adjustments, RenderMode::Final);
+    }
+
+    /// Dispatches a latest-wins preview re-render with an explicit [`RenderMode`]
+    /// (`Final` or `CropPreview`).
+    pub fn render_adjustments_with_mode(
+        &mut self,
+        path: PathBuf,
+        adjustments: AdjustmentState,
+        mode: RenderMode,
+    ) {
         self.generation = self.generation.wrapping_add(1);
-        self.last_request = Some((path.clone(), adjustments.clone()));
+        self.last_request = Some((path.clone(), adjustments.clone(), mode));
 
         let Some(worker) = self.worker.as_ref() else {
             self.status = LoadStatus::Failed {
@@ -209,6 +261,7 @@ impl AppState {
             generation,
             path: path.clone(),
             adjustment_state: adjustments,
+            mode,
         }) {
             self.status = LoadStatus::Failed { path, message };
             self.rendering = false;
@@ -224,6 +277,9 @@ impl AppState {
         let mut outcome = PollOutcome::None;
         for response in worker.drain_responses() {
             match response {
+                WorkerResponse::LensDbReady(db) => {
+                    self.lens_db = Some(db);
+                }
                 WorkerResponse::Loaded {
                     generation,
                     decode_time,
@@ -248,25 +304,30 @@ impl AppState {
                     adjustment_state,
                     preview_rgb,
                     preview_size,
+                    applied_lens_label,
                     histogram,
+                    ..
                 } if generation == self.generation => {
                     if let Some(current) = self.current.as_mut() {
                         if let LoadedContent::Raw {
                             path: current_path,
                             preview_rgb: current_rgb,
                             preview_size: current_size,
+                            applied_lens_label: current_lens_label,
                             histogram: current_histogram,
                             ..
                         } = &mut current.content
                         {
                             if *current_path == path {
+                                let size_changed = *current_size != preview_size;
                                 *current_rgb = preview_rgb;
                                 *current_size = preview_size;
+                                *current_lens_label = applied_lens_label;
                                 *current_histogram = *histogram;
                                 current.render_time = Some(render_time);
                                 current.edit_state = adjustment_state;
                                 self.content_generation = self.content_generation.wrapping_add(1);
-                                outcome = PollOutcome::PreviewUpdated;
+                                outcome = PollOutcome::PreviewUpdated { size_changed };
                             }
                         }
                     }

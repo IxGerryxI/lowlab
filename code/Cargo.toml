@@ -18,6 +18,12 @@ egui_extras = { version = "0.36", default-features = false, features = ["svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff"] }
 # Embedded EXIF for capture dates and camera/lens metadata outside LibRaw.
 kamadak-exif = "0.6"
+# Pure-Rust read-only XML parser for Lensfun lens correction profiles.
+# Already an indirect dependency of egui_extras (usvg); adds zero new crates.
+roxmltree = "0.20"
+# Pure-Rust gzip decompression for the bundled Lensfun XML database.
+# Already an indirect dependency of `image` (PNG); adds zero new crates.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Sidecar serialization and stable virtual-edit IDs.
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"

@@ -12,6 +12,7 @@
 
 use crate::core::sidecar::LensCorrectionState;
 use crate::pipeline::image::LinearRgbImage;
+use crate::pipeline::parallel::for_each_row_band_mut;
 
 /// Full-frame 35mm sensor diagonal in millimeters (`sqrt(36^2 + 24^2)`).
 const FULL_FRAME_DIAGONAL_MM: f32 = 43.266_615;
@@ -564,22 +565,28 @@ fn apply_vignetting_in_place(
     let inv_vig = 1.0 / geom.vig_unit_px;
     let width = image.width;
     let height = image.height;
+    let center_x = geom.center_x;
+    let center_y = geom.center_y;
 
-    for y in 0..height {
-        let dy = (y as f32 - geom.center_y) * inv_vig;
-        let dy2 = dy * dy;
-        let row_start = y * width * 3;
-        for x in 0..width {
-            let dx = (x as f32 - geom.center_x) * inv_vig;
-            let r2 = dx * dx + dy2;
-            let falloff = (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))).max(MIN_VIGNETTING_FALLOFF);
-            let gain = 1.0 / falloff;
-            let base = row_start + x * 3;
-            image.data[base] = (image.data[base] * gain).max(0.0);
-            image.data[base + 1] = (image.data[base + 1] * gain).max(0.0);
-            image.data[base + 2] = (image.data[base + 2] * gain).max(0.0);
+    for_each_row_band_mut(&mut image.data, height, width * 3, |start_row, band| {
+        let row_stride = width * 3;
+        for (local_y, row_rgb) in band.chunks_exact_mut(row_stride).enumerate() {
+            let y = start_row + local_y;
+            let dy = (y as f32 - center_y) * inv_vig;
+            let dy2 = dy * dy;
+            let row_pixels = row_rgb.as_chunks_mut::<3>().0;
+            for (x, pixel) in row_pixels.iter_mut().enumerate() {
+                let dx = (x as f32 - center_x) * inv_vig;
+                let r2 = dx * dx + dy2;
+                let falloff =
+                    (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))).max(MIN_VIGNETTING_FALLOFF);
+                let gain = 1.0 / falloff;
+                pixel[0] = (pixel[0] * gain).max(0.0);
+                pixel[1] = (pixel[1] * gain).max(0.0);
+                pixel[2] = (pixel[2] * gain).max(0.0);
+            }
         }
-    }
+    });
 }
 
 /// Maps an undistorted offset `(dx, dy)` (in pixels from optical center) to a
@@ -719,40 +726,40 @@ fn warp_distortion_and_tca(
     let height = source.height;
     let mut out = vec![0.0f32; width * height * 3];
 
-    for y in 0..height {
-        let base_dy = (y as f32 - geom.center_y) * auto_scale;
-        let row_start = y * width * 3;
-        for x in 0..width {
-            let base_dx = (x as f32 - geom.center_x) * auto_scale;
-            let (dx_g, dy_g) = match distortion {
-                Some(model) => distort_offset(base_dx, base_dy, geom, model),
-                None => (base_dx, base_dy),
-            };
-            let dst = row_start + x * 3;
-            match tca {
-                None => {
-                    let sx = geom.center_x + dx_g;
-                    let sy = geom.center_y + dy_g;
-                    let rgb = sample_bicubic_rgb(source, sx, sy);
-                    out[dst] = rgb[0];
-                    out[dst + 1] = rgb[1];
-                    out[dst + 2] = rgb[2];
-                }
-                Some(tca_model) => {
-                    let (sr, sb) = tca_scales(dx_g, dy_g, geom, tca_model);
-                    let gx = geom.center_x + dx_g;
-                    let gy = geom.center_y + dy_g;
-                    let rx = geom.center_x + dx_g * sr;
-                    let ry = geom.center_y + dy_g * sr;
-                    let bx = geom.center_x + dx_g * sb;
-                    let by = geom.center_y + dy_g * sb;
-                    out[dst] = sample_bicubic_channel(source, rx, ry, 0);
-                    out[dst + 1] = sample_bicubic_channel(source, gx, gy, 1);
-                    out[dst + 2] = sample_bicubic_channel(source, bx, by, 2);
+    for_each_row_band_mut(&mut out, height, width * 3, |start_row, band| {
+        let row_stride = width * 3;
+        for (local_y, row_rgb) in band.chunks_exact_mut(row_stride).enumerate() {
+            let y = start_row + local_y;
+            let base_dy = (y as f32 - geom.center_y) * auto_scale;
+            let row_pixels = row_rgb.as_chunks_mut::<3>().0;
+            for (x, pixel) in row_pixels.iter_mut().enumerate() {
+                let base_dx = (x as f32 - geom.center_x) * auto_scale;
+                let (dx_g, dy_g) = match distortion {
+                    Some(model) => distort_offset(base_dx, base_dy, geom, model),
+                    None => (base_dx, base_dy),
+                };
+                match tca {
+                    None => {
+                        let sx = geom.center_x + dx_g;
+                        let sy = geom.center_y + dy_g;
+                        *pixel = sample_bicubic_rgb(source, sx, sy);
+                    }
+                    Some(tca_model) => {
+                        let (sr, sb) = tca_scales(dx_g, dy_g, geom, tca_model);
+                        let gx = geom.center_x + dx_g;
+                        let gy = geom.center_y + dy_g;
+                        let rx = geom.center_x + dx_g * sr;
+                        let ry = geom.center_y + dy_g * sr;
+                        let bx = geom.center_x + dx_g * sb;
+                        let by = geom.center_y + dy_g * sb;
+                        pixel[0] = sample_bicubic_channel(source, rx, ry, 0);
+                        pixel[1] = sample_bicubic_channel(source, gx, gy, 1);
+                        pixel[2] = sample_bicubic_channel(source, bx, by, 2);
+                    }
                 }
             }
         }
-    }
+    });
 
     LinearRgbImage {
         width,

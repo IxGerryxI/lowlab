@@ -77,10 +77,10 @@ impl ViewportState {
         }
 
         if !suppress_scroll_zoom {
-            self.handle_zoom(ui, rect);
+            self.handle_zoom(ui, &response);
         }
         if overlay_active {
-            self.handle_overlay_pan(ui, rect);
+            self.handle_overlay_pan(ui, &response);
         } else {
             self.handle_pan(&response);
             if response.double_clicked() {
@@ -123,11 +123,17 @@ impl ViewportState {
         self.center = egui::pos2(image.x / 2.0, image.y / 2.0);
     }
 
-    fn handle_zoom(&mut self, ui: &egui::Ui, rect: egui::Rect) {
-        let hover_pos = ui.input(|input| input.pointer.hover_pos());
-        let Some(cursor) = hover_pos.filter(|pos| rect.contains(*pos)) else {
+    fn handle_zoom(&mut self, ui: &egui::Ui, response: &egui::Response) {
+        // `contains_pointer()` respects egui's window/layer z-order, so
+        // scrolling inside floating modals (Presets, Settings, ComboBoxes)
+        // never leaks zoom events into the viewport behind them.
+        if !response.contains_pointer() {
+            return;
+        }
+        let Some(cursor) = ui.input(|input| input.pointer.hover_pos()) else {
             return;
         };
+        let rect = response.rect;
 
         // Plain mouse wheel zooms (standard RAW-editor convention);
         // ctrl-scroll/pinch zooms as well. Positive scroll Y = wheel up.
@@ -160,12 +166,11 @@ impl ViewportState {
         self.center.y -= delta.y / self.zoom;
     }
 
-    fn handle_overlay_pan(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+    fn handle_overlay_pan(&mut self, ui: &egui::Ui, response: &egui::Response) {
+        if !response.contains_pointer() {
+            return;
+        }
         let pan_delta = ui.input(|input| {
-            let pos = input.pointer.interact_pos().or(input.pointer.hover_pos());
-            if !pos.is_some_and(|p| rect.contains(p)) {
-                return egui::Vec2::ZERO;
-            }
             let middle = input.pointer.button_down(egui::PointerButton::Middle);
             let secondary = input.pointer.button_down(egui::PointerButton::Secondary);
             let space_primary = input.key_down(egui::Key::Space)

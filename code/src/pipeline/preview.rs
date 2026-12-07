@@ -10,41 +10,55 @@
 //!        - 1b. Sensor Dust / Blemish Removal (pre-crop normalized coords, Heal/Clone)
 //!        - 1c. Crop & Straighten (90° turns, flip, straighten angle, crop rect)
 //!   -> Step 2: Normalization (apply_normalization_stage)
-//!        - white balance (channel multipliers: normalized cam_mul * temp/tint)
-//!        - camera -> working color space (swappable 3x3 ColorMatrix -> linear Rec.709/sRGB)
+//!        - white balance (channel multipliers: custom or cam_mul * temp/tint, standard or wide)
+//!        - camera -> working color space (Camera Default rgb_cam or Raw Sensor Identity)
 //!        - exposure (linear gain 2^EV)
 //!        - dehaze (atmospheric veil removal/addition in linear light)
 //!        - tone shaping (blacks, whites, shadows, highlights, contrast)
 //!        - presence / local contrast (clarity, texture)
-//!   -> Step 3: Color Grading (apply_color_grading_stage)
-//!        - color shaping (vibrance, saturation; future: HSL, split toning, curves)
+//!   -> Step 3: Color Grading (apply_color_grading_stage, preset ⊕ user)
+//!        - 3a. Channel Mixer (3×3 additive offsets / R↔B Swap)
+//!        - 3b. HSL / Color Mixer (8 hue bands)
+//!        - 3c. Vibrance & Saturation
+//!        - 3d. Split Toning (Shadows / Midtones / Highlights + Balance)
+//!        - 3e. Tone Curves (Master + R/G/B layered monotone splines)
 //!   -> [Step 4: Local Adjustments / Masks — future: MaskView-weighted ops]
-//!   -> [Step 5: Output Effects — future: sharpening, grain, vignette]
+//!   -> Step 5: Output Effects (apply_effects_stage, preset ⊕ user)
+//!        - 5a. Sharpening & Edge Masking
+//!        - 5b. Film Grain (deterministic)
+//!        - 5c. Creative Vignette
 //!   -> sRGB display output (IEC 61966-2-1 transfer, 8-bit)
 //! ```
 
 use std::sync::OnceLock;
 
+use crate::core::presets;
 use crate::core::sidecar::{
-    AdjustmentState, ColorGradingState, NormalizationState, TechnicalState,
+    AdjustmentState, AppliedPreset, ColorGradingState, CurvesState, EffectsState,
+    NormalizationState, TechnicalState,
 };
 use crate::pipeline::blemish::apply_blemish_removal;
 use crate::pipeline::color::{
     apply_color_matrix, apply_saturation, apply_vibrance, apply_white_balance,
-    compute_white_balance_multipliers, ColorMatrix,
+    compute_white_balance_multipliers, resolve_color_matrix, ColorMatrix,
 };
 use crate::pipeline::crop::apply_crop_and_straighten;
+use crate::pipeline::curves::apply_layered_curves;
 use crate::pipeline::detail::{apply_clarity, apply_dehaze, apply_texture};
+use crate::pipeline::downsample::downscale_linear_to_max_edge;
+use crate::pipeline::effects::{apply_grain, apply_sharpening, apply_vignette};
+use crate::pipeline::grade::{apply_channel_mixer, apply_hsl, apply_split_toning};
 use crate::pipeline::image::LinearRgbImage;
 use crate::pipeline::lens::{apply_lens_correction, ResolvedLensProfile};
-use crate::pipeline::tone::{
-    apply_blacks, apply_contrast, apply_exposure_compensation, apply_highlights, apply_shadows,
-    apply_whites,
-};
+use crate::pipeline::parallel::for_each_row_band_mut;
+use crate::pipeline::tone::{apply_exposure_compensation, apply_global_tone_fused};
 
 /// LUT resolution for fast linear->sRGB display encoding.
 /// 16384 steps cover `[0.0, 1.0]` with max error <= 1 LSB (exact at endpoints).
 const SRGB_LUT_STEPS: usize = 16384;
+
+/// Long-edge cap for Step 3 Preset gallery preview thumbnails (~86K pixels).
+pub const PRESET_THUMB_MAX_EDGE: usize = 360;
 
 /// Runs Step 1 (Technical Corrections) in camera-linear RGB (`f32`):
 /// Lens Corrections -> Sensor Dust / Blemish Removal -> Crop & Straighten.
@@ -77,6 +91,54 @@ pub fn apply_technical_stage(
     current
 }
 
+/// Runs Step 2 (Normalization) from a post-Step-1 camera-linear image into a
+/// caller-owned reusable `dst` buffer, returning a working-linear Rec.709/sRGB
+/// image whose buffer can be cached across Step 3/5 and Preset edits.
+pub fn apply_normalization_into(
+    post_step1: &LinearRgbImage,
+    dst: &mut Vec<f32>,
+    camera_wb: [f32; 3],
+    color_matrix: &ColorMatrix,
+    normalization: &NormalizationState,
+) -> LinearRgbImage {
+    dst.clear();
+    dst.extend_from_slice(&post_step1.data);
+
+    let mut working = LinearRgbImage {
+        width: post_step1.width,
+        height: post_step1.height,
+        data: std::mem::take(dst),
+    };
+    apply_normalization_stage(&mut working, camera_wb, color_matrix, normalization);
+    working
+}
+
+/// Runs Steps 3–5 + 8-bit sRGB display encoding from a cached post-Step-2
+/// working-linear Rec.709/sRGB image into a caller-owned reusable `scratch` buffer.
+pub fn render_post_step2_into(
+    post_step2: &LinearRgbImage,
+    scratch: &mut Vec<f32>,
+    adjustments: &AdjustmentState,
+) -> Vec<u8> {
+    scratch.clear();
+    scratch.extend_from_slice(&post_step2.data);
+
+    let mut working = LinearRgbImage {
+        width: post_step2.width,
+        height: post_step2.height,
+        data: std::mem::take(scratch),
+    };
+
+    apply_steps_3_and_5(&mut working, adjustments);
+
+    // Final display conversion (working linear Rec.709/sRGB -> 8-bit sRGB).
+    let rgb8 = encode_srgb_preview(&working);
+
+    // Return the allocation to the caller for reuse on the next render.
+    *scratch = working.data;
+    rgb8
+}
+
 /// Runs Steps 2–5 + 8-bit sRGB display encoding from a post-Step-1
 /// camera-linear RGB image into a caller-owned reusable `scratch` buffer.
 pub fn render_post_step1_into(
@@ -103,8 +165,7 @@ pub fn render_post_step1_into(
         &adjustments.normalization,
     );
 
-    // Step 3: Global & Selective Color Adjustments (working linear Rec.709/sRGB).
-    apply_color_grading_stage(&mut working, &adjustments.color);
+    apply_steps_3_and_5(&mut working, adjustments);
 
     // Final display conversion (working linear Rec.709/sRGB -> 8-bit sRGB).
     let rgb8 = encode_srgb_preview(&working);
@@ -112,6 +173,27 @@ pub fn render_post_step1_into(
     // Return the allocation to the caller for reuse on the next render.
     *scratch = working.data;
     rgb8
+}
+
+fn apply_steps_3_and_5(working: &mut LinearRgbImage, adjustments: &AdjustmentState) {
+    // Resolve layered preset ⊕ user look for Steps 3 & 5.
+    // Curves compose directly as exact layered LUTs (`f_user(f_preset(x))`),
+    // avoiding any control-point resampling error during live rendering.
+    let preset_color = adjustments.preset.as_ref().map(|p| &p.color);
+    let preset_effects = adjustments.preset.as_ref().map(|p| &p.effects);
+    let effective_color = presets::compose_color_grading(preset_color, &adjustments.color);
+    let effective_effects = presets::compose_effects(preset_effects, &adjustments.effects);
+
+    // Step 3: Global & Selective Color Adjustments (working linear Rec.709/sRGB).
+    apply_color_grading_stage(
+        working,
+        &effective_color,
+        preset_color.map(|p| &p.curves),
+        &adjustments.color.curves,
+    );
+
+    // Step 5: Output Effects (working linear Rec.709/sRGB).
+    apply_effects_stage(working, &effective_effects);
 }
 
 /// Convenience wrapper running the full `1 -> 2 -> 3 -> 4 -> 5 -> sRGB`
@@ -135,6 +217,60 @@ pub fn render_preview_into(
     )
 }
 
+/// Builds the shared post-Step-2 linear preview base (`<= PRESET_THUMB_MAX_EDGE`)
+/// once for all cards in the Step 3 Preset gallery.
+///
+/// Steps 1 & 2 are invariant across presets (Presets strictly own Steps 3 & 5),
+/// so running downscale + Step 2 once reduces per-preset rendering to ~1 ms.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn build_preset_thumb_base(
+    post_step1: &LinearRgbImage,
+    camera_wb: [f32; 3],
+    color_matrix: &ColorMatrix,
+    normalization: &NormalizationState,
+) -> LinearRgbImage {
+    let mut thumb = downscale_linear_to_max_edge(post_step1, PRESET_THUMB_MAX_EDGE);
+    apply_normalization_stage(&mut thumb, camera_wb, color_matrix, normalization);
+    thumb
+}
+
+/// Renders one Step 3 Preset gallery thumbnail from the shared `post_step2`
+/// working-linear base into a reusable caller-owned `scratch` buffer, composing
+/// `preset` beneath the user's current Step 3 & Step 5 slider offsets.
+pub fn render_preset_thumb_into(
+    post_step2: &LinearRgbImage,
+    scratch: &mut Vec<f32>,
+    user_color: &ColorGradingState,
+    user_effects: &EffectsState,
+    preset: Option<&AppliedPreset>,
+) -> Vec<u8> {
+    scratch.clear();
+    scratch.extend_from_slice(&post_step2.data);
+
+    let mut working = LinearRgbImage {
+        width: post_step2.width,
+        height: post_step2.height,
+        data: std::mem::take(scratch),
+    };
+
+    let preset_color = preset.map(|p| &p.color);
+    let preset_effects = preset.map(|p| &p.effects);
+    let effective_color = presets::compose_color_grading(preset_color, user_color);
+    let effective_effects = presets::compose_effects(preset_effects, user_effects);
+
+    apply_color_grading_stage(
+        &mut working,
+        &effective_color,
+        preset_color.map(|p| &p.curves),
+        &user_color.curves,
+    );
+    apply_effects_stage(&mut working, &effective_effects);
+
+    let rgb8 = encode_srgb_preview(&working);
+    *scratch = working.data;
+    rgb8
+}
+
 /// Step 2 pipeline stage: converts camera-linear RGB into white-balanced
 /// working linear Rec.709/sRGB, then applies exposure, dehaze, tone shaping,
 /// and presence adjustments.
@@ -147,24 +283,31 @@ pub(crate) fn apply_normalization_stage(
     // Camera-linear RGB -> white-balanced camera-linear RGB.
     let wb_multipliers = compute_white_balance_multipliers(
         camera_wb,
+        normalization.wb_custom_mul,
         normalization.wb_temperature,
         normalization.wb_tint,
+        normalization.wb_range,
     );
     apply_white_balance(image, wb_multipliers, None);
 
     // White-balanced camera-linear RGB -> working linear Rec.709/sRGB.
-    apply_color_matrix(image, color_matrix);
+    let effective_matrix = resolve_color_matrix(color_matrix, normalization.color_profile);
+    apply_color_matrix(image, &effective_matrix);
 
     // Exposure + physical-space atmospheric dehaze in working linear RGB.
     apply_exposure_compensation(image, normalization.exposure_ev, None);
     apply_dehaze(image, normalization.dehaze, None);
 
-    // Global tone shaping in working linear Rec.709/sRGB (HDR-preserving).
-    apply_blacks(image, normalization.blacks, None);
-    apply_whites(image, normalization.whites, None);
-    apply_shadows(image, normalization.shadows, None);
-    apply_highlights(image, normalization.highlights, None);
-    apply_contrast(image, normalization.contrast, None);
+    // Global tone shaping in working linear Rec.709/sRGB (HDR-preserving,
+    // fused single-pass LUT for Blacks -> Whites -> Shadows -> Highlights -> Contrast).
+    apply_global_tone_fused(
+        image,
+        normalization.blacks,
+        normalization.whites,
+        normalization.shadows,
+        normalization.highlights,
+        normalization.contrast,
+    );
 
     // Spatial presence / detail shaping (clarity, texture).
     apply_clarity(image, normalization.clarity, None);
@@ -172,9 +315,25 @@ pub(crate) fn apply_normalization_stage(
 }
 
 /// Step 3 pipeline stage: creative color grading in working linear Rec.709/sRGB.
-pub(crate) fn apply_color_grading_stage(image: &mut LinearRgbImage, color: &ColorGradingState) {
+pub(crate) fn apply_color_grading_stage(
+    image: &mut LinearRgbImage,
+    color: &ColorGradingState,
+    preset_curves: Option<&CurvesState>,
+    user_curves: &CurvesState,
+) {
+    apply_channel_mixer(image, &color.channel_mixer, None);
+    apply_hsl(image, &color.hsl, None);
     apply_vibrance(image, color.vibrance, None);
     apply_saturation(image, color.saturation, None);
+    apply_split_toning(image, &color.split_toning, None);
+    apply_layered_curves(image, preset_curves, user_curves, None);
+}
+
+/// Step 5 pipeline stage: output effects in working linear Rec.709/sRGB.
+pub(crate) fn apply_effects_stage(image: &mut LinearRgbImage, effects: &EffectsState) {
+    apply_sharpening(image, &effects.sharpening, None);
+    apply_grain(image, &effects.grain, None);
+    apply_vignette(image, &effects.vignette, None);
 }
 
 /// Display conversion (final 8-bit step per AGENTS.md): encodes a linear
@@ -183,16 +342,25 @@ pub(crate) fn apply_color_grading_stage(image: &mut LinearRgbImage, color: &Colo
 pub fn encode_srgb_preview(image: &LinearRgbImage) -> Vec<u8> {
     let lut = srgb_lut();
     let scale = SRGB_LUT_STEPS as f32;
-    let mut output = Vec::with_capacity(image.data.len());
-    for &linear in &image.data {
-        let clamped = if linear.is_finite() {
-            linear.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let index = (clamped * scale + 0.5) as usize;
-        output.push(lut[index.min(SRGB_LUT_STEPS)]);
-    }
+    let width = image.width;
+    let height = image.height;
+    let row_stride = width * 3;
+    let mut output = vec![0u8; image.data.len()];
+    let src = &image.data;
+
+    for_each_row_band_mut(&mut output, height, row_stride, |start_row, band| {
+        let src_start = start_row * row_stride;
+        let src_band = &src[src_start..src_start + band.len()];
+        for (dst, &linear) in band.iter_mut().zip(src_band.iter()) {
+            let clamped = if linear.is_finite() {
+                linear.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let index = (clamped * scale + 0.5) as usize;
+            *dst = lut[index.min(SRGB_LUT_STEPS)];
+        }
+    });
     output
 }
 
@@ -292,11 +460,14 @@ mod tests {
                 texture: 15.0,
                 clarity: 20.0,
                 dehaze: 10.0,
+                ..NormalizationState::default()
             },
             color: ColorGradingState {
                 vibrance: 15.0,
                 saturation: 10.0,
+                ..ColorGradingState::default()
             },
+            ..AdjustmentState::default()
         };
 
         let first = render_preview_into(
@@ -321,10 +492,61 @@ mod tests {
     }
 
     #[test]
-    fn neutral_color_grading_stage_is_noop() {
+    fn neutral_color_grading_and_effects_stages_are_noops() {
         let mut working = LinearRgbImage::new(2, 1, vec![0.2, 0.4, 0.6, 0.7, 0.3, 0.1]).unwrap();
         let before = working.data.clone();
-        apply_color_grading_stage(&mut working, &ColorGradingState::default());
+        let neutral_curves = CurvesState::default();
+        apply_color_grading_stage(&mut working, &ColorGradingState::default(), None, &neutral_curves);
+        apply_effects_stage(&mut working, &EffectsState::default());
         assert_eq!(working.data, before);
+    }
+
+    #[test]
+    fn preset_thumb_pipeline_downscales_reuses_scratch_and_applies_preset() {
+        let mut data = Vec::with_capacity(720 * 360 * 3);
+        for _ in 0..(720 * 360) {
+            data.extend_from_slice(&[0.6, 0.3, 0.15]);
+        }
+        let post_step1 = LinearRgbImage::new(720, 360, data).unwrap();
+        let base = build_preset_thumb_base(
+            &post_step1,
+            [1.0, 1.0, 1.0],
+            &ColorMatrix::IDENTITY,
+            &NormalizationState::default(),
+        );
+        assert_eq!(base.width, PRESET_THUMB_MAX_EDGE);
+        assert_eq!(base.height, 180);
+
+        let mut scratch = Vec::new();
+        let neutral_rgb = render_preset_thumb_into(
+            &base,
+            &mut scratch,
+            &ColorGradingState::default(),
+            &EffectsState::default(),
+            None,
+        );
+        let cap_after_first = scratch.capacity();
+
+        let bw_preset = AppliedPreset {
+            id: "test:bw".to_string(),
+            name: "B&W".to_string(),
+            color: ColorGradingState {
+                saturation: -100.0,
+                ..ColorGradingState::default()
+            },
+            effects: EffectsState::default(),
+        };
+        let bw_rgb = render_preset_thumb_into(
+            &base,
+            &mut scratch,
+            &ColorGradingState::default(),
+            &EffectsState::default(),
+            Some(&bw_preset),
+        );
+        assert_eq!(scratch.capacity(), cap_after_first);
+        assert_eq!(bw_rgb.len(), base.width * base.height * 3);
+        // Neutral is chromatic (R > B), while B&W preset turns R == G == B.
+        assert!(neutral_rgb[0] > neutral_rgb[2]);
+        assert!((bw_rgb[0] as i16 - bw_rgb[2] as i16).abs() <= 1);
     }
 }

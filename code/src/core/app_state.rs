@@ -10,9 +10,29 @@ use std::time::Duration;
 
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader::LoadedContent;
-use crate::core::sidecar::AdjustmentState;
-use crate::core::worker::{RenderMode, WorkerHandle, WorkerRequest, WorkerResponse};
+use crate::core::sidecar::{AdjustmentState, TechnicalState};
+use crate::core::worker::{
+    PresetThumbJob, RenderMode, WorkerHandle, WorkerRequest, WorkerResponse,
+};
 use crate::pipeline::Histogram;
+
+/// Result of a Step 2 White Balance Pipette sample computed on the worker
+/// thread directly from the post-Step-1 camera-linear buffer.
+#[derive(Debug, Clone)]
+pub struct WbSample {
+    pub path: PathBuf,
+    pub multipliers: [f32; 3],
+    pub sampled_rgb: [f32; 3],
+}
+
+/// One rendered Step 3 Preset gallery thumbnail delivered off the UI thread.
+#[derive(Debug, Clone)]
+pub struct PresetThumbReady {
+    pub path: PathBuf,
+    pub preset_id: Option<String>,
+    pub preview_rgb: Vec<u8>,
+    pub preview_size: [usize; 2],
+}
 
 /// What the status bar shows.
 #[derive(Debug, Clone)]
@@ -103,6 +123,16 @@ pub struct AppState {
     lens_db: Option<Arc<LensDatabase>>,
     /// Id of the most recent request sent; stale responses carry older ids.
     generation: u64,
+    /// Separate generation counter for WB pipette sampling requests.
+    wb_sample_generation: u64,
+    /// Latest completed WB pipette sample waiting to be consumed by `ui::app`.
+    pending_wb_sample: Option<WbSample>,
+    /// Generation counter for Step 3 Preset preview gallery thumbnails.
+    preset_thumb_generation: u64,
+    /// Number of preset thumbnails still expected for `preset_thumb_generation`.
+    preset_thumbs_remaining: usize,
+    /// Completed preset gallery thumbnails waiting to be uploaded to egui textures.
+    pending_preset_thumbs: Vec<PresetThumbReady>,
     /// Bumped whenever `current` or its preview bytes change; the UI compares
     /// this with its last texture upload to avoid redundant uploads.
     content_generation: u64,
@@ -126,6 +156,11 @@ impl AppState {
                 startup_error: None,
                 lens_db: None,
                 generation: 0,
+                wb_sample_generation: 0,
+                pending_wb_sample: None,
+                preset_thumb_generation: 0,
+                preset_thumbs_remaining: 0,
+                pending_preset_thumbs: Vec::new(),
                 content_generation: 0,
                 status: LoadStatus::Idle,
                 rendering: false,
@@ -137,6 +172,11 @@ impl AppState {
                 startup_error: Some(format!("failed to start the decode worker: {error}")),
                 lens_db: None,
                 generation: 0,
+                wb_sample_generation: 0,
+                pending_wb_sample: None,
+                preset_thumb_generation: 0,
+                preset_thumbs_remaining: 0,
+                pending_preset_thumbs: Vec::new(),
                 content_generation: 0,
                 status: LoadStatus::Idle,
                 rendering: false,
@@ -268,6 +308,85 @@ impl AppState {
         }
     }
 
+    /// Requests a camera-linear 5×5 WB pipette sample from the worker's
+    /// `post_step1` buffer at normalized viewport coordinates `(norm_x, norm_y)`.
+    pub fn sample_white_balance(
+        &mut self,
+        path: PathBuf,
+        norm_x: f32,
+        norm_y: f32,
+        technical: TechnicalState,
+    ) {
+        self.wb_sample_generation = self.wb_sample_generation.wrapping_add(1);
+        let generation = self.wb_sample_generation;
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send_request(WorkerRequest::SampleWhiteBalance {
+                generation,
+                path,
+                norm_x,
+                norm_y,
+                technical,
+            });
+        }
+    }
+
+    /// Consumes the latest completed WB pipette sample, if any.
+    pub fn take_wb_sample(&mut self) -> Option<WbSample> {
+        self.pending_wb_sample.take()
+    }
+
+    /// Requests streaming `<=220 px` gallery thumbnails for the Step 3 Presets
+    /// dialog from the worker's cached `post_step1` buffer.
+    pub fn request_preset_thumbs(
+        &mut self,
+        path: PathBuf,
+        base_adjustments: AdjustmentState,
+        jobs: Vec<PresetThumbJob>,
+    ) {
+        self.preset_thumb_generation = self.preset_thumb_generation.wrapping_add(1);
+        self.pending_preset_thumbs.clear();
+        let count = jobs.len();
+        self.preset_thumbs_remaining = count;
+        if count == 0 {
+            return;
+        }
+        let generation = self.preset_thumb_generation;
+        if let Some(worker) = self.worker.as_ref() {
+            if worker
+                .send_request(WorkerRequest::RenderPresetThumbs {
+                    generation,
+                    path,
+                    base_adjustments: Box::new(base_adjustments),
+                    jobs,
+                })
+                .is_err()
+            {
+                self.preset_thumbs_remaining = 0;
+            }
+        } else {
+            self.preset_thumbs_remaining = 0;
+        }
+    }
+
+    /// Cancels any in-flight preset gallery thumbnail jobs and drops pending results.
+    pub fn cancel_preset_thumbs(&mut self) {
+        self.preset_thumb_generation = self.preset_thumb_generation.wrapping_add(1);
+        self.preset_thumbs_remaining = 0;
+        self.pending_preset_thumbs.clear();
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send_request(WorkerRequest::CancelPresetThumbs);
+        }
+    }
+
+    /// Drains completed preset gallery thumbnails ready for one-time texture upload.
+    pub fn drain_preset_thumbs(&mut self) -> Vec<PresetThumbReady> {
+        std::mem::take(&mut self.pending_preset_thumbs)
+    }
+
+    pub fn has_preset_thumbs_in_flight(&self) -> bool {
+        self.preset_thumbs_remaining > 0
+    }
+
     /// Drains worker responses without blocking.
     pub fn poll_worker(&mut self) -> PollOutcome {
         let Some(worker) = self.worker.as_ref() else {
@@ -279,6 +398,33 @@ impl AppState {
             match response {
                 WorkerResponse::LensDbReady(db) => {
                     self.lens_db = Some(db);
+                }
+                WorkerResponse::WhiteBalanceSampled {
+                    generation,
+                    path,
+                    multipliers,
+                    sampled_rgb,
+                } if generation == self.wb_sample_generation => {
+                    self.pending_wb_sample = Some(WbSample {
+                        path,
+                        multipliers,
+                        sampled_rgb,
+                    });
+                }
+                WorkerResponse::PresetThumbReady {
+                    generation,
+                    path,
+                    preset_id,
+                    preview_rgb,
+                    preview_size,
+                } if generation == self.preset_thumb_generation => {
+                    self.preset_thumbs_remaining = self.preset_thumbs_remaining.saturating_sub(1);
+                    self.pending_preset_thumbs.push(PresetThumbReady {
+                        path,
+                        preset_id,
+                        preview_rgb,
+                        preview_size,
+                    });
                 }
                 WorkerResponse::Loaded {
                     generation,

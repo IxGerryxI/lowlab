@@ -31,7 +31,7 @@ impl<'a> MaskView<'a> {
         self.width == width && self.height == height
     }
 
-    pub fn weights(&self) -> &'a [f32] {
+    pub fn weights(self) -> &'a [f32] {
         self.weights
     }
 }

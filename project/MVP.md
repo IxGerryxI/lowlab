@@ -23,11 +23,11 @@ The user selects one or more folders (or imports files from mounted drives), bro
 - Develop tab includes a slim horizontal **5-step workflow chevron bar** above the viewport (`Technical Corrections → Exposure & WB → Color Grading → Masks → Effects`), a top-right RGB + Luminance histogram (computed off the UI thread), visual gradient slider tracks (Exposure, Temperature, Tint), and a bottom horizontal scrollable folder filmstrip for single-click image switching.
 
 ### 3. Adjustments — organized across the 5-step workflow
-- **Step 1 (Technical):** Linked Exposure aid (shared with Step 2 for spotting dust/blemishes), plus upcoming Crop & Straighten, pure-Rust lens corrections, and dust/blemish removal.
-- **Step 2 (Exposure & WB):** White Balance (Temperature & Tint), Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze.
-- **Step 3 (Color Grading):** Presets dialog button (top of sidebar), Vibrance, Saturation, plus upcoming HSL/Color Mixer, Split Toning, and Curves.
+- **Step 1 (Technical):** Linked Exposure aid (shared with Step 2 for spotting dust/blemishes), pure-Rust Lensfun XML lens corrections, Crop & Straighten, and sensor dust/blemish removal.
+- **Step 2 (Exposure & WB):** White Balance (Temperature, Tint, camera-linear 5×5 WB Pipette, plus collapsible Full-Spectrum & Profile controls: Camera Default vs Raw Sensor Identity matrix, Standard/Wide WB range, direct R/G/B gains), Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze.
+- **Step 3 (Color Grading):** Presets dialog button (top of sidebar), Vibrance, Saturation, Channel Mixer (with 1-click `R ↔ B` / `R ↔ G` / `G ↔ B` swaps), 8-band HSL / Color Mixer, 3-way Split Toning (with 2D tint wheel), and Master + R/G/B monotone cubic Tone Curves.
 - **Step 4 (Masks):** Upcoming local gradient/brush/luminance masks.
-- **Step 5 (Effects):** Upcoming Sharpening & Masking, Grain, Vignette.
+- **Step 5 (Effects):** Sharpening & Edge Masking, deterministic Film Grain, and Creative Vignette.
 
 ### 4. Presets
 - Opened via a **Presets** button at the top of Step 3's sidebar (modal preset dialog).

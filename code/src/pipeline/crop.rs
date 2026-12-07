@@ -9,6 +9,7 @@
 use crate::core::sidecar::{CropState, MIN_CROP_SPAN};
 use crate::pipeline::image::LinearRgbImage;
 use crate::pipeline::lens::sample_bicubic_rgb;
+use crate::pipeline::parallel::for_each_row_band_mut;
 
 /// Returns `(width, height)` after applying `quarter_turns` (clockwise 90° steps).
 pub fn oriented_dimensions(width: usize, height: usize, quarter_turns: u8) -> (usize, usize) {
@@ -278,43 +279,43 @@ pub fn apply_crop_and_straighten(
     let ori_max_x = (wo - 1) as f32;
     let ori_max_y = (ho - 1) as f32;
 
-    for oy in 0..out_h {
-        let dy = (origin_y + (oy as f32 + 0.5) * step_y - 0.5) - cy_o;
-        let dst_row = oy * out_w * 3;
-        for ox in 0..out_w {
-            let dx = (origin_x + (ox as f32 + 0.5) * step_x - 0.5) - cx_o;
+    for_each_row_band_mut(&mut data, out_h, out_w * 3, |start_row, band| {
+        let row_stride = out_w * 3;
+        for (local_y, row_rgb) in band.chunks_exact_mut(row_stride).enumerate() {
+            let oy = start_row + local_y;
+            let dy = (origin_y + (oy as f32 + 0.5) * step_y - 0.5) - cy_o;
+            let row_pixels = row_rgb.as_chunks_mut::<3>().0;
+            for (ox, pixel) in row_pixels.iter_mut().enumerate() {
+                let dx = (origin_x + (ox as f32 + 0.5) * step_x - 0.5) - cx_o;
 
-            // Inverse clockwise rotation in pixel space.
-            let ux = cx_o + dx * cos_t + dy * sin_t;
-            let uy = cy_o - dx * sin_t + dy * cos_t;
+                // Inverse clockwise rotation in pixel space.
+                let ux = cx_o + dx * cos_t + dy * sin_t;
+                let uy = cy_o - dx * sin_t + dy * cos_t;
 
-            if ux < -0.5 || ux > ori_max_x + 0.5 || uy < -0.5 || uy > ori_max_y + 0.5 {
-                continue;
+                if ux < -0.5 || ux > ori_max_x + 0.5 || uy < -0.5 || uy > ori_max_y + 0.5 {
+                    continue;
+                }
+
+                let nx_o = if ori_max_x > 0.0 { ux / ori_max_x } else { 0.0 };
+                let ny_o = if ori_max_y > 0.0 { uy / ori_max_y } else { 0.0 };
+                let (nx_s, ny_s) = undo_orientation_norm(
+                    nx_o,
+                    ny_o,
+                    crop.quarter_turns,
+                    crop.flip_horizontal,
+                    crop.flip_vertical,
+                );
+                let sx = (nx_s * src_max_x).clamp(0.0, src_max_x);
+                let sy = (ny_s * src_max_y).clamp(0.0, src_max_y);
+
+                *pixel = if high_quality {
+                    sample_bicubic_rgb(source, sx, sy)
+                } else {
+                    sample_bilinear_rgb(source, sx, sy)
+                };
             }
-
-            let nx_o = if ori_max_x > 0.0 { ux / ori_max_x } else { 0.0 };
-            let ny_o = if ori_max_y > 0.0 { uy / ori_max_y } else { 0.0 };
-            let (nx_s, ny_s) = undo_orientation_norm(
-                nx_o,
-                ny_o,
-                crop.quarter_turns,
-                crop.flip_horizontal,
-                crop.flip_vertical,
-            );
-            let sx = (nx_s * src_max_x).clamp(0.0, src_max_x);
-            let sy = (ny_s * src_max_y).clamp(0.0, src_max_y);
-
-            let rgb = if high_quality {
-                sample_bicubic_rgb(source, sx, sy)
-            } else {
-                sample_bilinear_rgb(source, sx, sy)
-            };
-            let dst = dst_row + ox * 3;
-            data[dst] = rgb[0];
-            data[dst + 1] = rgb[1];
-            data[dst + 2] = rgb[2];
         }
-    }
+    });
 
     Some(LinearRgbImage {
         width: out_w,

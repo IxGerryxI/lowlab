@@ -17,11 +17,15 @@
 //!        are active, so dust/straighten edits skip lens bicubic warp)
 //!     3. `post_step1` (cached post-Step-1 camera-linear RGB keyed by
 //!        `Step1CacheKey`, so Step 2–5 slider drags skip Step 1 completely)
-//!     4. `scratch` (reused `Vec<f32>` buffer across Steps 2–5 renders)
+//!     4. `post_step2` (cached post-Step-2 working-linear RGB keyed by
+//!        `(Step1CacheKey, NormalizationState)`, reusing its `Vec<f32>` buffer
+//!        in place so Step 3/5 drags and Preset switches skip Steps 1 & 2)
+//!     5. `scratch` (reused `Vec<f32>` buffer across Steps 3–5 renders)
 //! - Latest-wins: when requests pile up while the worker is busy, superseded
 //!   requests are dropped (and same-path `RenderAdjustments` fold directly
 //!   into a pending `OpenFile`) before work is spent on them.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -30,9 +34,18 @@ use std::time::{Duration, Instant};
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader::{self, LoadedContent, RawMetadata};
 use crate::core::sidecar::{
-    AdjustmentState, BlemishSpot, LensCorrectionState, TechnicalState,
+    AdjustmentState, AppliedPreset, BlemishSpot, ColorGradingState, EffectsState,
+    LensCorrectionState, NormalizationState, TechnicalState,
 };
 use crate::pipeline::{self, Histogram, LinearRgbImage};
+
+/// One preset entry to render in the Step 3 Preset preview gallery.
+/// `preset_id == None` represents the `"None (No Preset)"` neutral baseline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresetThumbJob {
+    pub preset_id: Option<String>,
+    pub preset: Option<AppliedPreset>,
+}
 
 /// Controls whether Step 1 slices to the crop rectangle (`Final`) or renders
 /// the full oriented + straightened canvas for 60 FPS interactive crop editing
@@ -56,6 +69,26 @@ pub enum WorkerRequest {
         adjustment_state: AdjustmentState,
         mode: RenderMode,
     },
+    /// Samples a 5×5 camera-linear patch from `post_step1` for the WB Pipette.
+    SampleWhiteBalance {
+        generation: u64,
+        path: PathBuf,
+        norm_x: f32,
+        norm_y: f32,
+        technical: TechnicalState,
+    },
+    /// Renders Step 3 Preset gallery thumbnails (`<=220 px`) from a shared
+    /// post-Step-2 base, streaming one thumbnail per idle loop turn so urgent
+    /// main-viewport renders preempt immediately.
+    RenderPresetThumbs {
+        generation: u64,
+        path: PathBuf,
+        base_adjustments: Box<AdjustmentState>,
+        jobs: Vec<PresetThumbJob>,
+    },
+    /// Aborts any remaining preset gallery thumbnail jobs and drops the shared
+    /// thumbnail base buffer immediately.
+    CancelPresetThumbs,
     ReloadLensDb {
         extra_dir: Option<PathBuf>,
     },
@@ -81,6 +114,19 @@ pub enum WorkerResponse {
         preview_size: [usize; 2],
         applied_lens_label: Option<String>,
         histogram: Box<Histogram>,
+    },
+    WhiteBalanceSampled {
+        generation: u64,
+        path: PathBuf,
+        multipliers: [f32; 3],
+        sampled_rgb: [f32; 3],
+    },
+    PresetThumbReady {
+        generation: u64,
+        path: PathBuf,
+        preset_id: Option<String>,
+        preview_rgb: Vec<u8>,
+        preview_size: [usize; 2],
     },
     Failed {
         generation: u64,
@@ -169,6 +215,18 @@ struct PostStep1Cache {
     applied_lens_label: Option<String>,
 }
 
+/// Canonical cache key for the full Step 2 output (`post_step2`).
+#[derive(Clone, Debug, PartialEq)]
+struct Step2CacheKey {
+    step1: Step1CacheKey,
+    normalization: NormalizationState,
+}
+
+struct PostStep2Cache {
+    key: Step2CacheKey,
+    image: LinearRgbImage,
+}
+
 /// Worker-private cache of the currently active RAW image.
 struct CachedRaw {
     path: PathBuf,
@@ -180,7 +238,10 @@ struct CachedRaw {
     post_lens: Option<PostLensCache>,
     /// Post-Step-1 cache so Step 2–5 slider drags skip all spatial work.
     post_step1: Option<PostStep1Cache>,
-    /// Reused across Steps 2–5 slider renders to avoid per-drag heap churn.
+    /// Post-Step-2 cache so Step 3/5 slider drags and Preset switches skip
+    /// Steps 1 & 2 completely; reuses its `Vec<f32>` buffer on Step 2 misses.
+    post_step2: Option<PostStep2Cache>,
+    /// Reused across Steps 3–5 slider renders to avoid per-drag heap churn.
     scratch: Vec<f32>,
 }
 
@@ -307,6 +368,62 @@ impl CachedRaw {
             None => (&self.preview_base, None),
         }
     }
+
+    /// Ensures `self.post_step2` matches `(technical, normalization, mode)`.
+    /// Reuses the previous `post_step2` `Vec<f32>` buffer on miss so Step 2
+    /// slider drags incur zero heap churn.
+    fn ensure_post_step2(
+        &mut self,
+        lens_db: &LensDatabase,
+        technical: &TechnicalState,
+        normalization: &NormalizationState,
+        mode: RenderMode,
+    ) {
+        self.ensure_post_step1(lens_db, technical, mode);
+        let step1_key = match self.post_step1.as_ref() {
+            Some(c) => c.key.clone(),
+            None => Step1CacheKey::from_technical(technical, mode),
+        };
+        let key = Step2CacheKey {
+            step1: step1_key,
+            normalization: normalization.clone(),
+        };
+        if self
+            .post_step2
+            .as_ref()
+            .is_some_and(|cached| cached.key == key)
+        {
+            return;
+        }
+
+        let mut reuse = self
+            .post_step2
+            .take()
+            .map(|c| c.image.data)
+            .unwrap_or_default();
+        let camera_wb = self.metadata.camera_wb;
+        let color_matrix = self.metadata.camera_to_srgb;
+        let (post_step1, _) = self.post_step1_image();
+        let image = pipeline::apply_normalization_into(
+            post_step1,
+            &mut reuse,
+            camera_wb,
+            &color_matrix,
+            normalization,
+        );
+        self.post_step2 = Some(PostStep2Cache { key, image });
+    }
+
+    fn post_step2_image(&self) -> (&LinearRgbImage, Option<String>) {
+        let label = self
+            .post_step1
+            .as_ref()
+            .and_then(|c| c.applied_lens_label.clone());
+        match self.post_step2.as_ref() {
+            Some(cache) => (&cache.image, label),
+            None => (&self.preview_base, label),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -322,6 +439,49 @@ enum PendingWork {
         adjustment_state: AdjustmentState,
         mode: RenderMode,
     },
+}
+
+#[derive(Debug, PartialEq)]
+struct PendingWbSample {
+    generation: u64,
+    path: PathBuf,
+    norm_x: f32,
+    norm_y: f32,
+    technical: TechnicalState,
+}
+
+#[derive(Debug, PartialEq)]
+struct PendingPresetThumbs {
+    generation: u64,
+    path: PathBuf,
+    base_adjustments: Box<AdjustmentState>,
+    jobs: Vec<PresetThumbJob>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PresetThumbCommand {
+    Start(PendingPresetThumbs),
+    Cancel,
+}
+
+/// Active cooperative thumbnail render queue kept private to the worker thread.
+/// Dropped immediately on completion, cancellation, or switching files.
+struct PresetThumbQueue {
+    generation: u64,
+    path: PathBuf,
+    post_step2: LinearRgbImage,
+    user_color: ColorGradingState,
+    user_effects: EffectsState,
+    scratch: Vec<f32>,
+    jobs: VecDeque<PresetThumbJob>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct DrainedBatch {
+    work: Option<PendingWork>,
+    reload_lens_db: Option<Option<PathBuf>>,
+    wb_sample: Option<PendingWbSample>,
+    preset_thumbs: Option<PresetThumbCommand>,
 }
 
 /// Handle owned by the UI side: request sender, response drain, and the
@@ -394,58 +554,52 @@ fn worker_loop(
     let _ = responses.send(WorkerResponse::LensDbReady(Arc::clone(&lens_db)));
 
     let mut cached_raw: Option<CachedRaw> = None;
+    let mut thumb_queue: Option<PresetThumbQueue> = None;
 
-    while let Ok(request) = requests.recv() {
-        let mut pending_reload: Option<Option<PathBuf>> = None;
-        let initial = match request {
-            WorkerRequest::Shutdown => return,
-            WorkerRequest::ReloadLensDb { extra_dir } => {
-                pending_reload = Some(extra_dir);
-                None
+    loop {
+        let mut initial_batch = DrainedBatch::default();
+        let first_request = if thumb_queue.is_some() {
+            match requests.try_recv() {
+                Ok(req) => Some(req),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => return,
             }
-            WorkerRequest::OpenFile {
-                generation,
-                path,
-                adjustment_state,
-            } => Some(PendingWork::Open {
-                generation,
-                path,
-                adjustment_state,
-            }),
-            WorkerRequest::RenderAdjustments {
-                generation,
-                path,
-                adjustment_state,
-                mode,
-            } => Some(PendingWork::Render {
-                generation,
-                path,
-                adjustment_state,
-                mode,
-            }),
+        } else {
+            match requests.recv() {
+                Ok(req) => Some(req),
+                Err(_) => return,
+            }
         };
+
+        if let Some(req) = first_request {
+            if !absorb_request(req, &mut initial_batch) {
+                return; // Shutdown
+            }
+        }
 
         // Latest-wins: absorb requests that queued up while busy; always apply
         // any queued Lensfun reload before executing the newest render/open.
-        let Some((work, reload)) = drain_to_latest(&requests, initial, pending_reload) else {
+        let Some(batch) = drain_to_latest(&requests, initial_batch) else {
             return; // Shutdown superseded the pending work
         };
 
-        if let Some(extra_dir) = reload {
+        if let Some(extra_dir) = batch.reload_lens_db {
             lens_db = Arc::new(LensDatabase::load_with_extra_dir(extra_dir.as_deref()));
             if let Some(raw) = cached_raw.as_mut() {
                 raw.post_lens = None;
                 raw.post_step1 = None;
+                raw.post_step2 = None;
             }
             let _ = responses.send(WorkerResponse::LensDbReady(Arc::clone(&lens_db)));
         }
 
-        match work {
+        match batch.work {
             Some(PendingWork::Open {
                 generation,
                 path,
                 adjustment_state,
             }) => {
+                thumb_queue = None;
                 process_open_file(
                     &lens_db,
                     &mut cached_raw,
@@ -473,69 +627,205 @@ fn worker_loop(
             }
             None => {}
         }
+
+        if let Some(sample) = batch.wb_sample {
+            process_sample_white_balance(&lens_db, &mut cached_raw, &responses, sample);
+        }
+
+        match batch.preset_thumbs {
+            Some(PresetThumbCommand::Cancel) => {
+                thumb_queue = None;
+            }
+            Some(PresetThumbCommand::Start(pending)) => {
+                thumb_queue = build_preset_thumb_queue(&lens_db, &mut cached_raw, pending);
+            }
+            None => {}
+        }
+
+        // Render at most one preset gallery thumbnail (~1 ms) per loop turn so
+        // urgent OpenFile / RenderAdjustments requests preempt immediately.
+        if let Some(queue) = thumb_queue.as_mut() {
+            if let Some(job) = queue.jobs.pop_front() {
+                let preview_size = [queue.post_step2.width, queue.post_step2.height];
+                let preview_rgb = pipeline::render_preset_thumb_into(
+                    &queue.post_step2,
+                    &mut queue.scratch,
+                    &queue.user_color,
+                    &queue.user_effects,
+                    job.preset.as_ref(),
+                );
+                let _ = responses.send(WorkerResponse::PresetThumbReady {
+                    generation: queue.generation,
+                    path: queue.path.clone(),
+                    preset_id: job.preset_id,
+                    preview_rgb,
+                    preview_size,
+                });
+            }
+            if queue.jobs.is_empty() {
+                thumb_queue = None;
+            }
+        }
     }
 }
 
-/// Consumes queued requests, keeping only the newest effective work item and
-/// any latest `ReloadLensDb` request. Returns `None` if a Shutdown request was
-/// among them.
-fn drain_to_latest(
-    requests: &mpsc::Receiver<WorkerRequest>,
-    mut pending: Option<PendingWork>,
-    mut pending_reload: Option<Option<PathBuf>>,
-) -> Option<(Option<PendingWork>, Option<Option<PathBuf>>)> {
-    while let Ok(next) = requests.try_recv() {
-        match next {
-            WorkerRequest::Shutdown => return None,
-            WorkerRequest::ReloadLensDb { extra_dir } => {
-                pending_reload = Some(extra_dir);
-            }
-            WorkerRequest::OpenFile {
+/// Folds a single `WorkerRequest` into `batch`. Returns `false` on `Shutdown`.
+fn absorb_request(request: WorkerRequest, batch: &mut DrainedBatch) -> bool {
+    match request {
+        WorkerRequest::Shutdown => return false,
+        WorkerRequest::ReloadLensDb { extra_dir } => {
+            batch.reload_lens_db = Some(extra_dir);
+        }
+        WorkerRequest::OpenFile {
+            generation,
+            path,
+            adjustment_state,
+        } => {
+            batch.work = Some(PendingWork::Open {
                 generation,
                 path,
                 adjustment_state,
-            } => {
-                pending = Some(PendingWork::Open {
-                    generation,
-                    path,
-                    adjustment_state,
-                });
+            });
+            batch.preset_thumbs = Some(PresetThumbCommand::Cancel);
+        }
+        WorkerRequest::RenderAdjustments {
+            generation,
+            path,
+            adjustment_state,
+            mode,
+        } => {
+            // If an OpenFile for the same path is still queued and this is
+            // a Final render, fold the newer adjustment state directly into
+            // it to avoid a second pass.
+            if mode == RenderMode::Final {
+                if let Some(PendingWork::Open {
+                    path: ref open_path,
+                    ..
+                }) = batch.work
+                {
+                    if *open_path == path {
+                        batch.work = Some(PendingWork::Open {
+                            generation,
+                            path,
+                            adjustment_state,
+                        });
+                        return true;
+                    }
+                }
             }
-            WorkerRequest::RenderAdjustments {
+            batch.work = Some(PendingWork::Render {
                 generation,
                 path,
                 adjustment_state,
                 mode,
-            } => {
-                // If an OpenFile for the same path is still queued and this is
-                // a Final render, fold the newer adjustment state directly into
-                // it to avoid a second pass.
-                if mode == RenderMode::Final {
-                    if let Some(PendingWork::Open {
-                        path: ref open_path,
-                        ..
-                    }) = pending
-                    {
-                        if *open_path == path {
-                            pending = Some(PendingWork::Open {
-                                generation,
-                                path,
-                                adjustment_state,
-                            });
-                            continue;
-                        }
-                    }
-                }
-                pending = Some(PendingWork::Render {
-                    generation,
-                    path,
-                    adjustment_state,
-                    mode,
-                });
-            }
+            });
+        }
+        WorkerRequest::SampleWhiteBalance {
+            generation,
+            path,
+            norm_x,
+            norm_y,
+            technical,
+        } => {
+            batch.wb_sample = Some(PendingWbSample {
+                generation,
+                path,
+                norm_x,
+                norm_y,
+                technical,
+            });
+        }
+        WorkerRequest::RenderPresetThumbs {
+            generation,
+            path,
+            base_adjustments,
+            jobs,
+        } => {
+            batch.preset_thumbs = Some(PresetThumbCommand::Start(PendingPresetThumbs {
+                generation,
+                path,
+                base_adjustments,
+                jobs,
+            }));
+        }
+        WorkerRequest::CancelPresetThumbs => {
+            batch.preset_thumbs = Some(PresetThumbCommand::Cancel);
         }
     }
-    Some((pending, pending_reload))
+    true
+}
+
+/// Consumes queued requests, keeping only the newest effective work item,
+/// newest `ReloadLensDb`, newest `SampleWhiteBalance`, and newest preset
+/// thumbnail command. Returns `None` if a `Shutdown` request was among them.
+fn drain_to_latest(
+    requests: &mpsc::Receiver<WorkerRequest>,
+    mut batch: DrainedBatch,
+) -> Option<DrainedBatch> {
+    while let Ok(next) = requests.try_recv() {
+        if !absorb_request(next, &mut batch) {
+            return None;
+        }
+    }
+    Some(batch)
+}
+
+fn build_preset_thumb_queue(
+    lens_db: &LensDatabase,
+    cached_raw: &mut Option<CachedRaw>,
+    pending: PendingPresetThumbs,
+) -> Option<PresetThumbQueue> {
+    if pending.jobs.is_empty() {
+        return None;
+    }
+    let cached = cached_raw
+        .as_mut()
+        .filter(|raw| raw.path == pending.path)?;
+    cached.ensure_post_step2(
+        lens_db,
+        &pending.base_adjustments.technical,
+        &pending.base_adjustments.normalization,
+        RenderMode::Final,
+    );
+    let (full_post_step2, _) = cached.post_step2_image();
+    let post_step2 =
+        pipeline::downscale_linear_to_max_edge(full_post_step2, pipeline::PRESET_THUMB_MAX_EDGE);
+    let scratch = Vec::with_capacity(post_step2.data.len());
+    Some(PresetThumbQueue {
+        generation: pending.generation,
+        path: pending.path,
+        post_step2,
+        user_color: pending.base_adjustments.color,
+        user_effects: pending.base_adjustments.effects,
+        scratch,
+        jobs: pending.jobs.into_iter().collect(),
+    })
+}
+
+fn process_sample_white_balance(
+    lens_db: &LensDatabase,
+    cached_raw: &mut Option<CachedRaw>,
+    responses: &mpsc::Sender<WorkerResponse>,
+    sample: PendingWbSample,
+) {
+    let Some(cached) = cached_raw
+        .as_mut()
+        .filter(|raw| raw.path == sample.path)
+    else {
+        return;
+    };
+    cached.ensure_post_step1(lens_db, &sample.technical, RenderMode::Final);
+    let (post_step1, _) = cached.post_step1_image();
+    if let Some((multipliers, sampled_rgb)) =
+        pipeline::sample_white_balance_from_linear(post_step1, sample.norm_x, sample.norm_y, 2)
+    {
+        let _ = responses.send(WorkerResponse::WhiteBalanceSampled {
+            generation: sample.generation,
+            path: sample.path,
+            multipliers,
+            sampled_rgb,
+        });
+    }
 }
 
 fn process_open_file(
@@ -568,6 +858,7 @@ fn process_open_file(
                 preview_base,
                 post_lens: None,
                 post_step1: None,
+                post_step2: None,
                 scratch,
             };
 
@@ -652,20 +943,17 @@ fn render_from_cached_raw(
     adjustment_state: &AdjustmentState,
     mode: RenderMode,
 ) -> (Vec<u8>, [usize; 2], Option<String>) {
-    let camera_wb = cached.metadata.camera_wb;
-    let color_matrix = cached.metadata.camera_to_srgb;
     let mut scratch = std::mem::take(&mut cached.scratch);
 
-    cached.ensure_post_step1(lens_db, &adjustment_state.technical, mode);
-    let (post_step1, applied_lens_label) = cached.post_step1_image();
-    let preview_size = [post_step1.width, post_step1.height];
-    let preview_rgb = pipeline::render_post_step1_into(
-        post_step1,
-        &mut scratch,
-        camera_wb,
-        &color_matrix,
-        adjustment_state,
+    cached.ensure_post_step2(
+        lens_db,
+        &adjustment_state.technical,
+        &adjustment_state.normalization,
+        mode,
     );
+    let (post_step2, applied_lens_label) = cached.post_step2_image();
+    let preview_size = [post_step2.width, post_step2.height];
+    let preview_rgb = pipeline::render_post_step2_into(post_step2, &mut scratch, adjustment_state);
 
     cached.scratch = scratch;
     (preview_rgb, preview_size, applied_lens_label)
@@ -675,9 +963,7 @@ fn render_from_cached_raw(
 mod tests {
     use super::*;
     use crate::core::loader::ImageMetadata;
-    use crate::core::sidecar::{
-        BlemishMode, ColorGradingState, CropAspectRatio, CropState, NormalizationState,
-    };
+    use crate::core::sidecar::{BlemishMode, CropAspectRatio, CropState};
     use crate::pipeline::ColorMatrix;
 
     fn spawn_or_panic() -> WorkerHandle {
@@ -797,17 +1083,23 @@ mod tests {
             mode: RenderMode::Final,
         })
         .unwrap();
-        let folded = drain_to_latest(&rx, Some(initial), None);
+        let folded = drain_to_latest(
+            &rx,
+            DrainedBatch {
+                work: Some(initial),
+                ..DrainedBatch::default()
+            },
+        );
         assert_eq!(
             folded,
-            Some((
-                Some(PendingWork::Open {
+            Some(DrainedBatch {
+                work: Some(PendingWork::Open {
                     generation: 2,
                     path: path.clone(),
                     adjustment_state: edited.clone(),
                 }),
-                None,
-            ))
+                ..DrainedBatch::default()
+            })
         );
 
         // Rapid burst of RenderAdjustments collapses to only the newest one.
@@ -840,6 +1132,7 @@ mod tests {
                 saturation: 30.0,
                 ..ColorGradingState::default()
             },
+            ..AdjustmentState::default()
         };
         tx.send(WorkerRequest::RenderAdjustments {
             generation: 5,
@@ -849,16 +1142,22 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            drain_to_latest(&rx, Some(burst_start), None),
-            Some((
-                Some(PendingWork::Render {
+            drain_to_latest(
+                &rx,
+                DrainedBatch {
+                    work: Some(burst_start),
+                    ..DrainedBatch::default()
+                }
+            ),
+            Some(DrainedBatch {
+                work: Some(PendingWork::Render {
                     generation: 5,
                     path,
                     adjustment_state: final_adj,
                     mode: RenderMode::Final,
                 }),
-                None,
-            ))
+                ..DrainedBatch::default()
+            })
         );
     }
 
@@ -905,6 +1204,7 @@ mod tests {
             preview_base,
             post_lens: None,
             post_step1: None,
+            post_step2: None,
             scratch: Vec::new(),
         };
         let db = LensDatabase::default();
@@ -960,5 +1260,158 @@ mod tests {
         let (_, size_spot, _) = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
         assert_eq!(size_spot, [16, 10]);
         assert!(cached.post_step1.as_ref().unwrap().image.is_some());
+    }
+
+    #[test]
+    fn preset_thumb_queue_renders_jobs_and_cancels_cleanly() {
+        let preview_base = LinearRgbImage::new(40, 20, vec![0.4; 40 * 20 * 3]).unwrap();
+        let metadata = RawMetadata {
+            image: ImageMetadata::default(),
+            sensor_width: 40,
+            sensor_height: 20,
+            camera_wb: [1.0, 1.0, 1.0],
+            camera_to_srgb: ColorMatrix::IDENTITY,
+            iso_speed: 100,
+            shutter: 0.01,
+            aperture: 4.0,
+            focal_len: 35.0,
+            focal_len_35mm_equiv: None,
+            focus_distance: None,
+            gps: None,
+        };
+        let mut cached_opt = Some(CachedRaw {
+            path: PathBuf::from("shot.NEF"),
+            metadata,
+            preview_base,
+            post_lens: None,
+            post_step1: None,
+            post_step2: None,
+            scratch: Vec::new(),
+        });
+        let db = LensDatabase::default();
+        let jobs = vec![
+            PresetThumbJob {
+                preset_id: None,
+                preset: None,
+            },
+            PresetThumbJob {
+                preset_id: Some("builtin:classic-bw".to_string()),
+                preset: Some(AppliedPreset {
+                    id: "builtin:classic-bw".to_string(),
+                    name: "Classic B&W".to_string(),
+                    color: ColorGradingState {
+                        saturation: -100.0,
+                        ..ColorGradingState::default()
+                    },
+                    effects: EffectsState::default(),
+                }),
+            },
+        ];
+        let mut queue = build_preset_thumb_queue(
+            &db,
+            &mut cached_opt,
+            PendingPresetThumbs {
+                generation: 7,
+                path: PathBuf::from("shot.NEF"),
+                base_adjustments: Box::new(AdjustmentState::default()),
+                jobs,
+            },
+        )
+        .unwrap();
+        assert_eq!(queue.jobs.len(), 2);
+        let first = queue.jobs.pop_front().unwrap();
+        assert_eq!(first.preset_id, None);
+        let rgb = pipeline::render_preset_thumb_into(
+            &queue.post_step2,
+            &mut queue.scratch,
+            &queue.user_color,
+            &queue.user_effects,
+            first.preset.as_ref(),
+        );
+        assert_eq!(rgb.len(), 40 * 20 * 3);
+
+        // CancelPresetThumbs supersedes a queued RenderPresetThumbs batch.
+        let (tx, rx) = mpsc::channel();
+        tx.send(WorkerRequest::RenderPresetThumbs {
+            generation: 8,
+            path: PathBuf::from("shot.NEF"),
+            base_adjustments: Box::new(AdjustmentState::default()),
+            jobs: vec![PresetThumbJob {
+                preset_id: None,
+                preset: None,
+            }],
+        })
+        .unwrap();
+        tx.send(WorkerRequest::CancelPresetThumbs).unwrap();
+        let drained = drain_to_latest(&rx, DrainedBatch::default()).unwrap();
+        assert_eq!(drained.preset_thumbs, Some(PresetThumbCommand::Cancel));
+    }
+
+    #[test]
+    fn post_step2_cache_hits_on_step3_step5_and_preset_changes() {
+        let preview_base = LinearRgbImage::new(20, 10, vec![0.3; 20 * 10 * 3]).unwrap();
+        let metadata = RawMetadata {
+            image: ImageMetadata::default(),
+            sensor_width: 20,
+            sensor_height: 10,
+            camera_wb: [1.0, 1.0, 1.0],
+            camera_to_srgb: ColorMatrix::IDENTITY,
+            iso_speed: 100,
+            shutter: 0.01,
+            aperture: 4.0,
+            focal_len: 35.0,
+            focal_len_35mm_equiv: None,
+            focus_distance: None,
+            gps: None,
+        };
+        let mut cached = CachedRaw {
+            path: PathBuf::from("test.NEF"),
+            metadata,
+            preview_base,
+            post_lens: None,
+            post_step1: None,
+            post_step2: None,
+            scratch: Vec::new(),
+        };
+        let db = LensDatabase::default();
+
+        let mut adj = AdjustmentState::default();
+        adj.normalization.exposure_ev = 0.5;
+        let (rgb1, _, _) = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
+        let ptr_after_first = cached.post_step2.as_ref().unwrap().image.data.as_ptr();
+        let first_pixel_after_step2 = cached.post_step2.as_ref().unwrap().image.data[0];
+
+        // Changing Step 3, Step 5, and Preset MUST reuse the exact post_step2 buffer
+        // without recomputing Step 2.
+        adj.color.saturation = -80.0;
+        adj.effects.vignette.amount = -40.0;
+        adj.preset = Some(AppliedPreset {
+            id: "test:warm".to_string(),
+            name: "Warm".to_string(),
+            color: ColorGradingState {
+                vibrance: 25.0,
+                ..ColorGradingState::default()
+            },
+            effects: EffectsState::default(),
+        });
+        let (rgb2, _, _) = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
+        let ptr_after_step35 = cached.post_step2.as_ref().unwrap().image.data.as_ptr();
+        assert_eq!(ptr_after_first, ptr_after_step35);
+        assert_eq!(
+            cached.post_step2.as_ref().unwrap().image.data[0],
+            first_pixel_after_step2
+        );
+        assert_ne!(rgb1, rgb2);
+
+        // Changing Step 2 exposure MUST recompute post_step2 (while reusing the Vec capacity).
+        let cap_before = cached.post_step2.as_ref().unwrap().image.data.capacity();
+        adj.normalization.exposure_ev = 1.5;
+        let _ = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
+        let updated_pixel = cached.post_step2.as_ref().unwrap().image.data[0];
+        assert!(updated_pixel > first_pixel_after_step2 * 1.5);
+        assert_eq!(
+            cached.post_step2.as_ref().unwrap().image.data.capacity(),
+            cap_before
+        );
     }
 }

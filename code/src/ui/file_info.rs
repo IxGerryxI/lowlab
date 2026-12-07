@@ -58,6 +58,22 @@ impl FileInfo {
     }
 }
 
+const SECTION_CONTENT_INDENT: i8 = 10;
+
+fn indented_grid(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: SECTION_CONTENT_INDENT,
+            right: 0,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
 /// Renders the metadata sections, or a placeholder when nothing is
 /// selected. `camera` is `Some` only when the decoded RAW is the selected
 /// file.
@@ -73,31 +89,33 @@ pub fn show(
     };
 
     ui.label(egui::RichText::new("File").small().strong());
-    egui::Grid::new("file-info")
-        .num_columns(2)
-        .striped(true)
-        .min_col_width(72.0)
-        .show(ui, |ui| {
-            info_row(ui, "Name", &info.name);
-            info_row(ui, "Folder", &info.folder);
-            info_row(ui, "Type", &info.kind);
-            info_row(ui, "Size", &format_size(info.size_bytes));
-            info_row(
-                ui,
-                "Modified",
-                &info
-                    .modified
-                    .map_or_else(|| "unknown".to_string(), format_system_time),
-            );
-            info_row(
-                ui,
-                "Created",
-                &info
-                    .created
-                    .map_or_else(|| "unknown".to_string(), format_system_time),
-            );
-            info_row(ui, "Read-only", if info.readonly { "yes" } else { "no" });
-        });
+    indented_grid(ui, |ui| {
+        egui::Grid::new("file-info")
+            .num_columns(2)
+            .striped(true)
+            .min_col_width(72.0)
+            .show(ui, |ui| {
+                info_row(ui, "Name", &info.name);
+                info_row(ui, "Folder", &info.folder);
+                info_row(ui, "Type", &info.kind);
+                info_row(ui, "Size", &format_size(info.size_bytes));
+                info_row(
+                    ui,
+                    "Modified",
+                    &info
+                        .modified
+                        .map_or_else(|| "unknown".to_string(), format_system_time),
+                );
+                info_row(
+                    ui,
+                    "Created",
+                    &info
+                        .created
+                        .map_or_else(|| "unknown".to_string(), format_system_time),
+                );
+                info_row(ui, "Read-only", if info.readonly { "yes" } else { "no" });
+            });
+    });
 
     let Some(metadata) = image else {
         return;
@@ -105,57 +123,61 @@ pub fn show(
 
     ui.add_space(8.0);
     ui.label(egui::RichText::new("Camera").small().strong());
-    egui::Grid::new("camera-info")
-        .num_columns(2)
-        .striped(true)
-        .min_col_width(72.0)
-        .show(ui, |ui| {
-            info_row(
-                ui,
-                "Camera",
-                &join_nonempty(&metadata.make, &metadata.model),
-            );
-            info_row(
-                ui,
-                "Lens",
-                &join_nonempty(&metadata.lens_make, &metadata.lens_name),
-            );
-            info_row(
-                ui,
-                "Captured",
-                metadata.captured_at.as_deref().unwrap_or("—"),
-            );
-            if let Some(raw) = raw {
+    indented_grid(ui, |ui| {
+        egui::Grid::new("camera-info")
+            .num_columns(2)
+            .striped(true)
+            .min_col_width(72.0)
+            .show(ui, |ui| {
                 info_row(
                     ui,
-                    "Focal length",
-                    &format_focal_length(raw.focal_len, raw.focal_len_35mm_equiv),
+                    "Camera",
+                    &join_nonempty(&metadata.make, &metadata.model),
                 );
-                info_row(ui, "Aperture", &format_aperture(raw.aperture));
-                info_row(ui, "Shutter", &format_shutter(raw.shutter));
-                let iso = if raw.iso_speed > 0 {
-                    raw.iso_speed.to_string()
-                } else {
-                    "—".to_string()
-                };
-                info_row(ui, "ISO", &iso);
-            }
-        });
+                info_row(
+                    ui,
+                    "Lens",
+                    &join_nonempty(&metadata.lens_make, &metadata.lens_name),
+                );
+                info_row(
+                    ui,
+                    "Captured",
+                    metadata.captured_at.as_deref().unwrap_or("—"),
+                );
+                if let Some(raw) = raw {
+                    info_row(
+                        ui,
+                        "Focal length",
+                        &format_focal_length(raw.focal_len, raw.focal_len_35mm_equiv),
+                    );
+                    info_row(ui, "Aperture", &format_aperture(raw.aperture));
+                    info_row(ui, "Shutter", &format_shutter(raw.shutter));
+                    let iso = if raw.iso_speed > 0 {
+                        raw.iso_speed.to_string()
+                    } else {
+                        "—".to_string()
+                    };
+                    info_row(ui, "ISO", &iso);
+                }
+            });
+    });
 
     // A GPS section only for files with actual coordinates — LibRaw can
     // report "parsed" GPS with all-zero values (no fix).
     if let Some(gps) = raw.and_then(|raw| raw.gps).filter(has_coordinates) {
         ui.add_space(8.0);
         ui.label(egui::RichText::new("GPS").small().strong());
-        egui::Grid::new("gps-info")
-            .num_columns(2)
-            .striped(true)
-            .min_col_width(72.0)
-            .show(ui, |ui| {
-                info_row(ui, "Latitude", &format_coordinate(gps.latitude, 'N', 'S'));
-                info_row(ui, "Longitude", &format_coordinate(gps.longitude, 'E', 'W'));
-                info_row(ui, "Altitude", &format_altitude(gps.altitude));
-            });
+        indented_grid(ui, |ui| {
+            egui::Grid::new("gps-info")
+                .num_columns(2)
+                .striped(true)
+                .min_col_width(72.0)
+                .show(ui, |ui| {
+                    info_row(ui, "Latitude", &format_coordinate(gps.latitude, 'N', 'S'));
+                    info_row(ui, "Longitude", &format_coordinate(gps.longitude, 'E', 'W'));
+                    info_row(ui, "Altitude", &format_altitude(gps.altitude));
+                });
+        });
     }
 }
 

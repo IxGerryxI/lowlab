@@ -84,30 +84,44 @@ impl DevelopStep {
 
     pub const fn is_enabled(self) -> bool {
         match self {
-            Self::Technical | Self::ExposureWb | Self::ColorGrading => true,
-            Self::Masks | Self::Effects => false,
+            Self::Technical | Self::ExposureWb | Self::ColorGrading | Self::Effects => true,
+            Self::Masks => false,
         }
     }
 
     pub const fn tooltip(self) -> &'static str {
         match self {
             Self::Technical => "Lens Corrections, Crop & Straighten, and Sensor Dust Removal",
-            Self::ExposureWb => "Global Exposure, White Balance, Tone Mapping & Presence",
-            Self::ColorGrading => "Global & Selective Color Adjustments (The Grade)",
+            Self::ExposureWb => "Global Exposure, White Balance, Full-Spectrum Profile & Presence",
+            Self::ColorGrading => "Presets, Channel Mixer, HSL, Split Toning & Tone Curves",
             Self::Masks => "Coming soon — Local Adjustments (Gradients & Masks)",
-            Self::Effects => "Coming soon — Output Effects (Sharpening, Grain, Vignette)",
+            Self::Effects => "Sharpening & Masking, Film Grain, and Creative Vignette",
         }
     }
 
-    /// True when the step itself owns non-neutral parameters.
+    /// True when the step itself owns non-neutral parameters (including frozen
+    /// preset contributions for Steps 3 and 5).
     /// Step 1's linked Exposure aid belongs to Step 2 (`normalization`), so
     /// Step 1 tracks `adjustments.technical` exclusively.
     pub fn has_edits(self, adjustments: &AdjustmentState) -> bool {
         match self {
             Self::Technical => !adjustments.technical.is_neutral(),
             Self::ExposureWb => !adjustments.normalization.is_neutral(),
-            Self::ColorGrading => !adjustments.color.is_neutral(),
-            Self::Masks | Self::Effects => false,
+            Self::ColorGrading => {
+                !adjustments.color.is_neutral()
+                    || adjustments
+                        .preset
+                        .as_ref()
+                        .is_some_and(|p| !p.color.is_neutral())
+            }
+            Self::Masks => false,
+            Self::Effects => {
+                !adjustments.effects.is_neutral()
+                    || adjustments
+                        .preset
+                        .as_ref()
+                        .is_some_and(|p| !p.effects.is_neutral())
+            }
         }
     }
 
@@ -355,7 +369,7 @@ mod tests {
         assert!(DevelopStep::ExposureWb.is_enabled());
         assert!(DevelopStep::ColorGrading.is_enabled());
         assert!(!DevelopStep::Masks.is_enabled());
-        assert!(!DevelopStep::Effects.is_enabled());
+        assert!(DevelopStep::Effects.is_enabled());
 
         assert_eq!(DevelopStep::Technical.prev_enabled(), None);
         assert_eq!(
@@ -374,7 +388,15 @@ mod tests {
             DevelopStep::ColorGrading.prev_enabled(),
             Some(DevelopStep::ExposureWb)
         );
-        assert_eq!(DevelopStep::ColorGrading.next_enabled(), None);
+        assert_eq!(
+            DevelopStep::ColorGrading.next_enabled(),
+            Some(DevelopStep::Effects)
+        );
+        assert_eq!(
+            DevelopStep::Effects.prev_enabled(),
+            Some(DevelopStep::ColorGrading)
+        );
+        assert_eq!(DevelopStep::Effects.next_enabled(), None);
     }
 
     #[test]

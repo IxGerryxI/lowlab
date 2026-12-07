@@ -7,6 +7,8 @@ pub mod import;
 pub mod lens_db;
 pub mod loader;
 pub mod pipeline_bridge;
+pub mod preset_worker;
+pub mod presets;
 pub mod settings;
 pub mod sidecar;
 pub mod sidecar_worker;
@@ -14,4 +16,4 @@ pub mod thumb_worker;
 mod worker;
 
 pub use app_state::{AppState, LoadStatus, PollOutcome};
-pub use worker::RenderMode;
+pub use worker::{PresetThumbJob, RenderMode};

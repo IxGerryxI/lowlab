@@ -4,6 +4,7 @@
 mod app;
 mod crop_overlay;
 mod cull_dialog;
+mod curve_widget;
 mod develop;
 mod file_info;
 mod filmstrip;
@@ -14,11 +15,13 @@ mod icons;
 mod import_dialog;
 mod library;
 mod mounts;
+mod preset_dialog;
 mod settings;
 mod sidebar;
 mod sidecar_controls;
 mod spot_overlay;
 mod viewport;
+mod wb_overlay;
 mod workflow_bar;
 
 pub use app::LowLabApp;

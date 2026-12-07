@@ -27,6 +27,40 @@ pub const DEFAULT_SPOT_FEATHER: f32 = 0.35;
 pub const DEFAULT_SPOT_OPACITY: f32 = 1.0;
 pub const MAX_BLEMISH_SPOTS: usize = 512;
 
+pub const WB_MUL_MIN: f32 = 0.01;
+pub const WB_MUL_MAX: f32 = 64.0;
+pub const MIXER_MIN: f32 = -200.0;
+pub const MIXER_MAX: f32 = 200.0;
+pub const TONE_HUE_MIN: f32 = 0.0;
+pub const TONE_HUE_MAX: f32 = 360.0;
+pub const TONE_SAT_MIN: f32 = 0.0;
+pub const TONE_SAT_MAX: f32 = 100.0;
+pub const MAX_CURVE_POINTS: usize = 16;
+
+pub const SHARP_AMOUNT_MIN: f32 = 0.0;
+pub const SHARP_AMOUNT_MAX: f32 = 150.0;
+pub const SHARP_RADIUS_MIN: f32 = 0.5;
+pub const SHARP_RADIUS_MAX: f32 = 3.0;
+pub const DEFAULT_SHARP_RADIUS: f32 = 1.0;
+pub const SHARP_MASKING_MIN: f32 = 0.0;
+pub const SHARP_MASKING_MAX: f32 = 100.0;
+
+pub const GRAIN_AMOUNT_MIN: f32 = 0.0;
+pub const GRAIN_AMOUNT_MAX: f32 = 100.0;
+pub const GRAIN_SIZE_MIN: f32 = 0.0;
+pub const GRAIN_SIZE_MAX: f32 = 100.0;
+pub const DEFAULT_GRAIN_SIZE: f32 = 25.0;
+pub const GRAIN_ROUGHNESS_MIN: f32 = 0.0;
+pub const GRAIN_ROUGHNESS_MAX: f32 = 100.0;
+pub const DEFAULT_GRAIN_ROUGHNESS: f32 = 50.0;
+
+pub const VIGNETTE_MIDPOINT_MIN: f32 = 0.0;
+pub const VIGNETTE_MIDPOINT_MAX: f32 = 100.0;
+pub const DEFAULT_VIGNETTE_MIDPOINT: f32 = 50.0;
+pub const VIGNETTE_FEATHER_MIN: f32 = 0.0;
+pub const VIGNETTE_FEATHER_MAX: f32 = 100.0;
+pub const DEFAULT_VIGNETTE_FEATHER: f32 = 50.0;
+
 fn default_true() -> bool {
     true
 }
@@ -402,6 +436,53 @@ impl TechnicalState {
     }
 }
 
+/// Camera->working color-matrix profile selected in Step 2.
+/// `RawSensorIdentity` bypasses LibRaw's standard IR-cut `rgb_cam` matrix so
+/// full-spectrum / infrared / UV shots do not clip or twist channels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorProfile {
+    #[default]
+    CameraDefault,
+    RawSensorIdentity,
+}
+
+impl ColorProfile {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CameraDefault => "Camera Default",
+            Self::RawSensorIdentity => "Raw Sensor (Full-Spectrum)",
+        }
+    }
+}
+
+fn is_default_color_profile(profile: &ColorProfile) -> bool {
+    *profile == ColorProfile::CameraDefault
+}
+
+/// Span of Step 2's relative Temperature & Tint sliders.
+/// `Wide` expands the multiplier shift for strong full-spectrum / IR / UV casts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WbRange {
+    #[default]
+    Standard,
+    Wide,
+}
+
+impl WbRange {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Wide => "Wide",
+        }
+    }
+}
+
+fn is_default_wb_range(range: &WbRange) -> bool {
+    *range == WbRange::Standard
+}
+
 /// Step 2 — Global Exposure, White Balance & Presence normalization.
 /// Never overwritten by Presets (Presets own Steps 3 & 5 only).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -410,6 +491,15 @@ pub struct NormalizationState {
     pub exposure_ev: f32,
     pub wb_temperature: f32,
     pub wb_tint: f32,
+    /// Optional custom camera-linear WB channel multipliers (`[R, G, B]`), set
+    /// by the WB Pipette or direct full-spectrum channel gain controls. When
+    /// `None`, uses the camera's as-shot `cam_mul`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wb_custom_mul: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "is_default_wb_range")]
+    pub wb_range: WbRange,
+    #[serde(default, skip_serializing_if = "is_default_color_profile")]
+    pub color_profile: ColorProfile,
     pub contrast: f32,
     pub highlights: f32,
     pub shadows: f32,
@@ -429,6 +519,11 @@ impl NormalizationState {
         validate_range("exposure_ev", self.exposure_ev, EXPOSURE_MIN, EXPOSURE_MAX)?;
         validate_range("wb_temperature", self.wb_temperature, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("wb_tint", self.wb_tint, SLIDER_MIN, SLIDER_MAX)?;
+        if let Some(mul) = self.wb_custom_mul {
+            validate_range("wb_custom_mul[0]", mul[0], WB_MUL_MIN, WB_MUL_MAX)?;
+            validate_range("wb_custom_mul[1]", mul[1], WB_MUL_MIN, WB_MUL_MAX)?;
+            validate_range("wb_custom_mul[2]", mul[2], WB_MUL_MIN, WB_MUL_MAX)?;
+        }
         validate_range("contrast", self.contrast, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("highlights", self.highlights, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("shadows", self.shadows, SLIDER_MIN, SLIDER_MAX)?;
@@ -441,6 +536,373 @@ impl NormalizationState {
     }
 }
 
+/// Step 3a — Additive 3×3 Channel Mixer offsets from identity (`-200..=200`,
+/// neutral `0.0`). Storing offsets from identity lets `R ↔ B Swap` and B&W
+/// channel mixes compose cleanly under `effective = identity + preset + user`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelMixerState {
+    /// Offsets `[ΔR, ΔG, ΔB]` added to `[100, 0, 0]` for output Red.
+    #[serde(skip_serializing_if = "is_zero_triple")]
+    pub red: [f32; 3],
+    /// Offsets `[ΔR, ΔG, ΔB]` added to `[0, 100, 0]` for output Green.
+    #[serde(skip_serializing_if = "is_zero_triple")]
+    pub green: [f32; 3],
+    /// Offsets `[ΔR, ΔG, ΔB]` added to `[0, 0, 100]` for output Blue.
+    #[serde(skip_serializing_if = "is_zero_triple")]
+    pub blue: [f32; 3],
+}
+
+fn is_zero_triple(v: &[f32; 3]) -> bool {
+    v[0] == 0.0 && v[1] == 0.0 && v[2] == 0.0
+}
+
+impl ChannelMixerState {
+    pub fn rb_swap() -> Self {
+        Self {
+            red: [-100.0, 0.0, 100.0],
+            green: [0.0, 0.0, 0.0],
+            blue: [100.0, 0.0, -100.0],
+        }
+    }
+
+    pub fn rg_swap() -> Self {
+        Self {
+            red: [-100.0, 100.0, 0.0],
+            green: [100.0, -100.0, 0.0],
+            blue: [0.0, 0.0, 0.0],
+        }
+    }
+
+    pub fn gb_swap() -> Self {
+        Self {
+            red: [0.0, 0.0, 0.0],
+            green: [0.0, -100.0, 100.0],
+            blue: [0.0, 100.0, -100.0],
+        }
+    }
+
+    /// Converts the additive offsets into a 3×3 row-major linear matrix.
+    pub fn to_matrix(&self) -> [[f32; 3]; 3] {
+        [
+            [
+                (100.0 + self.red[0]) / 100.0,
+                self.red[1] / 100.0,
+                self.red[2] / 100.0,
+            ],
+            [
+                self.green[0] / 100.0,
+                (100.0 + self.green[1]) / 100.0,
+                self.green[2] / 100.0,
+            ],
+            [
+                self.blue[0] / 100.0,
+                self.blue[1] / 100.0,
+                (100.0 + self.blue[2]) / 100.0,
+            ],
+        ]
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        is_zero_triple(&self.red) && is_zero_triple(&self.green) && is_zero_triple(&self.blue)
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        for (row_name, row) in [
+            ("channel_mixer.red", self.red),
+            ("channel_mixer.green", self.green),
+            ("channel_mixer.blue", self.blue),
+        ] {
+            for (idx, value) in row.iter().copied().enumerate() {
+                validate_range(&format!("{row_name}[{idx}]"), value, MIXER_MIN, MIXER_MAX)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Hue/Saturation/Luminance offsets (`-100..=100`, neutral `0.0`) for one HSL
+/// color band.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HslBand {
+    pub hue: f32,
+    pub saturation: f32,
+    pub luminance: f32,
+}
+
+impl HslBand {
+    pub fn is_neutral(&self) -> bool {
+        self.hue == 0.0 && self.saturation == 0.0 && self.luminance == 0.0
+    }
+
+    pub fn validate(&self, name: &str) -> Result<(), SidecarError> {
+        validate_range(&format!("hsl.{name}.hue"), self.hue, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range(
+            &format!("hsl.{name}.saturation"),
+            self.saturation,
+            SLIDER_MIN,
+            SLIDER_MAX,
+        )?;
+        validate_range(
+            &format!("hsl.{name}.luminance"),
+            self.luminance,
+            SLIDER_MIN,
+            SLIDER_MAX,
+        )?;
+        Ok(())
+    }
+}
+
+/// Step 3b — 8-band selective HSL / Color Mixer adjustments.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HslState {
+    #[serde(skip_serializing_if = "HslBand::is_neutral")]
+    pub red: HslBand,
+    #[serde(skip_serializing_if = "HslBand::is_neutral")]
+    pub orange: HslBand,
+    #[serde(skip_serializing_if = "HslBand::is_neutral")]
+    pub yellow: HslBand,
+    #[serde(skip_serializing_if = "HslBand::is_neutral")]
+    pub green: HslBand,
+    #[serde(skip_serializing_if = "HslBand::is_neutral")]
+    pub aqua: HslBand,
+    #[serde(skip_serializing_if = "HslBand::is_neutral")]
+    pub blue: HslBand,
+    #[serde(skip_serializing_if = "HslBand::is_neutral")]
+    pub purple: HslBand,
+    #[serde(skip_serializing_if = "HslBand::is_neutral")]
+    pub magenta: HslBand,
+}
+
+impl HslState {
+    pub const BAND_NAMES: [&'static str; 8] = [
+        "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta",
+    ];
+
+    pub fn bands(&self) -> [HslBand; 8] {
+        [
+            self.red,
+            self.orange,
+            self.yellow,
+            self.green,
+            self.aqua,
+            self.blue,
+            self.purple,
+            self.magenta,
+        ]
+    }
+
+    pub fn from_bands(bands: [HslBand; 8]) -> Self {
+        Self {
+            red: bands[0],
+            orange: bands[1],
+            yellow: bands[2],
+            green: bands[3],
+            aqua: bands[4],
+            blue: bands[5],
+            purple: bands[6],
+            magenta: bands[7],
+        }
+    }
+
+    pub fn band_mut(&mut self, index: usize) -> Option<&mut HslBand> {
+        match index {
+            0 => Some(&mut self.red),
+            1 => Some(&mut self.orange),
+            2 => Some(&mut self.yellow),
+            3 => Some(&mut self.green),
+            4 => Some(&mut self.aqua),
+            5 => Some(&mut self.blue),
+            6 => Some(&mut self.purple),
+            7 => Some(&mut self.magenta),
+            _ => None,
+        }
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        self.red.is_neutral()
+            && self.orange.is_neutral()
+            && self.yellow.is_neutral()
+            && self.green.is_neutral()
+            && self.aqua.is_neutral()
+            && self.blue.is_neutral()
+            && self.purple.is_neutral()
+            && self.magenta.is_neutral()
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        self.red.validate("red")?;
+        self.orange.validate("orange")?;
+        self.yellow.validate("yellow")?;
+        self.green.validate("green")?;
+        self.aqua.validate("aqua")?;
+        self.blue.validate("blue")?;
+        self.purple.validate("purple")?;
+        self.magenta.validate("magenta")?;
+        Ok(())
+    }
+}
+
+/// Hue (`0..=360°`) + Saturation (`0..=100`) tint for one Split Toning zone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToneTint {
+    pub hue: f32,
+    pub saturation: f32,
+}
+
+impl ToneTint {
+    pub fn is_neutral(&self) -> bool {
+        self.saturation == 0.0
+    }
+
+    pub fn validate(&self, name: &str) -> Result<(), SidecarError> {
+        validate_range(
+            &format!("split_toning.{name}.hue"),
+            self.hue,
+            TONE_HUE_MIN,
+            TONE_HUE_MAX,
+        )?;
+        validate_range(
+            &format!("split_toning.{name}.saturation"),
+            self.saturation,
+            TONE_SAT_MIN,
+            TONE_SAT_MAX,
+        )?;
+        Ok(())
+    }
+}
+
+/// Step 3d — 3-way Split Toning / Color Grading (Shadows, Midtones, Highlights).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitToningState {
+    #[serde(skip_serializing_if = "ToneTint::is_neutral")]
+    pub shadows: ToneTint,
+    #[serde(skip_serializing_if = "ToneTint::is_neutral")]
+    pub midtones: ToneTint,
+    #[serde(skip_serializing_if = "ToneTint::is_neutral")]
+    pub highlights: ToneTint,
+    pub balance: f32,
+}
+
+impl SplitToningState {
+    pub fn is_neutral(&self) -> bool {
+        self.shadows.is_neutral()
+            && self.midtones.is_neutral()
+            && self.highlights.is_neutral()
+            && self.balance == 0.0
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        self.shadows.validate("shadows")?;
+        self.midtones.validate("midtones")?;
+        self.highlights.validate("highlights")?;
+        validate_range("split_toning.balance", self.balance, SLIDER_MIN, SLIDER_MAX)?;
+        Ok(())
+    }
+}
+
+/// Control points for one monotone cubic spline tone curve in `[0.0, 1.0]`.
+/// An empty vector or `[(0.0, 0.0), (1.0, 1.0)]` represents the exact identity.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToneCurve {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<[f32; 2]>,
+}
+
+impl ToneCurve {
+    pub fn identity() -> Self {
+        Self { points: Vec::new() }
+    }
+
+    /// Returns control points, defaulting to `[(0, 0), (1, 1)]` when empty.
+    pub fn effective_points(&self) -> Vec<[f32; 2]> {
+        if self.points.len() < 2 {
+            vec![[0.0, 0.0], [1.0, 1.0]]
+        } else {
+            self.points.clone()
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        if self.points.is_empty() {
+            return true;
+        }
+        self.points.len() == 2
+            && (self.points[0][0] - 0.0).abs() <= 1e-5
+            && (self.points[0][1] - 0.0).abs() <= 1e-5
+            && (self.points[1][0] - 1.0).abs() <= 1e-5
+            && (self.points[1][1] - 1.0).abs() <= 1e-5
+    }
+
+    pub fn normalize_if_identity(&mut self) {
+        if self.is_identity() {
+            self.points.clear();
+        }
+    }
+
+    pub fn validate(&self, name: &str) -> Result<(), SidecarError> {
+        if self.points.is_empty() {
+            return Ok(());
+        }
+        if self.points.len() < 2 || self.points.len() > MAX_CURVE_POINTS {
+            return Err(SidecarError::Invalid(format!(
+                "curves.{name} must have between 2 and {MAX_CURVE_POINTS} points"
+            )));
+        }
+        for (idx, pt) in self.points.iter().enumerate() {
+            validate_range(&format!("curves.{name}[{idx}].x"), pt[0], 0.0, 1.0)?;
+            validate_range(&format!("curves.{name}[{idx}].y"), pt[1], 0.0, 1.0)?;
+            if idx > 0 && pt[0] <= self.points[idx - 1][0] {
+                return Err(SidecarError::Invalid(format!(
+                    "curves.{name} x coordinates must be strictly increasing"
+                )));
+            }
+        }
+        if self.points[0][0] > 1e-4 || (self.points[self.points.len() - 1][0] - 1.0).abs() > 1e-4 {
+            return Err(SidecarError::Invalid(format!(
+                "curves.{name} endpoints must lie at x = 0.0 and x = 1.0"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Step 3e — Master (RGB/Luma) and per-channel R/G/B tone curves.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CurvesState {
+    #[serde(skip_serializing_if = "ToneCurve::is_identity")]
+    pub master: ToneCurve,
+    #[serde(skip_serializing_if = "ToneCurve::is_identity")]
+    pub red: ToneCurve,
+    #[serde(skip_serializing_if = "ToneCurve::is_identity")]
+    pub green: ToneCurve,
+    #[serde(skip_serializing_if = "ToneCurve::is_identity")]
+    pub blue: ToneCurve,
+}
+
+impl CurvesState {
+    pub fn is_neutral(&self) -> bool {
+        self.master.is_identity()
+            && self.red.is_identity()
+            && self.green.is_identity()
+            && self.blue.is_identity()
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        self.master.validate("master")?;
+        self.red.validate("red")?;
+        self.green.validate("green")?;
+        self.blue.validate("blue")?;
+        Ok(())
+    }
+}
+
 /// Step 3 — Global & Selective Color Adjustments ("The Grade").
 /// Part of the creative look owned by Presets (Steps 3 & 5).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -448,22 +910,267 @@ impl NormalizationState {
 pub struct ColorGradingState {
     pub vibrance: f32,
     pub saturation: f32,
+    #[serde(skip_serializing_if = "ChannelMixerState::is_neutral")]
+    pub channel_mixer: ChannelMixerState,
+    #[serde(skip_serializing_if = "HslState::is_neutral")]
+    pub hsl: HslState,
+    #[serde(skip_serializing_if = "SplitToningState::is_neutral")]
+    pub split_toning: SplitToningState,
+    #[serde(skip_serializing_if = "CurvesState::is_neutral")]
+    pub curves: CurvesState,
 }
 
 impl ColorGradingState {
     pub fn is_neutral(&self) -> bool {
-        *self == Self::default()
+        self.vibrance == 0.0
+            && self.saturation == 0.0
+            && self.channel_mixer.is_neutral()
+            && self.hsl.is_neutral()
+            && self.split_toning.is_neutral()
+            && self.curves.is_neutral()
     }
 
     pub fn validate(&self) -> Result<(), SidecarError> {
         validate_range("vibrance", self.vibrance, SLIDER_MIN, SLIDER_MAX)?;
         validate_range("saturation", self.saturation, SLIDER_MIN, SLIDER_MAX)?;
+        self.channel_mixer.validate()?;
+        self.hsl.validate()?;
+        self.split_toning.validate()?;
+        self.curves.validate()?;
+        Ok(())
+    }
+}
+
+fn default_sharp_radius() -> f32 {
+    DEFAULT_SHARP_RADIUS
+}
+
+fn default_grain_size() -> f32 {
+    DEFAULT_GRAIN_SIZE
+}
+
+fn default_grain_roughness() -> f32 {
+    DEFAULT_GRAIN_ROUGHNESS
+}
+
+fn default_vignette_midpoint() -> f32 {
+    DEFAULT_VIGNETTE_MIDPOINT
+}
+
+fn default_vignette_feather() -> f32 {
+    DEFAULT_VIGNETTE_FEATHER
+}
+
+/// Step 5a — Perceptual-luma unsharp mask with edge masking.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharpeningState {
+    pub amount: f32,
+    #[serde(default = "default_sharp_radius")]
+    pub radius: f32,
+    pub masking: f32,
+}
+
+impl Default for SharpeningState {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            radius: DEFAULT_SHARP_RADIUS,
+            masking: 0.0,
+        }
+    }
+}
+
+impl SharpeningState {
+    pub fn is_neutral(&self) -> bool {
+        self.amount == 0.0
+            && (self.radius - DEFAULT_SHARP_RADIUS).abs() <= f32::EPSILON
+            && self.masking == 0.0
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range(
+            "effects.sharpening.amount",
+            self.amount,
+            SHARP_AMOUNT_MIN,
+            SHARP_AMOUNT_MAX,
+        )?;
+        validate_range(
+            "effects.sharpening.radius",
+            self.radius,
+            SHARP_RADIUS_MIN,
+            SHARP_RADIUS_MAX,
+        )?;
+        validate_range(
+            "effects.sharpening.masking",
+            self.masking,
+            SHARP_MASKING_MIN,
+            SHARP_MASKING_MAX,
+        )?;
+        Ok(())
+    }
+}
+
+/// Step 5b — Deterministic, resolution-independent procedural film grain.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GrainState {
+    pub amount: f32,
+    #[serde(default = "default_grain_size")]
+    pub size: f32,
+    #[serde(default = "default_grain_roughness")]
+    pub roughness: f32,
+}
+
+impl Default for GrainState {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            size: DEFAULT_GRAIN_SIZE,
+            roughness: DEFAULT_GRAIN_ROUGHNESS,
+        }
+    }
+}
+
+impl GrainState {
+    pub fn is_neutral(&self) -> bool {
+        self.amount == 0.0
+            && (self.size - DEFAULT_GRAIN_SIZE).abs() <= f32::EPSILON
+            && (self.roughness - DEFAULT_GRAIN_ROUGHNESS).abs() <= f32::EPSILON
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range(
+            "effects.grain.amount",
+            self.amount,
+            GRAIN_AMOUNT_MIN,
+            GRAIN_AMOUNT_MAX,
+        )?;
+        validate_range(
+            "effects.grain.size",
+            self.size,
+            GRAIN_SIZE_MIN,
+            GRAIN_SIZE_MAX,
+        )?;
+        validate_range(
+            "effects.grain.roughness",
+            self.roughness,
+            GRAIN_ROUGHNESS_MIN,
+            GRAIN_ROUGHNESS_MAX,
+        )?;
+        Ok(())
+    }
+}
+
+/// Step 5c — Post-crop creative vignette in working linear RGB.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VignetteState {
+    pub amount: f32,
+    #[serde(default = "default_vignette_midpoint")]
+    pub midpoint: f32,
+    pub roundness: f32,
+    #[serde(default = "default_vignette_feather")]
+    pub feather: f32,
+}
+
+impl Default for VignetteState {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            midpoint: DEFAULT_VIGNETTE_MIDPOINT,
+            roundness: 0.0,
+            feather: DEFAULT_VIGNETTE_FEATHER,
+        }
+    }
+}
+
+impl VignetteState {
+    pub fn is_neutral(&self) -> bool {
+        self.amount == 0.0
+            && (self.midpoint - DEFAULT_VIGNETTE_MIDPOINT).abs() <= f32::EPSILON
+            && self.roundness == 0.0
+            && (self.feather - DEFAULT_VIGNETTE_FEATHER).abs() <= f32::EPSILON
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range("effects.vignette.amount", self.amount, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range(
+            "effects.vignette.midpoint",
+            self.midpoint,
+            VIGNETTE_MIDPOINT_MIN,
+            VIGNETTE_MIDPOINT_MAX,
+        )?;
+        validate_range(
+            "effects.vignette.roundness",
+            self.roundness,
+            SLIDER_MIN,
+            SLIDER_MAX,
+        )?;
+        validate_range(
+            "effects.vignette.feather",
+            self.feather,
+            VIGNETTE_FEATHER_MIN,
+            VIGNETTE_FEATHER_MAX,
+        )?;
+        Ok(())
+    }
+}
+
+/// Step 5 — Output Effects (Sharpening, Grain, Vignette).
+/// Part of the creative look owned by Presets (Steps 3 & 5).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectsState {
+    #[serde(skip_serializing_if = "SharpeningState::is_neutral")]
+    pub sharpening: SharpeningState,
+    #[serde(skip_serializing_if = "GrainState::is_neutral")]
+    pub grain: GrainState,
+    #[serde(skip_serializing_if = "VignetteState::is_neutral")]
+    pub vignette: VignetteState,
+}
+
+impl EffectsState {
+    pub fn is_neutral(&self) -> bool {
+        self.sharpening.is_neutral() && self.grain.is_neutral() && self.vignette.is_neutral()
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        self.sharpening.validate()?;
+        self.grain.validate()?;
+        self.vignette.validate()?;
+        Ok(())
+    }
+}
+
+/// Frozen snapshot of an applied preset stored inside the sidecar so historical
+/// edits stay identical even if built-in or user preset files later change.
+/// Strictly scoped to Steps 3 & 5 (`color` + `effects`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppliedPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "ColorGradingState::is_neutral")]
+    pub color: ColorGradingState,
+    #[serde(default, skip_serializing_if = "EffectsState::is_neutral")]
+    pub effects: EffectsState,
+}
+
+impl AppliedPreset {
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if self.id.trim().is_empty() || self.name.trim().is_empty() {
+            return Err(SidecarError::Invalid(
+                "applied preset requires non-empty id and name".to_string(),
+            ));
+        }
+        self.color.validate()?;
+        self.effects.validate()?;
         Ok(())
     }
 }
 
 /// Composite per-edit parameters grouped by workflow step.
-/// Future steps (`masks`, `effects`) attach as sibling sub-tables.
+/// Future Step 4 (`masks`) attaches as a sibling sub-table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdjustmentState {
@@ -473,17 +1180,29 @@ pub struct AdjustmentState {
     pub normalization: NormalizationState,
     #[serde(skip_serializing_if = "ColorGradingState::is_neutral")]
     pub color: ColorGradingState,
+    #[serde(skip_serializing_if = "EffectsState::is_neutral")]
+    pub effects: EffectsState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<AppliedPreset>,
 }
 
 impl AdjustmentState {
     pub fn is_neutral(&self) -> bool {
-        self.technical.is_neutral() && self.normalization.is_neutral() && self.color.is_neutral()
+        self.technical.is_neutral()
+            && self.normalization.is_neutral()
+            && self.color.is_neutral()
+            && self.effects.is_neutral()
+            && self.preset.is_none()
     }
 
     pub fn validate(&self) -> Result<(), SidecarError> {
         self.technical.validate()?;
         self.normalization.validate()?;
         self.color.validate()?;
+        self.effects.validate()?;
+        if let Some(preset) = self.preset.as_ref() {
+            preset.validate()?;
+        }
         Ok(())
     }
 }
@@ -943,11 +1662,14 @@ mod tests {
                 texture: 18.0,
                 clarity: 24.0,
                 dehaze: -12.0,
+                ..NormalizationState::default()
             },
             color: ColorGradingState {
                 vibrance: 35.0,
                 saturation: -15.0,
+                ..ColorGradingState::default()
             },
+            ..AdjustmentState::default()
         };
         assert!(!adjustments.is_neutral());
         sidecar.active_edit_mut().unwrap().adjustments = adjustments.clone();
@@ -1190,5 +1912,140 @@ mod tests {
 
         assert!(AdjustmentState::default().is_neutral());
         assert!(AdjustmentState::default().validate().is_ok());
+    }
+
+    #[test]
+    fn round_trips_phase3_color_effects_full_spectrum_and_frozen_preset() {
+        let neutral = ImageSidecar::new();
+        let neutral_toml = toml::to_string_pretty(&neutral).unwrap();
+        assert!(!neutral_toml.contains("effects"));
+        assert!(!neutral_toml.contains("preset"));
+        assert!(!neutral_toml.contains("wb_custom_mul"));
+        assert!(!neutral_toml.contains("color_profile"));
+
+        let directory = temp_dir();
+        let path = directory.join("phase3.NEF.lowlab");
+        let mut sidecar = ImageSidecar::new();
+        let adjustments = AdjustmentState {
+            technical: TechnicalState::default(),
+            normalization: NormalizationState {
+                wb_custom_mul: Some([0.35, 1.0, 2.4]),
+                wb_range: WbRange::Wide,
+                color_profile: ColorProfile::RawSensorIdentity,
+                ..NormalizationState::default()
+            },
+            color: ColorGradingState {
+                vibrance: 12.0,
+                saturation: -5.0,
+                channel_mixer: ChannelMixerState::rb_swap(),
+                hsl: HslState {
+                    red: HslBand {
+                        hue: 15.0,
+                        saturation: 20.0,
+                        luminance: -10.0,
+                    },
+                    blue: HslBand {
+                        hue: -12.0,
+                        saturation: 30.0,
+                        luminance: 8.0,
+                    },
+                    ..HslState::default()
+                },
+                split_toning: SplitToningState {
+                    shadows: ToneTint {
+                        hue: 215.0,
+                        saturation: 25.0,
+                    },
+                    midtones: ToneTint::default(),
+                    highlights: ToneTint {
+                        hue: 42.0,
+                        saturation: 18.0,
+                    },
+                    balance: -15.0,
+                },
+                curves: CurvesState {
+                    master: ToneCurve {
+                        points: vec![[0.0, 0.04], [0.25, 0.2], [0.75, 0.82], [1.0, 0.96]],
+                    },
+                    ..CurvesState::default()
+                },
+            },
+            effects: EffectsState {
+                sharpening: SharpeningState {
+                    amount: 55.0,
+                    radius: 1.2,
+                    masking: 35.0,
+                },
+                grain: GrainState {
+                    amount: 22.0,
+                    size: 40.0,
+                    roughness: 60.0,
+                },
+                vignette: VignetteState {
+                    amount: -30.0,
+                    midpoint: 45.0,
+                    roundness: 15.0,
+                    feather: 65.0,
+                },
+            },
+            preset: Some(AppliedPreset {
+                id: "builtin:warm-film".to_string(),
+                name: "Warm Film".to_string(),
+                color: ColorGradingState {
+                    vibrance: 10.0,
+                    ..ColorGradingState::default()
+                },
+                effects: EffectsState {
+                    grain: GrainState {
+                        amount: 15.0,
+                        ..GrainState::default()
+                    },
+                    ..EffectsState::default()
+                },
+            }),
+        };
+
+        assert!(!adjustments.is_neutral());
+        sidecar.active_edit_mut().unwrap().adjustments = adjustments.clone();
+        write_sidecar(&path, &sidecar).unwrap();
+
+        let (loaded, exists) = read_sidecar(&path).unwrap();
+        assert!(exists);
+        assert_eq!(loaded.active_edit().unwrap().adjustments, adjustments);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn rejects_invalid_phase3_and_wb_parameters() {
+        let mut bad_wb = AdjustmentState::default();
+        bad_wb.normalization.wb_custom_mul = Some([0.0, 1.0, 1.0]);
+        assert!(bad_wb.validate().is_err());
+
+        let mut bad_mixer = AdjustmentState::default();
+        bad_mixer.color.channel_mixer.red[0] = 250.0;
+        assert!(bad_mixer.validate().is_err());
+
+        let mut bad_curve_order = AdjustmentState::default();
+        bad_curve_order.color.curves.master.points = vec![[0.0, 0.0], [0.6, 0.5], [0.4, 0.6], [1.0, 1.0]];
+        assert!(bad_curve_order.validate().is_err());
+
+        let mut bad_curve_endpoints = AdjustmentState::default();
+        bad_curve_endpoints.color.curves.red.points = vec![[0.1, 0.1], [1.0, 1.0]];
+        assert!(bad_curve_endpoints.validate().is_err());
+
+        let mut bad_sharp = AdjustmentState::default();
+        bad_sharp.effects.sharpening.radius = 5.0;
+        assert!(bad_sharp.validate().is_err());
+
+        let bad_preset = AdjustmentState {
+            preset: Some(AppliedPreset {
+                id: "  ".to_string(),
+                name: "Broken".to_string(),
+                color: ColorGradingState::default(),
+                effects: EffectsState::default(),
+            }),
+            ..AdjustmentState::default()
+        };
+        assert!(bad_preset.validate().is_err());
     }
 }

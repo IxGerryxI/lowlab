@@ -12,12 +12,20 @@ use eframe::egui;
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader::RawMetadata;
 use crate::core::sidecar::{
-    AdjustmentState, BlemishMode, BlemishSpot, ColorGradingState, CropAspectRatio, CropState,
-    ImageSidecar, LensCorrectionState, NormalizationState, TechnicalState, CUSTOM_ASPECT_MAX,
-    CUSTOM_ASPECT_MIN, DEFAULT_SPOT_FEATHER, DEFAULT_SPOT_OPACITY, EXPOSURE_MAX, EXPOSURE_MIN,
-    SLIDER_MAX, SLIDER_MIN, SPOT_RADIUS_MAX, SPOT_RADIUS_MIN, STRAIGHTEN_MAX, STRAIGHTEN_MIN,
+    AdjustmentState, AppliedPreset, BlemishMode, BlemishSpot, ChannelMixerState, ColorGradingState,
+    ColorProfile, CropAspectRatio, CropState, EffectsState, HslState, ImageSidecar,
+    LensCorrectionState, NormalizationState, SplitToningState, TechnicalState, ToneTint, WbRange,
+    CUSTOM_ASPECT_MAX, CUSTOM_ASPECT_MIN, DEFAULT_GRAIN_ROUGHNESS, DEFAULT_GRAIN_SIZE,
+    DEFAULT_SHARP_RADIUS, DEFAULT_SPOT_FEATHER, DEFAULT_SPOT_OPACITY, DEFAULT_VIGNETTE_FEATHER,
+    DEFAULT_VIGNETTE_MIDPOINT, EXPOSURE_MAX, EXPOSURE_MIN, GRAIN_AMOUNT_MAX, GRAIN_AMOUNT_MIN,
+    GRAIN_ROUGHNESS_MAX, GRAIN_ROUGHNESS_MIN, GRAIN_SIZE_MAX, GRAIN_SIZE_MIN, MIXER_MAX, MIXER_MIN,
+    SHARP_AMOUNT_MAX, SHARP_AMOUNT_MIN, SHARP_MASKING_MAX, SHARP_MASKING_MIN, SHARP_RADIUS_MAX,
+    SHARP_RADIUS_MIN, SLIDER_MAX, SLIDER_MIN, SPOT_RADIUS_MAX, SPOT_RADIUS_MIN, STRAIGHTEN_MAX,
+    STRAIGHTEN_MIN, TONE_HUE_MAX, TONE_HUE_MIN, TONE_SAT_MAX, TONE_SAT_MIN, VIGNETTE_FEATHER_MAX,
+    VIGNETTE_FEATHER_MIN, VIGNETTE_MIDPOINT_MAX, VIGNETTE_MIDPOINT_MIN, WB_MUL_MAX, WB_MUL_MIN,
 };
 use crate::pipeline;
+use crate::ui::curve_widget::{self, CurveWidgetState};
 use crate::ui::icons::{self, Chevron, StepIcon};
 use crate::ui::workflow_bar::DevelopStep;
 
@@ -30,6 +38,9 @@ const GROUP_HEADER_SIZE: f32 = 13.5;
 const SLIDER_LABEL_SIZE: f32 = 13.5;
 const VALUE_FONT_SIZE: f32 = 13.0;
 const HEADER_ROW_MIN_HEIGHT: f32 = 24.0;
+/// Left indent applied to content beneath every section headline so the visual
+/// hierarchy is clear while keeping sliders flush with the right edge.
+const SECTION_CONTENT_INDENT: f32 = 10.0;
 
 const GRADIENT_TRACK_HEIGHT: f32 = 8.0;
 const GRADIENT_INTERACT_HEIGHT: f32 = 18.0;
@@ -88,7 +99,46 @@ impl Default for TechnicalUiState {
     }
 }
 
-/// Read-only context supplied by `ui::app` for Step 1 UI labels and bounds.
+/// Ephemeral UI-only state for Step 2 (WB Pipette & Full-Spectrum panel).
+#[derive(Clone, Debug, Default)]
+pub struct ExposureWbUiState {
+    pub wb_pipette_active: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MixerChannelTab {
+    #[default]
+    Red,
+    Green,
+    Blue,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HslTab {
+    #[default]
+    Hue,
+    Saturation,
+    Luminance,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitZoneTab {
+    #[default]
+    Shadows,
+    Midtones,
+    Highlights,
+}
+
+/// Ephemeral UI-only state for Step 3 (Color Grading tabs & curve widget).
+#[derive(Clone, Debug, Default)]
+pub struct ColorGradingUiState {
+    pub mixer_channel: MixerChannelTab,
+    pub hsl_tab: HslTab,
+    pub split_zone: SplitZoneTab,
+    pub curve_state: CurveWidgetState,
+}
+
+/// Read-only context supplied by `ui::app` for Step 1 & Step 2 UI labels and bounds.
 #[derive(Default)]
 pub struct TechnicalContext<'a> {
     pub lens_db: Option<&'a LensDatabase>,
@@ -105,6 +155,8 @@ pub struct DevelopUiResult {
     pub needs_render: bool,
     /// Active Step 1 tool mode changed (e.g. entering/exiting CropPreview).
     pub tool_changed: bool,
+    /// User clicked the Step 3 "Presets…" button to open the modal dialog.
+    pub open_presets_modal: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -116,6 +168,8 @@ pub fn show(
     loading: bool,
     error: Option<&str>,
     tech_ui: &mut TechnicalUiState,
+    wb_ui: &mut ExposureWbUiState,
+    color_ui: &mut ColorGradingUiState,
     tech_ctx: &TechnicalContext<'_>,
 ) -> DevelopUiResult {
     if !is_raw {
@@ -178,6 +232,7 @@ pub fn show(
     };
 
     let mut result = DevelopUiResult::default();
+    ui.spacing_mut().indent = SECTION_CONTENT_INDENT;
 
     ui.horizontal(|ui| {
         ui.set_min_height(HEADER_ROW_MIN_HEIGHT);
@@ -186,14 +241,14 @@ pub fn show(
                 .size(SECTION_HEADER_SIZE)
                 .strong(),
         );
-        if active_step.has_edits(adjustments) {
+        if has_user_edits_for_step(active_step, adjustments) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
                 if ui
                     .add(egui::Button::new(
                         egui::RichText::new("Reset step").size(12.0),
                     ))
-                    .on_hover_text("Reset this step's adjustments to neutral")
+                    .on_hover_text("Reset this step's user adjustments to neutral")
                     .clicked()
                 {
                     reset_step(active_step, adjustments);
@@ -220,16 +275,32 @@ pub fn show(
             result.tool_changed |= step_res.tool_changed;
         }
         DevelopStep::ExposureWb => {
-            let changed = show_normalization_step(ui, &mut adjustments.normalization);
+            let camera_wb = tech_ctx
+                .raw_metadata
+                .map(|m| m.camera_wb)
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let changed =
+                show_normalization_step(ui, &mut adjustments.normalization, camera_wb, wb_ui);
             result.changed |= changed;
             result.needs_render |= changed;
         }
         DevelopStep::ColorGrading => {
-            let changed = show_color_grading_step(ui, &mut adjustments.color);
+            let color_res = show_color_grading_step(
+                ui,
+                &mut adjustments.color,
+                &mut adjustments.preset,
+                color_ui,
+            );
+            result.changed |= color_res.changed;
+            result.needs_render |= color_res.changed;
+            result.open_presets_modal |= color_res.open_presets_modal;
+        }
+        DevelopStep::Effects => {
+            let changed = show_effects_step(ui, &mut adjustments.effects);
             result.changed |= changed;
             result.needs_render |= changed;
         }
-        DevelopStep::Masks | DevelopStep::Effects => {}
+        DevelopStep::Masks => {}
     }
 
     if !adjustments.is_neutral() {
@@ -396,12 +467,79 @@ fn darken_color(color: egui::Color32, delta: u8) -> egui::Color32 {
     )
 }
 
+/// Full-width primary highlighted action button (matches `highlight_step_button`
+/// styling for the Step 3 Presets entry point).
+fn highlight_action_button(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    label: &str,
+    tooltip: &str,
+) -> bool {
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+
+    let visuals = ui.visuals();
+    let (fill, stroke, text_color) = if response.is_pointer_button_down_on() {
+        (
+            darken_color(visuals.selection.bg_fill, 12),
+            egui::Stroke::new(1.25, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    } else if response.hovered() {
+        (
+            brighten_color(visuals.selection.bg_fill, 18),
+            egui::Stroke::new(1.25, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            visuals.selection.bg_fill,
+            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, fill);
+    painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+
+    let inner_clip = rect.shrink2(egui::vec2(8.0, 2.0));
+    let clipped = painter.with_clip_rect(inner_clip);
+    let galley = clipped.layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(13.0),
+        text_color,
+    );
+    let text_x = if galley.size().x <= inner_clip.width() {
+        rect.center().x - galley.size().x * 0.5
+    } else {
+        inner_clip.left()
+    };
+    let text_pos = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5);
+    clipped.galley(text_pos, galley, text_color);
+
+    response.clicked()
+}
+
+fn has_user_edits_for_step(step: DevelopStep, adjustments: &AdjustmentState) -> bool {
+    match step {
+        DevelopStep::Technical => !adjustments.technical.is_neutral(),
+        DevelopStep::ExposureWb => !adjustments.normalization.is_neutral(),
+        DevelopStep::ColorGrading => !adjustments.color.is_neutral(),
+        DevelopStep::Effects => !adjustments.effects.is_neutral(),
+        DevelopStep::Masks => false,
+    }
+}
+
 fn reset_step(step: DevelopStep, adjustments: &mut AdjustmentState) {
     match step {
         DevelopStep::Technical => adjustments.technical = TechnicalState::default(),
         DevelopStep::ExposureWb => adjustments.normalization = NormalizationState::default(),
         DevelopStep::ColorGrading => adjustments.color = ColorGradingState::default(),
-        DevelopStep::Masks | DevelopStep::Effects => {}
+        DevelopStep::Effects => adjustments.effects = EffectsState::default(),
+        DevelopStep::Masks => {}
     }
 }
 
@@ -461,6 +599,21 @@ fn show_technical_step(
     res
 }
 
+fn indented_section<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: SECTION_CONTENT_INDENT as i8,
+            right: 0,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
 fn show_lens_section(
     ui: &mut egui::Ui,
     lens: &mut LensCorrectionState,
@@ -477,12 +630,13 @@ fn show_lens_section(
     );
     ui.add_space(4.0);
 
-    if ui
-        .checkbox(&mut lens.enabled, "Enable Lensfun profile corrections")
-        .changed()
-    {
-        changed = true;
-    }
+    indented_section(ui, |ui| {
+        if ui
+            .checkbox(&mut lens.enabled, "Enable Lensfun profile corrections")
+            .changed()
+        {
+            changed = true;
+        }
 
     let resolved = tech_ctx.lens_db.zip(tech_ctx.raw_metadata).and_then(|(db, meta)| {
         db.resolve_for_shot(meta, lens.profile_override.as_ref())
@@ -642,6 +796,7 @@ fn show_lens_section(
             changed = true;
         }
     });
+    });
 
     changed
 }
@@ -684,6 +839,7 @@ fn show_crop_section(
     });
     ui.add_space(4.0);
 
+    indented_section(ui, |ui| {
     // Row 1: Crop icon, Ruler (horizon) icon, and Portrait/Landscape icon.
     let can_swap = crop.can_toggle_orientation();
     let is_portrait = crop.is_portrait_orientation();
@@ -867,6 +1023,7 @@ fn show_crop_section(
             res.needs_render = true;
         }
     });
+    });
 
     res
 }
@@ -906,6 +1063,7 @@ fn show_spot_section(
     });
     ui.add_space(4.0);
 
+    indented_section(ui, |ui| {
     ui.horizontal(|ui| {
         ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
         let label = if in_spot {
@@ -1085,6 +1243,7 @@ fn show_spot_section(
             }
         });
     }
+    });
 
     res
 }
@@ -1120,42 +1279,168 @@ fn straighten_slider(ui: &mut egui::Ui, value: &mut f32) -> (bool, bool) {
     (changed, dragging)
 }
 
-fn show_normalization_step(ui: &mut egui::Ui, normalization: &mut NormalizationState) -> bool {
+fn show_normalization_step(
+    ui: &mut egui::Ui,
+    normalization: &mut NormalizationState,
+    camera_wb: [f32; 3],
+    wb_ui: &mut ExposureWbUiState,
+) -> bool {
     let mut changed = false;
 
-    ui.label(
-        egui::RichText::new("White Balance")
-            .size(GROUP_HEADER_SIZE)
-            .weak()
-            .strong(),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("White Balance")
+                .size(GROUP_HEADER_SIZE)
+                .weak()
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let pipette_tooltip = if wb_ui.wb_pipette_active {
+                "Exit White Balance Pipette (Esc)"
+            } else {
+                "Pick White Balance from a neutral area in the image"
+            };
+            if icons::icon_toggle_button(
+                ui,
+                StepIcon::Pipette,
+                wb_ui.wb_pipette_active,
+                true,
+                pipette_tooltip,
+            )
+            .clicked()
+            {
+                wb_ui.wb_pipette_active = !wb_ui.wb_pipette_active;
+            }
+
+            if normalization.wb_custom_mul.is_some() {
+                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                if ui
+                    .button(egui::RichText::new("Custom ×").size(11.0))
+                    .on_hover_text("Reset custom WB multipliers back to As Shot")
+                    .clicked()
+                {
+                    normalization.wb_custom_mul = None;
+                    normalization.wb_temperature = 0.0;
+                    normalization.wb_tint = 0.0;
+                    changed = true;
+                }
+            }
+        });
+    });
     ui.add_space(3.0);
-    changed |= gradient_slider(
-        ui,
-        "Temperature",
-        &mut normalization.wb_temperature,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-        [
-            egui::Color32::from_rgb(0x3B, 0x82, 0xD6),
-            egui::Color32::from_rgb(0x7D, 0x80, 0x86),
-            egui::Color32::from_rgb(0xE2, 0x9B, 0x38),
-        ],
-    );
-    changed |= gradient_slider(
-        ui,
-        "Tint",
-        &mut normalization.wb_tint,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-        [
-            egui::Color32::from_rgb(0x3C, 0xA8, 0x5A),
-            egui::Color32::from_rgb(0x80, 0x7C, 0x84),
-            egui::Color32::from_rgb(0xC9, 0x4B, 0xB8),
-        ],
-    );
+    indented_section(ui, |ui| {
+        changed |= gradient_slider(
+            ui,
+            "Temperature",
+            &mut normalization.wb_temperature,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+            [
+                egui::Color32::from_rgb(0x3B, 0x82, 0xD6),
+                egui::Color32::from_rgb(0x7D, 0x80, 0x86),
+                egui::Color32::from_rgb(0xE2, 0x9B, 0x38),
+            ],
+        );
+        changed |= gradient_slider(
+            ui,
+            "Tint",
+            &mut normalization.wb_tint,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+            [
+                egui::Color32::from_rgb(0x3C, 0xA8, 0x5A),
+                egui::Color32::from_rgb(0x80, 0x7C, 0x84),
+                egui::Color32::from_rgb(0xC9, 0x4B, 0xB8),
+            ],
+        );
+
+        // Collapsible Full-Spectrum & Color Profile controls (cleanly tucked away
+        // for standard photography, highlighted when active).
+        let fs_active = normalization.color_profile != ColorProfile::CameraDefault
+            || normalization.wb_range != WbRange::Standard
+            || normalization.wb_custom_mul.is_some();
+        let fs_header = if fs_active {
+            "Full-Spectrum & Profile •"
+        } else {
+            "Full-Spectrum & Profile"
+        };
+        ui.add_space(2.0);
+        egui::CollapsingHeader::new(egui::RichText::new(fs_header).size(12.5).weak().strong())
+            .id_salt("step2-full-spectrum")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new("Color Profile").size(12.0).weak());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for profile in [ColorProfile::CameraDefault, ColorProfile::RawSensorIdentity] {
+                        if aspect_ratio_chip(
+                            ui,
+                            profile.label(),
+                            normalization.color_profile == profile,
+                        ) && normalization.color_profile != profile
+                        {
+                            normalization.color_profile = profile;
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("WB Slider Range").size(12.0).weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for range in [WbRange::Wide, WbRange::Standard] {
+                            if aspect_ratio_chip(ui, range.label(), normalization.wb_range == range)
+                                && normalization.wb_range != range
+                            {
+                                normalization.wb_range = range;
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Channel Multipliers (R / G / B)")
+                            .size(12.0)
+                            .weak(),
+                    );
+                    if normalization.wb_custom_mul.is_some() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
+                            if ui
+                                .button(egui::RichText::new("As Shot").size(11.0))
+                                .clicked()
+                            {
+                                normalization.wb_custom_mul = None;
+                                changed = true;
+                            }
+                        });
+                    }
+                });
+                ui.add_space(2.0);
+                let default_mul = pipeline::green_normalized_multipliers(camera_wb);
+                let mut mul = normalization.wb_custom_mul.unwrap_or(default_mul);
+                let mut mul_changed = false;
+                mul_changed |= wb_gain_slider(ui, "Red Gain", &mut mul[0], default_mul[0]);
+                mul_changed |= wb_gain_slider(ui, "Green Gain", &mut mul[1], default_mul[1]);
+                mul_changed |= wb_gain_slider(ui, "Blue Gain", &mut mul[2], default_mul[2]);
+                if mul_changed {
+                    normalization.wb_custom_mul = Some([
+                        mul[0].clamp(WB_MUL_MIN, WB_MUL_MAX),
+                        mul[1].clamp(WB_MUL_MIN, WB_MUL_MAX),
+                        mul[2].clamp(WB_MUL_MIN, WB_MUL_MAX),
+                    ]);
+                    changed = true;
+                }
+            });
+    });
 
     ui.add_space(8.0);
     ui.label(
@@ -1165,55 +1450,57 @@ fn show_normalization_step(ui: &mut egui::Ui, normalization: &mut NormalizationS
             .strong(),
     );
     ui.add_space(3.0);
-    changed |= gradient_slider(
-        ui,
-        "Exposure",
-        &mut normalization.exposure_ev,
-        EXPOSURE_MIN..=EXPOSURE_MAX,
-        0.05,
-        SliderFormat::ExposureEv,
-        EXPOSURE_GRADIENT_STOPS,
-    );
-    changed |= adjustment_slider(
-        ui,
-        "Contrast",
-        &mut normalization.contrast,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-    );
-    changed |= adjustment_slider(
-        ui,
-        "Highlights",
-        &mut normalization.highlights,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-    );
-    changed |= adjustment_slider(
-        ui,
-        "Shadows",
-        &mut normalization.shadows,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-    );
-    changed |= adjustment_slider(
-        ui,
-        "Whites",
-        &mut normalization.whites,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-    );
-    changed |= adjustment_slider(
-        ui,
-        "Blacks",
-        &mut normalization.blacks,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-    );
+    indented_section(ui, |ui| {
+        changed |= gradient_slider(
+            ui,
+            "Exposure",
+            &mut normalization.exposure_ev,
+            EXPOSURE_MIN..=EXPOSURE_MAX,
+            0.05,
+            SliderFormat::ExposureEv,
+            EXPOSURE_GRADIENT_STOPS,
+        );
+        changed |= adjustment_slider(
+            ui,
+            "Contrast",
+            &mut normalization.contrast,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        changed |= adjustment_slider(
+            ui,
+            "Highlights",
+            &mut normalization.highlights,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        changed |= adjustment_slider(
+            ui,
+            "Shadows",
+            &mut normalization.shadows,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        changed |= adjustment_slider(
+            ui,
+            "Whites",
+            &mut normalization.whites,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        changed |= adjustment_slider(
+            ui,
+            "Blacks",
+            &mut normalization.blacks,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+    });
 
     ui.add_space(8.0);
     ui.label(
@@ -1223,26 +1510,513 @@ fn show_normalization_step(ui: &mut egui::Ui, normalization: &mut NormalizationS
             .strong(),
     );
     ui.add_space(3.0);
+    indented_section(ui, |ui| {
+        changed |= adjustment_slider(
+            ui,
+            "Texture",
+            &mut normalization.texture,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        changed |= adjustment_slider(
+            ui,
+            "Clarity",
+            &mut normalization.clarity,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        changed |= adjustment_slider(
+            ui,
+            "Dehaze",
+            &mut normalization.dehaze,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+    });
+
+    changed
+}
+
+/// Logarithmic channel-multiplier slider (`0.05..=16.0`) for full-spectrum WB.
+fn wb_gain_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, default_val: f32) -> bool {
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        changed |= slider_header_with_default(
+            ui,
+            label,
+            value,
+            default_val,
+            0.05..=16.0,
+            0.01,
+            SliderFormat::Decimal2,
+            false,
+        );
+        ui.spacing_mut().slider_width = ui.available_width();
+        let slider = egui::Slider::new(value, 0.05..=16.0)
+            .logarithmic(true)
+            .clamping(egui::SliderClamping::Always)
+            .show_value(false);
+        if ui.add(slider).changed() {
+            *value = (*value * 100.0).round() / 100.0;
+            changed = true;
+        }
+    });
+    ui.add_space(2.0);
+    changed
+}
+
+#[derive(Default)]
+struct ColorStepResult {
+    changed: bool,
+    open_presets_modal: bool,
+}
+
+fn show_color_grading_step(
+    ui: &mut egui::Ui,
+    color: &mut ColorGradingState,
+    preset: &mut Option<AppliedPreset>,
+    color_ui: &mut ColorGradingUiState,
+) -> ColorStepResult {
+    let mut res = ColorStepResult::default();
+
+    // 1. Presets bar (full-width highlighted button opening Step 3 modal gallery).
+    ui.horizontal(|ui| {
+        let has_preset = preset.is_some();
+        let clear_w = if has_preset { 30.0 } else { 0.0 };
+        let gap = if has_preset { 6.0 } else { 0.0 };
+        ui.spacing_mut().item_spacing.x = gap;
+        let btn_w = (ui.available_width() - clear_w - gap).max(96.0);
+        let label = match preset.as_ref() {
+            Some(p) => format!("Preset: {}", p.name),
+            None => "Presets…".to_string(),
+        };
+        if highlight_action_button(
+            ui,
+            egui::vec2(btn_w, 30.0),
+            &label,
+            "Choose or save a Step 3 & 5 look preset (sliders stay neutral)",
+        ) {
+            res.open_presets_modal = true;
+        }
+
+        if has_preset {
+            ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+            if ui
+                .add_sized(
+                    egui::vec2(clear_w, 30.0),
+                    egui::Button::new(egui::RichText::new("×").size(14.0)),
+                )
+                .on_hover_text("Clear active preset (keeps user slider corrections)")
+                .clicked()
+            {
+                *preset = None;
+                res.changed = true;
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new("Color")
+            .size(GROUP_HEADER_SIZE)
+            .weak()
+            .strong(),
+    );
+    ui.add_space(3.0);
+    indented_section(ui, |ui| {
+        res.changed |= adjustment_slider(
+            ui,
+            "Vibrance",
+            &mut color.vibrance,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        res.changed |= adjustment_slider(
+            ui,
+            "Saturation",
+            &mut color.saturation,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+    });
+
+    // 2. Channel Mixer (with 1-click Full-Spectrum R↔B Swap).
+    ui.add_space(4.0);
+    let mixer_title = if color.channel_mixer.is_neutral() {
+        "Channel Mixer"
+    } else {
+        "Channel Mixer •"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(mixer_title).size(13.0).weak().strong())
+        .id_salt("step3-channel-mixer")
+        .default_open(false)
+        .show(ui, |ui| {
+            res.changed |= show_channel_mixer_section(ui, &mut color.channel_mixer, color_ui);
+        });
+
+    // 3. HSL / Color Mixer (8 hue bands × Hue / Saturation / Luminance).
+    ui.add_space(2.0);
+    let hsl_title = if color.hsl.is_neutral() {
+        "HSL / Color Mixer"
+    } else {
+        "HSL / Color Mixer •"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(hsl_title).size(13.0).weak().strong())
+        .id_salt("step3-hsl")
+        .default_open(false)
+        .show(ui, |ui| {
+            res.changed |= show_hsl_section(ui, &mut color.hsl, color_ui);
+        });
+
+    // 4. Split Toning / Color Grading (Shadows / Midtones / Highlights + Balance).
+    ui.add_space(2.0);
+    let split_title = if color.split_toning.is_neutral() {
+        "Split Toning"
+    } else {
+        "Split Toning •"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(split_title).size(13.0).weak().strong())
+        .id_salt("step3-split-toning")
+        .default_open(false)
+        .show(ui, |ui| {
+            res.changed |= show_split_toning_section(ui, &mut color.split_toning, color_ui);
+        });
+
+    // 5. RGB & Channel Tone Curves.
+    ui.add_space(2.0);
+    let curves_title = if color.curves.is_neutral() {
+        "Tone Curves"
+    } else {
+        "Tone Curves •"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(curves_title).size(13.0).weak().strong())
+        .id_salt("step3-curves")
+        .default_open(false)
+        .show(ui, |ui| {
+            let preset_curves = preset.as_ref().map(|p| &p.color.curves);
+            res.changed |= curve_widget::show(
+                ui,
+                &mut color.curves,
+                preset_curves,
+                &mut color_ui.curve_state,
+            );
+        });
+
+    res
+}
+
+fn show_channel_mixer_section(
+    ui: &mut egui::Ui,
+    mixer: &mut ChannelMixerState,
+    color_ui: &mut ColorGradingUiState,
+) -> bool {
+    let mut changed = false;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let is_rb = *mixer == ChannelMixerState::rb_swap();
+        if aspect_ratio_chip(ui, "R ↔ B Swap", is_rb) {
+            *mixer = if is_rb {
+                ChannelMixerState::default()
+            } else {
+                ChannelMixerState::rb_swap()
+            };
+            changed = true;
+        }
+        let is_rg = *mixer == ChannelMixerState::rg_swap();
+        if aspect_ratio_chip(ui, "R ↔ G", is_rg) {
+            *mixer = if is_rg {
+                ChannelMixerState::default()
+            } else {
+                ChannelMixerState::rg_swap()
+            };
+            changed = true;
+        }
+        let is_gb = *mixer == ChannelMixerState::gb_swap();
+        if aspect_ratio_chip(ui, "G ↔ B", is_gb) {
+            *mixer = if is_gb {
+                ChannelMixerState::default()
+            } else {
+                ChannelMixerState::gb_swap()
+            };
+            changed = true;
+        }
+        if !mixer.is_neutral() && aspect_ratio_chip(ui, "Reset", false) {
+            *mixer = ChannelMixerState::default();
+            changed = true;
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (tab, label) in [
+            (MixerChannelTab::Red, "Output R"),
+            (MixerChannelTab::Green, "Output G"),
+            (MixerChannelTab::Blue, "Output B"),
+        ] {
+            if aspect_ratio_chip(ui, label, color_ui.mixer_channel == tab) {
+                color_ui.mixer_channel = tab;
+            }
+        }
+    });
+    ui.add_space(4.0);
+
+    let row = match color_ui.mixer_channel {
+        MixerChannelTab::Red => &mut mixer.red,
+        MixerChannelTab::Green => &mut mixer.green,
+        MixerChannelTab::Blue => &mut mixer.blue,
+    };
     changed |= adjustment_slider(
         ui,
-        "Texture",
-        &mut normalization.texture,
-        SLIDER_MIN..=SLIDER_MAX,
+        "Red",
+        &mut row[0],
+        MIXER_MIN..=MIXER_MAX,
         1.0,
         SliderFormat::Integer,
     );
     changed |= adjustment_slider(
         ui,
-        "Clarity",
-        &mut normalization.clarity,
-        SLIDER_MIN..=SLIDER_MAX,
+        "Green",
+        &mut row[1],
+        MIXER_MIN..=MIXER_MAX,
         1.0,
         SliderFormat::Integer,
     );
     changed |= adjustment_slider(
         ui,
-        "Dehaze",
-        &mut normalization.dehaze,
+        "Blue",
+        &mut row[2],
+        MIXER_MIN..=MIXER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
+
+    changed
+}
+
+/// Hue anchor angles (degrees) matching `pipeline::grade::HSL_ANCHORS`.
+const HSL_BAND_ANCHORS: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0];
+
+const HSL_DOT_COLORS: [egui::Color32; 8] = [
+    egui::Color32::from_rgb(0xE0, 0x4A, 0x4A), // Red
+    egui::Color32::from_rgb(0xE8, 0x8A, 0x35), // Orange
+    egui::Color32::from_rgb(0xDF, 0xC8, 0x3A), // Yellow
+    egui::Color32::from_rgb(0x4E, 0xB8, 0x5A), // Green
+    egui::Color32::from_rgb(0x42, 0xB8, 0xC4), // Aqua
+    egui::Color32::from_rgb(0x4B, 0x84, 0xE6), // Blue
+    egui::Color32::from_rgb(0x96, 0x5C, 0xE0), // Purple
+    egui::Color32::from_rgb(0xD8, 0x52, 0xA8), // Magenta
+];
+
+/// Computes the 3-stop gradient `[left (-100), center (0), right (+100)]`
+/// visually representing an HSL slider for `band_index` and `tab`.
+fn hsl_gradient_stops(band_index: usize, tab: HslTab) -> [egui::Color32; 3] {
+    let hue = HSL_BAND_ANCHORS.get(band_index).copied().unwrap_or(0.0);
+    match tab {
+        HslTab::Hue => [
+            hsl_to_color32(hue - 30.0, 0.72, 0.54),
+            hsl_to_color32(hue, 0.72, 0.54),
+            hsl_to_color32(hue + 30.0, 0.72, 0.54),
+        ],
+        HslTab::Saturation => [
+            hsl_to_color32(hue, 0.0, 0.48),
+            hsl_to_color32(hue, 0.46, 0.50),
+            hsl_to_color32(hue, 0.92, 0.54),
+        ],
+        HslTab::Luminance => [
+            hsl_to_color32(hue, 0.55, 0.16),
+            hsl_to_color32(hue, 0.68, 0.50),
+            hsl_to_color32(hue, 0.65, 0.86),
+        ],
+    }
+}
+
+fn hsl_to_color32(h_deg: f32, s: f32, l: f32) -> egui::Color32 {
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let h_prime = h_deg.rem_euclid(360.0) / 60.0;
+    let x = c * (1.0 - (h_prime.rem_euclid(2.0) - 1.0).abs());
+    let (r1, g1, b1) = if h_prime < 1.0 {
+        (c, x, 0.0)
+    } else if h_prime < 2.0 {
+        (x, c, 0.0)
+    } else if h_prime < 3.0 {
+        (0.0, c, x)
+    } else if h_prime < 4.0 {
+        (0.0, x, c)
+    } else if h_prime < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let m = l - 0.5 * c;
+    let to_u8 = |v: f32| -> u8 { ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8 };
+    egui::Color32::from_rgb(to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
+fn show_hsl_section(
+    ui: &mut egui::Ui,
+    hsl: &mut HslState,
+    color_ui: &mut ColorGradingUiState,
+) -> bool {
+    let mut changed = false;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (tab, label) in [
+            (HslTab::Hue, "Hue"),
+            (HslTab::Saturation, "Saturation"),
+            (HslTab::Luminance, "Luminance"),
+        ] {
+            if aspect_ratio_chip(ui, label, color_ui.hsl_tab == tab) {
+                color_ui.hsl_tab = tab;
+            }
+        }
+        if !hsl.is_neutral() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                if ui.button(egui::RichText::new("Reset").size(11.0)).clicked() {
+                    *hsl = HslState::default();
+                    changed = true;
+                }
+            });
+        }
+    });
+
+    ui.add_space(4.0);
+    for (idx, &band_name) in HslState::BAND_NAMES.iter().enumerate() {
+        let Some(band) = hsl.band_mut(idx) else {
+            continue;
+        };
+        let value = match color_ui.hsl_tab {
+            HslTab::Hue => &mut band.hue,
+            HslTab::Saturation => &mut band.saturation,
+            HslTab::Luminance => &mut band.luminance,
+        };
+        let stops = hsl_gradient_stops(idx, color_ui.hsl_tab);
+        changed |= color_dot_gradient_slider(
+            ui,
+            band_name,
+            HSL_DOT_COLORS[idx],
+            value,
+            SLIDER_MIN..=SLIDER_MAX,
+            stops,
+        );
+    }
+
+    changed
+}
+
+fn color_dot_gradient_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    dot_color: egui::Color32,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    stops: [egui::Color32; 3],
+) -> bool {
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.horizontal(|ui| {
+            let (dot_rect, _) =
+                ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(dot_rect.center(), 4.0, dot_color);
+            changed |= slider_header(ui, label, value, range.clone(), 1.0, SliderFormat::Integer);
+        });
+        changed |= gradient_track(ui, value, range, 1.0, stops);
+    });
+    ui.add_space(2.0);
+    changed
+}
+
+fn split_zone_tint(toning: &SplitToningState, zone: SplitZoneTab) -> &ToneTint {
+    match zone {
+        SplitZoneTab::Shadows => &toning.shadows,
+        SplitZoneTab::Midtones => &toning.midtones,
+        SplitZoneTab::Highlights => &toning.highlights,
+    }
+}
+
+fn split_zone_tint_mut(toning: &mut SplitToningState, zone: SplitZoneTab) -> &mut ToneTint {
+    match zone {
+        SplitZoneTab::Shadows => &mut toning.shadows,
+        SplitZoneTab::Midtones => &mut toning.midtones,
+        SplitZoneTab::Highlights => &mut toning.highlights,
+    }
+}
+
+fn show_split_toning_section(
+    ui: &mut egui::Ui,
+    toning: &mut SplitToningState,
+    color_ui: &mut ColorGradingUiState,
+) -> bool {
+    let mut changed = false;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (zone, label) in [
+            (SplitZoneTab::Shadows, "Shadows"),
+            (SplitZoneTab::Midtones, "Midtones"),
+            (SplitZoneTab::Highlights, "Highlights"),
+        ] {
+            let edited = !split_zone_tint(toning, zone).is_neutral();
+            let chip_label = if edited {
+                format!("{label} •")
+            } else {
+                label.to_string()
+            };
+            let resp = chip_button(ui, &chip_label, color_ui.split_zone == zone)
+                .on_hover_text("Click to edit · Double-click to reset this zone");
+            if resp.double_clicked() {
+                color_ui.split_zone = zone;
+                let target = split_zone_tint_mut(toning, zone);
+                if !target.is_neutral() {
+                    *target = ToneTint::default();
+                    changed = true;
+                }
+            } else if resp.clicked() {
+                color_ui.split_zone = zone;
+            }
+        }
+    });
+
+    let active_tint = split_zone_tint_mut(toning, color_ui.split_zone);
+
+    ui.add_space(4.0);
+    changed |= tint_wheel(ui, active_tint);
+    ui.add_space(4.0);
+    changed |= adjustment_slider_default(
+        ui,
+        "Hue",
+        &mut active_tint.hue,
+        0.0,
+        TONE_HUE_MIN..=TONE_HUE_MAX,
+        1.0,
+        SliderFormat::HueDegrees,
+    );
+    changed |= adjustment_slider_default(
+        ui,
+        "Saturation",
+        &mut active_tint.saturation,
+        0.0,
+        TONE_SAT_MIN..=TONE_SAT_MAX,
+        1.0,
+        SliderFormat::UnsignedInt,
+    );
+    changed |= adjustment_slider(
+        ui,
+        "Balance",
+        &mut toning.balance,
         SLIDER_MIN..=SLIDER_MAX,
         1.0,
         SliderFormat::Integer,
@@ -1251,32 +2025,245 @@ fn show_normalization_step(ui: &mut egui::Ui, normalization: &mut NormalizationS
     changed
 }
 
-fn show_color_grading_step(ui: &mut egui::Ui, color: &mut ColorGradingState) -> bool {
+/// Interactive 2D circular hue/saturation tint wheel (center = neutral `(0, 0)`).
+fn tint_wheel(ui: &mut egui::Ui, tint: &mut ToneTint) -> bool {
+    let mut changed = false;
+    let diameter = 128.0_f32.min(ui.available_width().max(96.0));
+    let radius = diameter * 0.5 - 4.0;
+
+    let mut wheel_rect = egui::Rect::NOTHING;
+    ui.horizontal(|ui| {
+        let pad_left = ((ui.available_width() - diameter) * 0.5).max(0.0);
+        if pad_left > 0.0 {
+            ui.add_space(pad_left);
+        }
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::click_and_drag());
+        wheel_rect = rect;
+
+        let center = rect.center();
+        if response.double_clicked() {
+            if !tint.is_neutral() {
+                *tint = ToneTint::default();
+                changed = true;
+            }
+        } else if response.dragged() || response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let dx = pos.x - center.x;
+                let dy = -(pos.y - center.y);
+                let dist = (dx * dx + dy * dy).sqrt();
+                let sat = ((dist / radius.max(1.0)) * 100.0).clamp(0.0, 100.0);
+                let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                tint.hue = hue.round().rem_euclid(360.0);
+                tint.saturation = sat.round();
+                changed = true;
+            }
+        }
+
+        let painter = ui.painter();
+        // Paint smooth radial hue wheel mesh (neutral dark center -> saturated hue rim).
+        let segments = 48usize;
+        let mut mesh = egui::epaint::Mesh::default();
+        let center_color = egui::Color32::from_rgb(0x2B, 0x2D, 0x33);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: center,
+            uv: egui::epaint::WHITE_UV,
+            color: center_color,
+        });
+        for i in 0..=segments {
+            let deg = (i as f32 / segments as f32) * 360.0;
+            let rad = deg.to_radians();
+            let pos = egui::pos2(center.x + radius * rad.cos(), center.y - radius * rad.sin());
+            let rim_color = hue_deg_to_color32(deg);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos,
+                uv: egui::epaint::WHITE_UV,
+                color: rim_color,
+            });
+            if i > 0 {
+                mesh.indices.extend_from_slice(&[0, i as u32, (i + 1) as u32]);
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        painter.circle_stroke(
+            center,
+            radius,
+            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 50)),
+        );
+        // Subtle neutral center crosshair.
+        let cross = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 80));
+        painter.line_segment(
+            [egui::pos2(center.x - 4.0, center.y), egui::pos2(center.x + 4.0, center.y)],
+            cross,
+        );
+        painter.line_segment(
+            [egui::pos2(center.x, center.y - 4.0), egui::pos2(center.x, center.y + 4.0)],
+            cross,
+        );
+
+        // Current puck.
+        let puck_r = (tint.saturation.clamp(0.0, 100.0) / 100.0) * radius;
+        let puck_rad = tint.hue.to_radians();
+        let puck = egui::pos2(
+            center.x + puck_r * puck_rad.cos(),
+            center.y - puck_r * puck_rad.sin(),
+        );
+        painter.circle(
+            puck,
+            5.5,
+            egui::Color32::WHITE,
+            egui::Stroke::new(1.5, egui::Color32::from_rgb(0x14, 0x16, 0x1A)),
+        );
+        response.on_hover_text("Drag to tint · Double-click to reset");
+    });
+
+    let _ = wheel_rect;
+    changed
+}
+
+fn hue_deg_to_color32(h_deg: f32) -> egui::Color32 {
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h.rem_euclid(2.0) - 1.0).abs();
+    let (r, g, b) = if h < 1.0 {
+        (1.0, x, 0.0)
+    } else if h < 2.0 {
+        (x, 1.0, 0.0)
+    } else if h < 3.0 {
+        (0.0, 1.0, x)
+    } else if h < 4.0 {
+        (0.0, x, 1.0)
+    } else if h < 5.0 {
+        (x, 0.0, 1.0)
+    } else {
+        (1.0, 0.0, x)
+    };
+    // Keep wheel pleasant on dark UI without garish neon clipping.
+    let mix = |c: f32| -> u8 { ((0.22 + 0.65 * c) * 255.0).round().clamp(0.0, 255.0) as u8 };
+    egui::Color32::from_rgb(mix(r), mix(g), mix(b))
+}
+
+fn show_effects_step(ui: &mut egui::Ui, effects: &mut EffectsState) -> bool {
     let mut changed = false;
 
     ui.label(
-        egui::RichText::new("Color")
+        egui::RichText::new("Sharpening")
             .size(GROUP_HEADER_SIZE)
             .weak()
             .strong(),
     );
     ui.add_space(3.0);
-    changed |= adjustment_slider(
-        ui,
-        "Vibrance",
-        &mut color.vibrance,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
+    indented_section(ui, |ui| {
+        changed |= adjustment_slider_default(
+            ui,
+            "Amount",
+            &mut effects.sharpening.amount,
+            0.0,
+            SHARP_AMOUNT_MIN..=SHARP_AMOUNT_MAX,
+            1.0,
+            SliderFormat::UnsignedInt,
+        );
+        changed |= adjustment_slider_default(
+            ui,
+            "Radius",
+            &mut effects.sharpening.radius,
+            DEFAULT_SHARP_RADIUS,
+            SHARP_RADIUS_MIN..=SHARP_RADIUS_MAX,
+            0.1,
+            SliderFormat::Decimal1,
+        );
+        changed |= adjustment_slider_default(
+            ui,
+            "Masking",
+            &mut effects.sharpening.masking,
+            0.0,
+            SHARP_MASKING_MIN..=SHARP_MASKING_MAX,
+            1.0,
+            SliderFormat::UnsignedInt,
+        );
+    });
+
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new("Film Grain")
+            .size(GROUP_HEADER_SIZE)
+            .weak()
+            .strong(),
     );
-    changed |= adjustment_slider(
-        ui,
-        "Saturation",
-        &mut color.saturation,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
+    ui.add_space(3.0);
+    indented_section(ui, |ui| {
+        changed |= adjustment_slider_default(
+            ui,
+            "Amount",
+            &mut effects.grain.amount,
+            0.0,
+            GRAIN_AMOUNT_MIN..=GRAIN_AMOUNT_MAX,
+            1.0,
+            SliderFormat::UnsignedInt,
+        );
+        changed |= adjustment_slider_default(
+            ui,
+            "Size",
+            &mut effects.grain.size,
+            DEFAULT_GRAIN_SIZE,
+            GRAIN_SIZE_MIN..=GRAIN_SIZE_MAX,
+            1.0,
+            SliderFormat::UnsignedInt,
+        );
+        changed |= adjustment_slider_default(
+            ui,
+            "Roughness",
+            &mut effects.grain.roughness,
+            DEFAULT_GRAIN_ROUGHNESS,
+            GRAIN_ROUGHNESS_MIN..=GRAIN_ROUGHNESS_MAX,
+            1.0,
+            SliderFormat::UnsignedInt,
+        );
+    });
+
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new("Vignette")
+            .size(GROUP_HEADER_SIZE)
+            .weak()
+            .strong(),
     );
+    ui.add_space(3.0);
+    indented_section(ui, |ui| {
+        changed |= adjustment_slider(
+            ui,
+            "Amount",
+            &mut effects.vignette.amount,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        changed |= adjustment_slider_default(
+            ui,
+            "Midpoint",
+            &mut effects.vignette.midpoint,
+            DEFAULT_VIGNETTE_MIDPOINT,
+            VIGNETTE_MIDPOINT_MIN..=VIGNETTE_MIDPOINT_MAX,
+            1.0,
+            SliderFormat::UnsignedInt,
+        );
+        changed |= adjustment_slider(
+            ui,
+            "Roundness",
+            &mut effects.vignette.roundness,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        changed |= adjustment_slider_default(
+            ui,
+            "Feather",
+            &mut effects.vignette.feather,
+            DEFAULT_VIGNETTE_FEATHER,
+            VIGNETTE_FEATHER_MIN..=VIGNETTE_FEATHER_MAX,
+            1.0,
+            SliderFormat::UnsignedInt,
+        );
+    });
 
     changed
 }
@@ -1285,7 +2272,11 @@ fn show_color_grading_step(ui: &mut egui::Ui, color: &mut ColorGradingState) -> 
 enum SliderFormat {
     ExposureEv,
     Integer,
+    UnsignedInt,
+    Decimal1,
+    Decimal2,
     Degrees,
+    HueDegrees,
     Percent0,
     Percent1,
 }
@@ -1307,6 +2298,9 @@ fn format_slider_value(value: f32, format: SliderFormat) -> String {
                 format!("{rounded:+}")
             }
         }
+        SliderFormat::UnsignedInt => format!("{}", value.round() as i32),
+        SliderFormat::Decimal1 => format!("{value:.1}"),
+        SliderFormat::Decimal2 => format!("{value:.2}"),
         SliderFormat::Degrees => {
             if value.abs() < 0.05 {
                 "0.0°".to_string()
@@ -1314,6 +2308,7 @@ fn format_slider_value(value: f32, format: SliderFormat) -> String {
                 format!("{value:+.1}°")
             }
         }
+        SliderFormat::HueDegrees => format!("{}°", value.round() as i32),
         SliderFormat::Percent0 => format!("{:.0}%", value.round()),
         SliderFormat::Percent1 => format!("{value:.1}%"),
     }
@@ -1327,8 +2322,11 @@ fn parse_slider_input(text: &str, format: SliderFormat) -> Option<f64> {
             .or_else(|| trimmed.strip_suffix("ev"))
             .unwrap_or(trimmed)
             .trim(),
-        SliderFormat::Integer => trimmed,
-        SliderFormat::Degrees => trimmed
+        SliderFormat::Integer
+        | SliderFormat::UnsignedInt
+        | SliderFormat::Decimal1
+        | SliderFormat::Decimal2 => trimmed,
+        SliderFormat::Degrees | SliderFormat::HueDegrees => trimmed
             .strip_suffix('°')
             .or_else(|| trimmed.strip_suffix("deg"))
             .unwrap_or(trimmed)
@@ -1537,7 +2535,7 @@ fn custom_aspect_number_field(
     changed
 }
 
-fn aspect_ratio_chip(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+fn chip_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
     let visuals = ui.visuals();
     let (fill, stroke, text_color) = if selected {
         (
@@ -1556,13 +2554,15 @@ fn aspect_ratio_chip(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
         .fill(fill)
         .stroke(stroke)
         .corner_radius(egui::CornerRadius::same(10));
-    let response = ui
-        .scope(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-            ui.add(button)
-        })
-        .inner;
-    response.clicked()
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+        ui.add(button)
+    })
+    .inner
+}
+
+fn aspect_ratio_chip(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    chip_button(ui, label, selected).clicked()
 }
 
 fn slider_header(
@@ -1585,6 +2585,20 @@ fn slider_header_styled(
     format: SliderFormat,
     as_section_title: bool,
 ) -> bool {
+    slider_header_with_default(ui, label, value, 0.0, range, step, format, as_section_title)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_header_with_default(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    default_value: f32,
+    range: RangeInclusive<f32>,
+    step: f32,
+    format: SliderFormat,
+    as_section_title: bool,
+) -> bool {
     let mut changed = false;
     let min = *range.start();
     let max = *range.end();
@@ -1602,8 +2616,8 @@ fn slider_header_styled(
             .add(egui::Label::new(rich).sense(egui::Sense::click()))
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Double-click to reset");
-        if label_response.double_clicked() && *value != 0.0 {
-            *value = 0.0;
+        if label_response.double_clicked() && (*value - default_value).abs() > f32::EPSILON {
+            *value = default_value;
             changed = true;
         }
 
@@ -1649,10 +2663,31 @@ fn adjustment_slider(
     step: f32,
     format: SliderFormat,
 ) -> bool {
+    adjustment_slider_default(ui, label, value, 0.0, range, step, format)
+}
+
+fn adjustment_slider_default(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    default_value: f32,
+    range: RangeInclusive<f32>,
+    step: f32,
+    format: SliderFormat,
+) -> bool {
     let mut changed = false;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        changed |= slider_header(ui, label, value, range.clone(), step, format);
+        changed |= slider_header_with_default(
+            ui,
+            label,
+            value,
+            default_value,
+            range.clone(),
+            step,
+            format,
+            false,
+        );
         ui.spacing_mut().slider_width = ui.available_width();
         let slider = egui::Slider::new(value, range)
             .step_by(f64::from(step))
@@ -1707,98 +2742,116 @@ fn gradient_slider_with_title(
             format,
             as_section_title,
         );
-
-        let min = *range.start();
-        let max = *range.end();
-        let width = ui.available_width().max(48.0);
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(width, GRADIENT_INTERACT_HEIGHT),
-            egui::Sense::click_and_drag(),
-        );
-        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-
-        let track_left = rect.left() + GRADIENT_THUMB_RADIUS;
-        let track_right = (rect.right() - GRADIENT_THUMB_RADIUS).max(track_left + 1.0);
-        let track_rect = egui::Rect::from_min_max(
-            egui::pos2(track_left, rect.center().y - GRADIENT_TRACK_HEIGHT * 0.5),
-            egui::pos2(track_right, rect.center().y + GRADIENT_TRACK_HEIGHT * 0.5),
-        );
-
-        if response.double_clicked() {
-            if *value != 0.0 {
-                *value = 0.0;
-                changed = true;
-            }
-        } else if response.dragged() || response.clicked() {
-            if let Some(pointer) = response.interact_pointer_pos() {
-                let fraction =
-                    ((pointer.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
-                let snapped = fraction_to_value(fraction, min, max, step);
-                if (snapped - *value).abs() > f32::EPSILON {
-                    *value = snapped;
-                    changed = true;
-                }
-            }
-        }
-
-        if response.has_focus() {
-            let delta = ui.input(|input| {
-                let left = input.key_pressed(egui::Key::ArrowLeft);
-                let right = input.key_pressed(egui::Key::ArrowRight);
-                match (left, right) {
-                    (true, false) => -step,
-                    (false, true) => step,
-                    _ => 0.0,
-                }
-            });
-            if delta != 0.0 {
-                let next = snap_and_clamp(*value + delta, min, max, step);
-                if (next - *value).abs() > f32::EPSILON {
-                    *value = next;
-                    changed = true;
-                }
-            }
-        }
-
-        let painter = ui.painter();
-        paint_horizontal_gradient(painter, track_rect, stops);
-        painter.rect_stroke(
-            track_rect,
-            2.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
-            egui::StrokeKind::Inside,
-        );
-
-        // Subtle neutral tick at 0.0.
-        let zero_t = value_to_fraction(0.0, min, max);
-        let zero_x = track_left + (track_right - track_left) * zero_t;
-        painter.line_segment(
-            [
-                egui::pos2(zero_x, track_rect.top() - 2.0),
-                egui::pos2(zero_x, track_rect.bottom() + 2.0),
-            ],
-            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
-        );
-
-        // Draggable thumb.
-        let t = value_to_fraction(*value, min, max);
-        let thumb_center = egui::pos2(track_left + (track_right - track_left) * t, rect.center().y);
-        let thumb_fill = if response.dragged() {
-            egui::Color32::WHITE
-        } else if response.hovered() {
-            egui::Color32::from_rgb(0xEC, 0xEE, 0xF2)
+        if as_section_title {
+            changed |= indented_section(ui, |ui| gradient_track(ui, value, range, step, stops));
         } else {
-            egui::Color32::from_rgb(0xD4, 0xD7, 0xDE)
-        };
-        painter.circle(
-            thumb_center,
-            GRADIENT_THUMB_RADIUS,
-            thumb_fill,
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(0x18, 0x1A, 0x1E)),
-        );
+            changed |= gradient_track(ui, value, range, step, stops);
+        }
     });
 
     ui.add_space(3.0);
+    changed
+}
+
+/// Interactive 3-stop GPU-interpolated gradient track with neutral center tick,
+/// double-click reset to `0.0`, and arrow-key nudging.
+fn gradient_track(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    step: f32,
+    stops: [egui::Color32; 3],
+) -> bool {
+    let mut changed = false;
+    let min = *range.start();
+    let max = *range.end();
+    let width = ui.available_width().max(48.0);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, GRADIENT_INTERACT_HEIGHT),
+        egui::Sense::click_and_drag(),
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let track_left = rect.left() + GRADIENT_THUMB_RADIUS;
+    let track_right = (rect.right() - GRADIENT_THUMB_RADIUS).max(track_left + 1.0);
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(track_left, rect.center().y - GRADIENT_TRACK_HEIGHT * 0.5),
+        egui::pos2(track_right, rect.center().y + GRADIENT_TRACK_HEIGHT * 0.5),
+    );
+
+    if response.double_clicked() {
+        if *value != 0.0 {
+            *value = 0.0;
+            changed = true;
+        }
+    } else if response.dragged() || response.clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let fraction =
+                ((pointer.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
+            let snapped = fraction_to_value(fraction, min, max, step);
+            if (snapped - *value).abs() > f32::EPSILON {
+                *value = snapped;
+                changed = true;
+            }
+        }
+    }
+
+    if response.has_focus() {
+        let delta = ui.input(|input| {
+            let left = input.key_pressed(egui::Key::ArrowLeft);
+            let right = input.key_pressed(egui::Key::ArrowRight);
+            match (left, right) {
+                (true, false) => -step,
+                (false, true) => step,
+                _ => 0.0,
+            }
+        });
+        if delta != 0.0 {
+            let next = snap_and_clamp(*value + delta, min, max, step);
+            if (next - *value).abs() > f32::EPSILON {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+
+    let painter = ui.painter();
+    paint_horizontal_gradient(painter, track_rect, stops);
+    painter.rect_stroke(
+        track_rect,
+        2.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Subtle neutral tick at 0.0.
+    let zero_t = value_to_fraction(0.0, min, max);
+    let zero_x = track_left + (track_right - track_left) * zero_t;
+    painter.line_segment(
+        [
+            egui::pos2(zero_x, track_rect.top() - 2.0),
+            egui::pos2(zero_x, track_rect.bottom() + 2.0),
+        ],
+        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+    );
+
+    // Draggable thumb.
+    let t = value_to_fraction(*value, min, max);
+    let thumb_center = egui::pos2(track_left + (track_right - track_left) * t, rect.center().y);
+    let thumb_fill = if response.dragged() {
+        egui::Color32::WHITE
+    } else if response.hovered() {
+        egui::Color32::from_rgb(0xEC, 0xEE, 0xF2)
+    } else {
+        egui::Color32::from_rgb(0xD4, 0xD7, 0xDE)
+    };
+    painter.circle(
+        thumb_center,
+        GRADIENT_THUMB_RADIUS,
+        thumb_fill,
+        egui::Stroke::new(1.5, egui::Color32::from_rgb(0x18, 0x1A, 0x1E)),
+    );
+
     changed
 }
 
@@ -1862,6 +2915,7 @@ fn snap_and_clamp(raw: f32, min: f32, max: f32, step: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::sidecar::VignetteState;
 
     #[test]
     fn formats_exposure_and_integer_slider_labels_cleanly() {
@@ -1936,7 +2990,16 @@ mod tests {
             color: ColorGradingState {
                 vibrance: 30.0,
                 saturation: -15.0,
+                ..ColorGradingState::default()
             },
+            effects: EffectsState {
+                vignette: VignetteState {
+                    amount: -25.0,
+                    ..VignetteState::default()
+                },
+                ..EffectsState::default()
+            },
+            preset: None,
         };
 
         reset_step(DevelopStep::ColorGrading, &mut adjustments);
@@ -1944,6 +3007,10 @@ mod tests {
         assert_eq!(adjustments.normalization.exposure_ev, 1.25);
         assert_eq!(adjustments.normalization.contrast, 20.0);
         assert!(!adjustments.technical.is_neutral());
+        assert!(!adjustments.effects.is_neutral());
+
+        reset_step(DevelopStep::Effects, &mut adjustments);
+        assert!(adjustments.effects.is_neutral());
 
         reset_step(DevelopStep::Technical, &mut adjustments);
         assert!(adjustments.technical.is_neutral());
@@ -1966,5 +3033,38 @@ mod tests {
         assert_eq!(parse_custom_aspect_number("abc"), None);
         assert_eq!(parse_custom_aspect_number("NaN"), None);
         assert_eq!(parse_custom_aspect_number(""), None);
+    }
+
+    #[test]
+    fn hsl_gradient_stops_reflect_hue_saturation_and_luminance_semantics() {
+        for idx in 0..8 {
+            // Hue shifts left and right away from the center anchor color.
+            let hue_stops = hsl_gradient_stops(idx, HslTab::Hue);
+            assert_ne!(hue_stops[0], hue_stops[1]);
+            assert_ne!(hue_stops[1], hue_stops[2]);
+            assert_ne!(hue_stops[0], hue_stops[2]);
+
+            // Saturation goes from neutral gray (R == G == B) to vivid chroma.
+            let sat_stops = hsl_gradient_stops(idx, HslTab::Saturation);
+            assert_eq!(sat_stops[0].r(), sat_stops[0].g());
+            assert_eq!(sat_stops[0].g(), sat_stops[0].b());
+            let right_chroma = sat_stops[2]
+                .r()
+                .max(sat_stops[2].g())
+                .max(sat_stops[2].b())
+                - sat_stops[2]
+                    .r()
+                    .min(sat_stops[2].g())
+                    .min(sat_stops[2].b());
+            assert!(right_chroma > 100);
+
+            // Luminance increases strictly from dark left -> mid -> bright right.
+            let lum_stops = hsl_gradient_stops(idx, HslTab::Luminance);
+            let luma = |c: egui::Color32| {
+                u32::from(c.r()) * 2126 + u32::from(c.g()) * 7152 + u32::from(c.b()) * 722
+            };
+            assert!(luma(lum_stops[0]) < luma(lum_stops[1]));
+            assert!(luma(lum_stops[1]) < luma(lum_stops[2]));
+        }
     }
 }

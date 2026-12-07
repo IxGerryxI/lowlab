@@ -627,3 +627,39 @@ Keeps the Linux binary completely self-contained, prevents dust coordinates from
 - `ROADMAP.md`, `TASKS.md`, `MVP.md`, and `CHANGELOG.md` updated to record Step 1 completion.
 - Export (Phase 6) will run the same deterministic `apply_technical_stage` at full sensor resolution.
 
+---
+
+## Phase 3: Color Grading (Step 3), Output Effects (Step 5), Presets, WB Pipette & Full-Spectrum Support
+
+**Date:** 2026-12-07
+**Status:** Accepted (user-approved plan, implemented)
+
+### Context
+
+Phase 3 needed to complete Steps 3 & 5 of the 5-step Develop workflow, ship the Step 3 modal Presets dialog honoring the neutral-slider layered composition rule (2026-08-26), and add a White Balance pipette plus practical full-spectrum / infrared photography controls without adding any new crates or runtime dependencies.
+
+### Decision
+
+1. **White Balance Pipette & Full-Spectrum controls (Step 2):**
+   - Viewport WB Pipette (`ui/wb_overlay.rs`) dispatches `WorkerRequest::SampleWhiteBalance` to sample a `5×5` trimmed-mean patch directly from the worker-owned `post_step1` camera-linear buffer, computes exact neutralising multipliers anchored at `G = 1.0`, stores them in `normalization.wb_custom_mul`, and resets `wb_temperature` / `wb_tint` to `0.0` for fine-tuning on top.
+   - Collapsible `Full-Spectrum & Profile` controls in Step 2 add `ColorProfile` (`CameraDefault` LibRaw `rgb_cam` vs `RawSensorIdentity`), `WbRange` (`Standard` `±0.6/±0.25` stops vs `Wide` `±2.0/±1.0` stops), and direct log-scaled `R / G / B` channel multipliers (`0.05..=16.0`).
+2. **Step 3 (Color Grading) execution order in working linear Rec.709/sRGB (all mask-ready):**
+   `3a. Channel Mixer (3×3 additive offsets + 1-click R↔B / R↔G / G↔B swaps)` → `3b. 8-band HSL / Color Mixer (raised-cosine hue weights)` → `3c. Vibrance & Saturation` → `3d. 3-way Split Toning (Shadows / Midtones / Highlights + Balance)` → `3e. Master + R/G/B Monotone Cubic Hermite Tone Curves (HDR-preserving)`.
+   Running Channel Mixer first ensures IR `R ↔ B` false-color swaps flow naturally into downstream HSL, Split Toning, and Curves.
+3. **Step 5 (Output Effects) execution order in working linear Rec.709/sRGB (all resolution-independent & mask-ready):**
+   `5a. Perceptual-Luma Unsharp Mask with Gradient Edge Masking` → `5b. Deterministic Procedural Film Grain` → `5c. Post-Crop Super-Elliptical Creative Vignette`. Enables `DevelopStep::Effects` in the workflow bar (skipping unbuilt Step 4 Masks cleanly).
+4. **Layered Preset Composition & Storage (`core/presets.rs`, `core/preset_worker.rs`, `ui/preset_dialog.rs`):**
+   - Presets strictly own Steps 3 & 5 (`ColorGradingState` + `EffectsState`), stored as a frozen `AppliedPreset` snapshot inside `AdjustmentState` in sidecar v1.
+   - Scalar sliders & Channel Mixer offsets compose additively around neutral defaults; Split Toning tints compose via 2D Cartesian vector addition; Tone Curves compose functionally (`f_user(f_preset(x))`) as exact single-LUT lookups during live rendering and resampled knots when saving a preset.
+   - User presets persist as individual atomic `.toml` files in `$XDG_CONFIG_HOME/lowlab/presets/` via a non-blocking `PresetWorker` thread; 9 curated Color & B&W built-in presets ship compiled-in.
+
+### Rationale
+
+Keeps the binary completely self-contained with zero new crates, delivers exact full-spectrum / IR white balancing without slider clamping, preserves strict neutral-slider preset semantics across every Step 3 & Step 5 tool, and keeps all disk and linear-buffer operations off the UI thread.
+
+### Consequences
+
+- `ROADMAP.md`, `TASKS.md`, `MVP.md`, and `CHANGELOG.md` updated to record Phase 3 completion.
+- Next implementation milestones are Phase 5 (Step 4 Masks) and Phase 6 (Full-res JPEG Export & Packaging).
+
+

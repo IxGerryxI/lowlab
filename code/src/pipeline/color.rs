@@ -7,8 +7,10 @@
 //!   (swappable 3x3 matrix; defaults to LibRaw `rgb_cam` or identity fallback).
 //! - `apply_vibrance`, `apply_saturation`: working linear Rec.709/sRGB -> working linear Rec.709/sRGB.
 
+use crate::core::sidecar::{ColorProfile, WbRange, WB_MUL_MAX, WB_MUL_MIN};
 use crate::pipeline::image::LinearRgbImage;
 use crate::pipeline::mask::{blend_rgb, MaskView};
+use crate::pipeline::parallel::for_each_pixel_chunk_mut;
 
 /// Rec.709 / sRGB linear luminance coefficients.
 const LUMA_R: f32 = 0.2126;
@@ -76,18 +78,40 @@ pub fn normalize_white_balance_multipliers(cam_mul: [f32; 3]) -> [f32; 3] {
     [cam_mul[0] / max, cam_mul[1] / max, cam_mul[2] / max]
 }
 
-/// Composes headroom-normalized as-shot camera WB multipliers with relative
-/// `temperature` and `tint` slider offsets (`-100..=100`, neutral `0.0`).
+/// Normalizes positive WB multipliers so the green channel equals `1.0`
+/// (display convention for direct R/G/B full-spectrum gain controls).
+pub fn green_normalized_multipliers(mul: [f32; 3]) -> [f32; 3] {
+    let all_valid = mul.iter().copied().all(|v| v.is_finite() && v > 0.0);
+    if !all_valid {
+        return [1.0, 1.0, 1.0];
+    }
+    let g = mul[1].max(1e-6);
+    [
+        (mul[0] / g).clamp(WB_MUL_MIN, WB_MUL_MAX),
+        1.0,
+        (mul[2] / g).clamp(WB_MUL_MIN, WB_MUL_MAX),
+    ]
+}
+
+/// Composes headroom-normalized base WB multipliers (`custom_wb` if present,
+/// otherwise as-shot `camera_wb`) with relative `temperature` and `tint` slider
+/// offsets (`-100..=100`, neutral `0.0`).
+///
+/// `WbRange::Standard` uses `±0.6` / `±0.25` stops (identical to Phase 2).
+/// `WbRange::Wide` expands to `±2.0` / `±1.0` stops for extreme full-spectrum /
+/// infrared / UV casts.
 ///
 /// Relative channel scales are luminance-normalized so shifting white balance
-/// preserves overall perceived exposure. At `(0.0, 0.0)`, returns the exact
-/// normalized `camera_wb`.
+/// preserves overall perceived exposure. At `(None, 0.0, 0.0, _)`, returns the
+/// exact normalized `camera_wb`.
 pub fn compute_white_balance_multipliers(
     camera_wb: [f32; 3],
+    custom_wb: Option<[f32; 3]>,
     temperature: f32,
     tint: f32,
+    range: WbRange,
 ) -> [f32; 3] {
-    let base = normalize_white_balance_multipliers(camera_wb);
+    let base = normalize_white_balance_multipliers(custom_wb.unwrap_or(camera_wb));
     let temp = if temperature.is_finite() {
         temperature.clamp(-100.0, 100.0) / 100.0
     } else {
@@ -102,11 +126,16 @@ pub fn compute_white_balance_multipliers(
         return base;
     }
 
+    let (temp_stops, tint_stops) = match range {
+        WbRange::Standard => (0.6_f32, 0.25_f32),
+        WbRange::Wide => (2.0_f32, 1.0_f32),
+    };
+
     // Positive temperature warms (boosts R, reduces B);
     // positive tint shifts toward magenta (boosts R & B, reduces G).
-    let r_rel = 2.0_f32.powf(temp * 0.6 + tint * 0.25);
-    let g_rel = 2.0_f32.powf(-tint * 0.25);
-    let b_rel = 2.0_f32.powf(-temp * 0.6 + tint * 0.25);
+    let r_rel = 2.0_f32.powf(temp * temp_stops + tint * tint_stops);
+    let g_rel = 2.0_f32.powf(-tint * tint_stops);
+    let b_rel = 2.0_f32.powf(-temp * temp_stops + tint * tint_stops);
 
     let luma = linear_luminance(r_rel, g_rel, b_rel).max(1e-6);
     [
@@ -114,6 +143,90 @@ pub fn compute_white_balance_multipliers(
         base[1] * (g_rel / luma),
         base[2] * (b_rel / luma),
     ]
+}
+
+/// Resolves the camera->working color matrix for the active Step 2 profile.
+/// `RawSensorIdentity` bypasses LibRaw's standard IR-cut `rgb_cam` matrix.
+pub fn resolve_color_matrix(camera_to_srgb: &ColorMatrix, profile: ColorProfile) -> ColorMatrix {
+    match profile {
+        ColorProfile::CameraDefault => *camera_to_srgb,
+        ColorProfile::RawSensorIdentity => ColorMatrix::IDENTITY,
+    }
+}
+
+/// Samples a `(2 * half_window + 1)^2` patch around `(norm_x, norm_y)` in a
+/// camera-linear RGB image (worker-owned `post_step1`) using a 20% per-channel
+/// trimmed mean to reject hot pixels or dust specks.
+///
+/// Returns `Some((multipliers, sampled_rgb))` where `multipliers` are exact
+/// neutralising multipliers anchored at `G = 1.0` (clamped to
+/// `WB_MUL_MIN..=WB_MUL_MAX`) so applying them makes the sampled patch neutral
+/// (`R == G == B`), even on extreme full-spectrum / IR casts.
+pub fn sample_white_balance_from_linear(
+    image: &LinearRgbImage,
+    norm_x: f32,
+    norm_y: f32,
+    half_window: usize,
+) -> Option<([f32; 3], [f32; 3])> {
+    if image.width == 0 || image.height == 0 || !norm_x.is_finite() || !norm_y.is_finite() {
+        return None;
+    }
+    let cx = ((norm_x.clamp(0.0, 1.0) * (image.width as f32 - 1.0)).round() as usize)
+        .min(image.width - 1);
+    let cy = ((norm_y.clamp(0.0, 1.0) * (image.height as f32 - 1.0)).round() as usize)
+        .min(image.height - 1);
+
+    let x0 = cx.saturating_sub(half_window);
+    let y0 = cy.saturating_sub(half_window);
+    let x1 = (cx + half_window).min(image.width - 1);
+    let y1 = (cy + half_window).min(image.height - 1);
+
+    let count = (x1 - x0 + 1) * (y1 - y0 + 1);
+    let mut rs = Vec::with_capacity(count);
+    let mut gs = Vec::with_capacity(count);
+    let mut bs = Vec::with_capacity(count);
+
+    for y in y0..=y1 {
+        let row = y * image.width;
+        for x in x0..=x1 {
+            let base = (row + x) * 3;
+            let r = image.data[base];
+            let g = image.data[base + 1];
+            let b = image.data[base + 2];
+            if r.is_finite() && g.is_finite() && b.is_finite() {
+                rs.push(r.max(0.0));
+                gs.push(g.max(0.0));
+                bs.push(b.max(0.0));
+            }
+        }
+    }
+
+    if rs.is_empty() {
+        return None;
+    }
+
+    let sampled = [
+        trimmed_mean(&mut rs),
+        trimmed_mean(&mut gs),
+        trimmed_mean(&mut bs),
+    ];
+    let floor = 1e-5_f32;
+    let inv = [
+        1.0 / sampled[0].max(floor),
+        1.0 / sampled[1].max(floor),
+        1.0 / sampled[2].max(floor),
+    ];
+    let multipliers = green_normalized_multipliers(inv);
+    Some((multipliers, sampled))
+}
+
+fn trimmed_mean(values: &mut [f32]) -> f32 {
+    values.sort_by(|a, b| a.total_cmp(b));
+    let n = values.len();
+    let trim = if n >= 5 { n / 5 } else { 0 };
+    let slice = &values[trim..(n - trim)];
+    let sum: f32 = slice.iter().copied().sum();
+    sum / (slice.len().max(1) as f32)
 }
 
 /// Applies channel-level white-balance multipliers in place.
@@ -127,33 +240,31 @@ pub fn apply_white_balance(
     if multipliers == [1.0, 1.0, 1.0] {
         return;
     }
-    let valid_mask = mask.filter(|m| m.matches_dimensions(image.width, image.height));
-    match valid_mask {
-        None => {
-            for pixel in image.data.as_chunks_mut::<3>().0 {
-                pixel[0] *= multipliers[0];
-                pixel[1] *= multipliers[1];
-                pixel[2] *= multipliers[2];
+    let valid_mask = mask
+        .filter(|m| m.matches_dimensions(image.width, image.height))
+        .map(MaskView::weights);
+    for_each_pixel_chunk_mut(&mut image.data, valid_mask, |pixels, mask_chunk| {
+        match mask_chunk {
+            None => {
+                for pixel in pixels {
+                    pixel[0] *= multipliers[0];
+                    pixel[1] *= multipliers[1];
+                    pixel[2] *= multipliers[2];
+                }
+            }
+            Some(weights) => {
+                for (pixel, &weight) in pixels.iter_mut().zip(weights) {
+                    let orig = *pixel;
+                    let modified = [
+                        orig[0] * multipliers[0],
+                        orig[1] * multipliers[1],
+                        orig[2] * multipliers[2],
+                    ];
+                    *pixel = blend_rgb(orig, modified, weight);
+                }
             }
         }
-        Some(mask) => {
-            for (pixel, &weight) in image
-                .data
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(mask.weights())
-            {
-                let orig = *pixel;
-                let modified = [
-                    orig[0] * multipliers[0],
-                    orig[1] * multipliers[1],
-                    orig[2] * multipliers[2],
-                ];
-                *pixel = blend_rgb(orig, modified, weight);
-            }
-        }
-    }
+    });
 }
 
 /// Applies a camera->working color matrix in place.
@@ -165,13 +276,15 @@ pub fn apply_color_matrix(image: &mut LinearRgbImage, matrix: &ColorMatrix) {
     if *matrix == ColorMatrix::IDENTITY {
         return;
     }
-    let m = &matrix.0;
-    for pixel in image.data.as_chunks_mut::<3>().0 {
-        let [r, g, b] = *pixel;
-        pixel[0] = (m[0][0] * r + m[0][1] * g + m[0][2] * b).max(0.0);
-        pixel[1] = (m[1][0] * r + m[1][1] * g + m[1][2] * b).max(0.0);
-        pixel[2] = (m[2][0] * r + m[2][1] * g + m[2][2] * b).max(0.0);
-    }
+    let m = matrix.0;
+    for_each_pixel_chunk_mut(&mut image.data, None, |pixels, _| {
+        for pixel in pixels {
+            let [r, g, b] = *pixel;
+            pixel[0] = (m[0][0] * r + m[0][1] * g + m[0][2] * b).max(0.0);
+            pixel[1] = (m[1][0] * r + m[1][1] * g + m[1][2] * b).max(0.0);
+            pixel[2] = (m[2][0] * r + m[2][1] * g + m[2][2] * b).max(0.0);
+        }
+    });
 }
 
 /// Adjusts saturation (`-100..=100`, neutral `0.0`) in working linear Rec.709/sRGB.
@@ -185,26 +298,24 @@ pub fn apply_saturation(
         return;
     }
     let factor = 1.0 + saturation.clamp(-100.0, 100.0) / 100.0;
-    let valid_mask = mask.filter(|m| m.matches_dimensions(image.width, image.height));
-    match valid_mask {
-        None => {
-            for pixel in image.data.as_chunks_mut::<3>().0 {
-                *pixel = scale_chroma(*pixel, factor);
+    let valid_mask = mask
+        .filter(|m| m.matches_dimensions(image.width, image.height))
+        .map(MaskView::weights);
+    for_each_pixel_chunk_mut(&mut image.data, valid_mask, |pixels, mask_chunk| {
+        match mask_chunk {
+            None => {
+                for pixel in pixels {
+                    *pixel = scale_chroma(*pixel, factor);
+                }
+            }
+            Some(weights) => {
+                for (pixel, &weight) in pixels.iter_mut().zip(weights) {
+                    let orig = *pixel;
+                    *pixel = blend_rgb(orig, scale_chroma(orig, factor), weight);
+                }
             }
         }
-        Some(mask) => {
-            for (pixel, &weight) in image
-                .data
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(mask.weights())
-            {
-                let orig = *pixel;
-                *pixel = blend_rgb(orig, scale_chroma(orig, factor), weight);
-            }
-        }
-    }
+    });
 }
 
 /// Adjusts vibrance (`-100..=100`, neutral `0.0`) in working linear Rec.709/sRGB.
@@ -214,26 +325,24 @@ pub fn apply_vibrance(image: &mut LinearRgbImage, vibrance: f32, mask: Option<Ma
         return;
     }
     let amount = vibrance.clamp(-100.0, 100.0) / 100.0;
-    let valid_mask = mask.filter(|m| m.matches_dimensions(image.width, image.height));
-    match valid_mask {
-        None => {
-            for pixel in image.data.as_chunks_mut::<3>().0 {
-                *pixel = vibrance_pixel(*pixel, amount);
+    let valid_mask = mask
+        .filter(|m| m.matches_dimensions(image.width, image.height))
+        .map(MaskView::weights);
+    for_each_pixel_chunk_mut(&mut image.data, valid_mask, |pixels, mask_chunk| {
+        match mask_chunk {
+            None => {
+                for pixel in pixels {
+                    *pixel = vibrance_pixel(*pixel, amount);
+                }
+            }
+            Some(weights) => {
+                for (pixel, &weight) in pixels.iter_mut().zip(weights) {
+                    let orig = *pixel;
+                    *pixel = blend_rgb(orig, vibrance_pixel(orig, amount), weight);
+                }
             }
         }
-        Some(mask) => {
-            for (pixel, &weight) in image
-                .data
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(mask.weights())
-            {
-                let orig = *pixel;
-                *pixel = blend_rgb(orig, vibrance_pixel(orig, amount), weight);
-            }
-        }
-    }
+    });
 }
 
 #[inline]
@@ -291,16 +400,67 @@ mod tests {
     fn wb_relative_offsets_are_exact_identity_at_zero_and_shift_channels() {
         let base = normalize_white_balance_multipliers([2.0, 1.0, 1.5]);
         assert_eq!(
-            compute_white_balance_multipliers([2.0, 1.0, 1.5], 0.0, 0.0),
+            compute_white_balance_multipliers([2.0, 1.0, 1.5], None, 0.0, 0.0, WbRange::Standard),
             base
         );
 
-        let warm = compute_white_balance_multipliers([1.0, 1.0, 1.0], 50.0, 0.0);
+        let warm =
+            compute_white_balance_multipliers([1.0, 1.0, 1.0], None, 50.0, 0.0, WbRange::Standard);
         assert!(warm[0] > warm[2]);
         assert!((linear_luminance(warm[0], warm[1], warm[2]) - 1.0).abs() < 1e-5);
 
-        let magenta = compute_white_balance_multipliers([1.0, 1.0, 1.0], 0.0, 50.0);
+        let magenta =
+            compute_white_balance_multipliers([1.0, 1.0, 1.0], None, 0.0, 50.0, WbRange::Standard);
         assert!(magenta[0] > magenta[1] && magenta[2] > magenta[1]);
+
+        let wide_warm =
+            compute_white_balance_multipliers([1.0, 1.0, 1.0], None, 50.0, 0.0, WbRange::Wide);
+        assert!(wide_warm[0] / wide_warm[2] > warm[0] / warm[2]);
+
+        let custom = compute_white_balance_multipliers(
+            [2.0, 1.0, 1.5],
+            Some([0.25, 1.0, 2.5]),
+            0.0,
+            0.0,
+            WbRange::Standard,
+        );
+        assert_eq!(custom, normalize_white_balance_multipliers([0.25, 1.0, 2.5]));
+    }
+
+    #[test]
+    fn wb_pipette_neutralizes_extreme_ir_cast_and_rejects_hot_pixel() {
+        // 5x5 uniform strong IR cast (10:2:1 R:G:B) with one hot-pixel outlier.
+        let mut data = Vec::with_capacity(25 * 3);
+        for i in 0..25 {
+            if i == 12 {
+                data.extend_from_slice(&[50.0, 50.0, 50.0]);
+            } else {
+                data.extend_from_slice(&[0.80, 0.16, 0.08]);
+            }
+        }
+        let img = LinearRgbImage::new(5, 5, data).unwrap();
+        let (mul, sampled) = sample_white_balance_from_linear(&img, 0.5, 0.5, 2).unwrap();
+        assert!((sampled[0] - 0.80).abs() < 1e-4);
+        assert!((sampled[1] - 0.16).abs() < 1e-4);
+        assert!((sampled[2] - 0.08).abs() < 1e-4);
+        assert!((mul[1] - 1.0).abs() < 1e-5);
+
+        // Applying the computed multipliers neutralizes the patch cleanly.
+        let eff = compute_white_balance_multipliers([1.0; 3], Some(mul), 0.0, 0.0, WbRange::Standard);
+        let r = 0.80 * eff[0];
+        let g = 0.16 * eff[1];
+        let b = 0.08 * eff[2];
+        assert!((r - g).abs() < 1e-5 && (g - b).abs() < 1e-5);
+    }
+
+    #[test]
+    fn color_profile_switches_between_camera_matrix_and_identity() {
+        let cam = ColorMatrix([[1.4, -0.3, -0.1], [-0.1, 1.2, -0.1], [0.0, -0.2, 1.2]]);
+        assert_eq!(resolve_color_matrix(&cam, ColorProfile::CameraDefault), cam);
+        assert_eq!(
+            resolve_color_matrix(&cam, ColorProfile::RawSensorIdentity),
+            ColorMatrix::IDENTITY
+        );
     }
 
     #[test]

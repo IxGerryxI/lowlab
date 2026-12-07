@@ -21,6 +21,7 @@ const ROTATE_CCW: &[u8] = include_bytes!("../../assets/icons/rotate-ccw.svg");
 const ROTATE_CW: &[u8] = include_bytes!("../../assets/icons/rotate-cw.svg");
 const FLIP_HORIZONTAL: &[u8] = include_bytes!("../../assets/icons/flip-horizontal.svg");
 const FLIP_VERTICAL: &[u8] = include_bytes!("../../assets/icons/flip-vertical.svg");
+const PIPETTE: &[u8] = include_bytes!("../../assets/icons/pipette.svg");
 
 fn svg_image(
     uri: &'static str,
@@ -188,6 +189,7 @@ pub enum StepIcon {
     RotateCw,
     FlipHorizontal,
     FlipVertical,
+    Pipette,
 }
 
 impl StepIcon {
@@ -201,6 +203,7 @@ impl StepIcon {
             Self::RotateCw => ("bytes://rotate-cw.svg", ROTATE_CW),
             Self::FlipHorizontal => ("bytes://flip-horizontal.svg", FLIP_HORIZONTAL),
             Self::FlipVertical => ("bytes://flip-vertical.svg", FLIP_VERTICAL),
+            Self::Pipette => ("bytes://pipette.svg", PIPETTE),
         }
     }
 }

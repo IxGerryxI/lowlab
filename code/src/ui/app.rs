@@ -16,13 +16,16 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 
 use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
+use crate::core::preset_worker::{PresetUpdate, PresetWorker};
+use crate::core::presets::{self, PresetDefinition};
 use crate::core::settings::{AppPreferences, SettingsUpdate, SettingsWorker};
 use crate::core::sidecar::ImageSidecar;
 use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
-use crate::core::{AppState, LoadStatus, PollOutcome, RenderMode};
+use crate::core::{AppState, LoadStatus, PollOutcome, PresetThumbJob, RenderMode};
 use crate::ui::crop_overlay::{self, CropOverlayState};
 use crate::ui::develop::{
-    self, DevelopUiResult, TechnicalContext, TechnicalTool, TechnicalUiState,
+    self, ColorGradingUiState, DevelopUiResult, ExposureWbUiState, TechnicalContext, TechnicalTool,
+    TechnicalUiState,
 };
 use crate::ui::file_info::{self, FileInfo};
 use crate::ui::filmstrip::{self, FilmstripState};
@@ -30,11 +33,13 @@ use crate::ui::header::{self, MainTab};
 use crate::ui::histogram;
 use crate::ui::import_dialog::{self, ImportDialogState};
 use crate::ui::library::{LibraryAction, LibraryState};
+use crate::ui::preset_dialog::{self, PresetDialogState};
 use crate::ui::settings::{self, SettingsDialogState};
 use crate::ui::sidebar::{self, SidebarAction, SidebarState};
 use crate::ui::sidecar_controls::{self, SidecarUiResult};
 use crate::ui::spot_overlay::{self, SpotOverlayState, SpotToolSettings};
 use crate::ui::viewport::ViewportState;
+use crate::ui::wb_overlay;
 use crate::ui::workflow_bar::{self, DevelopStep};
 
 /// Shell panel sizes.
@@ -58,8 +63,14 @@ pub struct LowLabApp {
     active_tab: MainTab,
     develop_step: DevelopStep,
     tech_ui: TechnicalUiState,
+    wb_ui: ExposureWbUiState,
+    color_ui: ColorGradingUiState,
     crop_overlay: CropOverlayState,
     spot_overlay: SpotOverlayState,
+    preset_worker: Option<PresetWorker>,
+    presets: Vec<PresetDefinition>,
+    preset_dialog: PresetDialogState,
+    wb_sample_in_flight: bool,
     settings_open: bool,
     settings_dialog: SettingsDialogState,
     settings_worker: Option<SettingsWorker>,
@@ -132,6 +143,13 @@ impl LowLabApp {
         let sidecar_error = sidecar_worker
             .is_none()
             .then(|| "Sidecar worker unavailable".to_string());
+        let preset_worker = match PresetWorker::spawn() {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                eprintln!("[lowlab] preset worker unavailable: {error}");
+                None
+            }
+        };
         Self {
             state,
             viewport: ViewportState::new(),
@@ -141,8 +159,14 @@ impl LowLabApp {
             active_tab: MainTab::Library,
             develop_step: DevelopStep::DEFAULT_ACTIVE,
             tech_ui: TechnicalUiState::default(),
+            wb_ui: ExposureWbUiState::default(),
+            color_ui: ColorGradingUiState::default(),
             crop_overlay: CropOverlayState::default(),
             spot_overlay: SpotOverlayState::default(),
+            preset_worker,
+            presets: presets::builtin_presets(),
+            preset_dialog: PresetDialogState::default(),
+            wb_sample_in_flight: false,
             settings_open: false,
             settings_dialog: SettingsDialogState::default(),
             sidebar,
@@ -174,9 +198,53 @@ impl eframe::App for LowLabApp {
             }
             | PollOutcome::None => {}
         }
+        if let Some(sample) = self.state.take_wb_sample() {
+            self.wb_sample_in_flight = false;
+            let mut applied = false;
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == sample.path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        edit.adjustments.normalization.wb_custom_mul = Some(sample.multipliers);
+                        edit.adjustments.normalization.wb_temperature = 0.0;
+                        edit.adjustments.normalization.wb_tint = 0.0;
+                        applied = true;
+                    }
+                }
+            }
+            if applied {
+                self.dispatch_active_render(RenderMode::Final);
+                self.save_active_sidecar();
+                self.footer_message = Some(format!(
+                    "WB sampled · R {:.2} · G {:.2} · B {:.2} (linear {:.3}, {:.3}, {:.3})",
+                    sample.multipliers[0],
+                    sample.multipliers[1],
+                    sample.multipliers[2],
+                    sample.sampled_rgb[0],
+                    sample.sampled_rgb[1],
+                    sample.sampled_rgb[2],
+                ));
+                ctx.request_repaint();
+            }
+        }
         self.upload_texture_if_needed(ctx);
+        for thumb in self.state.drain_preset_thumbs() {
+            if self.preset_dialog.image_path.as_deref() == Some(thumb.path.as_path()) {
+                self.preset_dialog.insert_thumb(
+                    ctx,
+                    thumb.preset_id,
+                    &thumb.preview_rgb,
+                    thumb.preview_size,
+                );
+                ctx.request_repaint();
+            }
+        }
         self.library.poll(ctx);
         self.poll_sidecars(ctx);
+        self.poll_presets(ctx);
         if let Some(worker) = self.settings_worker.as_ref() {
             for update in worker.drain_updates() {
                 let SettingsUpdate::SaveFailed(error) = update;
@@ -208,9 +276,12 @@ impl eframe::App for LowLabApp {
             if self.active_tab == MainTab::Develop {
                 self.develop_step = DevelopStep::DEFAULT_ACTIVE;
                 self.exit_technical_tools(false);
+                self.wb_ui.wb_pipette_active = false;
                 self.ensure_selected_file_opened();
             } else {
                 self.exit_technical_tools(true);
+                self.wb_ui.wb_pipette_active = false;
+                self.cancel_presets_dialog_if_open();
             }
         }
 
@@ -292,6 +363,9 @@ impl eframe::App for LowLabApp {
                             self.develop_step = step;
                             if step != DevelopStep::Technical {
                                 self.exit_technical_tools(true);
+                            }
+                            if step != DevelopStep::ExposureWb {
+                                self.wb_ui.wb_pipette_active = false;
                             }
                         }
                     }
@@ -383,10 +457,14 @@ impl eframe::App for LowLabApp {
             self.import = None;
         }
 
+        self.show_presets_modal(root_ui.ctx());
+
         self.persist_preferences();
 
         if matches!(self.state.status(), LoadStatus::Loading { .. })
             || self.state.is_rendering()
+            || self.wb_sample_in_flight
+            || self.state.has_preset_thumbs_in_flight()
             || self.state.lens_db().is_none()
             || self.library.is_loading()
             || self.import.is_some()
@@ -475,6 +553,9 @@ impl LowLabApp {
             self.develop_step = DevelopStep::DEFAULT_ACTIVE;
         }
         self.exit_technical_tools(false);
+        self.wb_ui.wb_pipette_active = false;
+        self.wb_sample_in_flight = false;
+        self.cancel_presets_dialog_if_open();
         self.file_info = FileInfo::from_path(&path);
         self.sidebar.select_file(path.clone());
         self.library.ensure_folder_for_file(&path);
@@ -689,6 +770,8 @@ impl LowLabApp {
                 false,
                 None,
                 &mut self.tech_ui,
+                &mut self.wb_ui,
+                &mut self.color_ui,
                 &tech_ctx,
             );
         };
@@ -702,6 +785,8 @@ impl LowLabApp {
                 false,
                 None,
                 &mut self.tech_ui,
+                &mut self.wb_ui,
+                &mut self.color_ui,
                 &tech_ctx,
             );
         }
@@ -718,6 +803,8 @@ impl LowLabApp {
                 true,
                 None,
                 &mut self.tech_ui,
+                &mut self.wb_ui,
+                &mut self.color_ui,
                 &tech_ctx,
             );
         };
@@ -730,6 +817,8 @@ impl LowLabApp {
                 true,
                 None,
                 &mut self.tech_ui,
+                &mut self.wb_ui,
+                &mut self.color_ui,
                 &tech_ctx,
             ),
             ActiveSidecarState::Failed(error) => develop::show(
@@ -740,6 +829,8 @@ impl LowLabApp {
                 false,
                 Some(error),
                 &mut self.tech_ui,
+                &mut self.wb_ui,
+                &mut self.color_ui,
                 &tech_ctx,
             ),
             ActiveSidecarState::Ready { sidecar, .. } => develop::show(
@@ -750,12 +841,43 @@ impl LowLabApp {
                 false,
                 None,
                 &mut self.tech_ui,
+                &mut self.wb_ui,
+                &mut self.color_ui,
                 &tech_ctx,
             ),
         }
     }
 
     fn handle_develop_ui_result(&mut self, result: DevelopUiResult) {
+        if result.open_presets_modal {
+            let open_info = self
+                .active_sidecar
+                .as_ref()
+                .and_then(|active| match &active.state {
+                    ActiveSidecarState::Ready { sidecar, .. } => sidecar
+                        .active_edit()
+                        .map(|e| (active.path.clone(), e.adjustments.clone())),
+                    _ => None,
+                });
+            if let Some((path, adjustments)) = open_info {
+                self.preset_dialog
+                    .open_with(adjustments.preset.clone(), Some(path.clone()));
+                let mut jobs = Vec::with_capacity(self.presets.len() + 1);
+                jobs.push(PresetThumbJob {
+                    preset_id: None,
+                    preset: None,
+                });
+                for def in &self.presets {
+                    jobs.push(PresetThumbJob {
+                        preset_id: Some(def.id.clone()),
+                        preset: Some(def.to_applied_preset()),
+                    });
+                }
+                self.state.request_preset_thumbs(path, adjustments, jobs);
+            } else {
+                self.preset_dialog.open_with(None, None);
+            }
+        }
         if result.tool_changed {
             self.crop_overlay.reset();
             self.spot_overlay.reset();
@@ -769,6 +891,174 @@ impl LowLabApp {
         }
         if result.changed {
             self.save_active_sidecar();
+        }
+    }
+
+    fn poll_presets(&mut self, ctx: &egui::Context) {
+        let Some(worker) = self.preset_worker.as_ref() else {
+            return;
+        };
+        for update in worker.drain_updates() {
+            match update {
+                PresetUpdate::Loaded { presets, warning } => {
+                    self.presets = presets;
+                    if let Some(msg) = warning {
+                        self.footer_message = Some(format!("Presets: {msg}"));
+                    }
+                    ctx.request_repaint();
+                }
+                PresetUpdate::Saved(Ok(def)) => {
+                    let def = *def;
+                    let name = def.name.clone();
+                    let new_job = PresetThumbJob {
+                        preset_id: Some(def.id.clone()),
+                        preset: Some(def.to_applied_preset()),
+                    };
+                    self.presets.retain(|p| p.id != def.id);
+                    self.presets.push(def);
+                    self.footer_message = Some(format!("Saved preset '{name}'"));
+                    self.preset_dialog.status_error = None;
+                    if self.preset_dialog.open {
+                        if let Some(active) = self.active_sidecar.as_ref() {
+                            if let ActiveSidecarState::Ready { sidecar, .. } = &active.state {
+                                if let Some(edit) = sidecar.active_edit() {
+                                    self.state.request_preset_thumbs(
+                                        active.path.clone(),
+                                        edit.adjustments.clone(),
+                                        vec![new_job],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                PresetUpdate::Saved(Err(error)) => {
+                    self.preset_dialog.status_error = Some(error.clone());
+                    self.footer_message = Some(format!("Could not save preset: {error}"));
+                    ctx.request_repaint();
+                }
+                PresetUpdate::Deleted { id, result } => {
+                    match result {
+                        Ok(()) => {
+                            self.presets.retain(|p| p.id != id);
+                            self.preset_dialog.remove_thumb(&id);
+                            self.footer_message = Some("Deleted user preset".to_string());
+                        }
+                        Err(error) => {
+                            self.preset_dialog.status_error = Some(error.clone());
+                            self.footer_message =
+                                Some(format!("Could not delete preset: {error}"));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    fn cancel_presets_dialog_if_open(&mut self) {
+        if !self.preset_dialog.open {
+            return;
+        }
+        self.preset_dialog.close_and_clear();
+        self.state.cancel_preset_thumbs();
+        let restore = self.preset_dialog.initial_preset.clone();
+        if let Some(active) = self.active_sidecar.as_mut() {
+            if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                if let Some(edit) = sidecar.active_edit_mut() {
+                    if edit.adjustments.preset != restore {
+                        edit.adjustments.preset = restore;
+                        self.dispatch_active_render(RenderMode::Final);
+                    }
+                }
+            }
+        }
+    }
+
+    fn show_presets_modal(&mut self, ctx: &egui::Context) {
+        if !self.preset_dialog.open {
+            return;
+        }
+        let active_preset = self
+            .active_sidecar
+            .as_ref()
+            .and_then(|active| match &active.state {
+                ActiveSidecarState::Ready { sidecar, .. } => sidecar
+                    .active_edit()
+                    .and_then(|edit| edit.adjustments.preset.clone()),
+                _ => None,
+            });
+        let res = preset_dialog::show(
+            ctx,
+            &mut self.preset_dialog,
+            &self.presets,
+            active_preset.as_ref(),
+        );
+
+        if let Some(next_preset) = res.preview_preset {
+            let mut changed = false;
+            if let Some(active) = self.active_sidecar.as_mut() {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        if edit.adjustments.preset != next_preset {
+                            edit.adjustments.preset = next_preset;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                self.dispatch_active_render(RenderMode::Final);
+            }
+        }
+
+        if let Some(name) = res.save_new_name {
+            let effective = self
+                .active_sidecar
+                .as_ref()
+                .and_then(|active| match &active.state {
+                    ActiveSidecarState::Ready { sidecar, .. } => sidecar
+                        .active_edit()
+                        .map(|edit| presets::compose_effective_look(&edit.adjustments)),
+                    _ => None,
+                });
+            if let Some((color, effects)) = effective {
+                if let Some(worker) = self.preset_worker.as_ref() {
+                    worker.save(name, color, effects);
+                } else {
+                    self.preset_dialog.status_error =
+                        Some("Preset worker is unavailable".to_string());
+                }
+            }
+        }
+
+        if let Some((id, path)) = res.delete_preset {
+            if let Some(worker) = self.preset_worker.as_ref() {
+                worker.delete(id, path);
+            }
+        }
+
+        if res.applied {
+            self.state.cancel_preset_thumbs();
+            self.save_active_sidecar();
+        } else if res.cancelled {
+            self.state.cancel_preset_thumbs();
+            let restore = self.preset_dialog.initial_preset.clone();
+            let mut reverted = false;
+            if let Some(active) = self.active_sidecar.as_mut() {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        if edit.adjustments.preset != restore {
+                            edit.adjustments.preset = restore;
+                            reverted = true;
+                        }
+                    }
+                }
+            }
+            if reverted {
+                self.dispatch_active_render(RenderMode::Final);
+            }
         }
     }
 
@@ -886,8 +1176,13 @@ impl LowLabApp {
         });
         let previous_step = self.develop_step;
         workflow_bar::show(ui, &mut self.develop_step, active_adjustments, is_raw);
-        if previous_step != self.develop_step && self.develop_step != DevelopStep::Technical {
-            self.exit_technical_tools(true);
+        if previous_step != self.develop_step {
+            if self.develop_step != DevelopStep::Technical {
+                self.exit_technical_tools(true);
+            }
+            if self.develop_step != DevelopStep::ExposureWb {
+                self.wb_ui.wb_pipette_active = false;
+            }
         }
         ui.separator();
 
@@ -918,6 +1213,7 @@ impl LowLabApp {
 
     fn info_line(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.set_min_height(18.0);
             match self.state.status() {
                 LoadStatus::Idle => match self.state.current() {
                     Some(current) => match &current.content {
@@ -984,6 +1280,26 @@ impl LowLabApp {
                     );
                 }
             }
+
+            // Right-aligned live calculation spinner whenever edits, WB
+            // sampling, or preset thumbnails are being computed on the worker.
+            let busy_tooltip = if matches!(self.state.status(), LoadStatus::Loading { .. }) {
+                None
+            } else if self.wb_sample_in_flight {
+                Some("Sampling white balance…")
+            } else if self.state.is_rendering() {
+                Some("Calculating image changes…")
+            } else if self.state.has_preset_thumbs_in_flight() {
+                Some("Rendering preset previews…")
+            } else {
+                None
+            };
+            if let Some(tooltip) = busy_tooltip {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Spinner::new().size(13.0))
+                        .on_hover_text(tooltip);
+                });
+            }
         });
     }
 
@@ -1010,7 +1326,11 @@ impl LowLabApp {
                 } else {
                     TechnicalTool::None
                 };
-                let overlay_active = overlay_tool != TechnicalTool::None;
+                let wb_pipette_overlay = sidecar_ready
+                    && pre_crop_size.is_some()
+                    && self.develop_step == DevelopStep::ExposureWb
+                    && self.wb_ui.wb_pipette_active;
+                let overlay_active = overlay_tool != TechnicalTool::None || wb_pipette_overlay;
                 let suppress_scroll_zoom = overlay_tool == TechnicalTool::SpotRemoval
                     && ui.input(|input| input.modifiers.shift);
 
@@ -1021,6 +1341,33 @@ impl LowLabApp {
                     overlay_active,
                     suppress_scroll_zoom,
                 );
+
+                if wb_pipette_overlay {
+                    let wb_res = wb_overlay::show(ui, &frame);
+                    if wb_res.exit_requested {
+                        self.wb_ui.wb_pipette_active = false;
+                    }
+                    if let Some((norm_x, norm_y)) = wb_res.sample_point {
+                        let technical = self
+                            .active_sidecar
+                            .as_ref()
+                            .filter(|active| active.path == current_path)
+                            .and_then(|active| match &active.state {
+                                ActiveSidecarState::Ready { sidecar, .. } => sidecar
+                                    .active_edit()
+                                    .map(|e| e.adjustments.technical.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        self.wb_sample_in_flight = true;
+                        self.state.sample_white_balance(
+                            current_path.clone(),
+                            norm_x,
+                            norm_y,
+                            technical,
+                        );
+                    }
+                }
 
                 match overlay_tool {
                     TechnicalTool::Crop => {

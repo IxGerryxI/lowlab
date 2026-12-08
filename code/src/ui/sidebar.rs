@@ -1,5 +1,5 @@
 //! The left sidebar: Library navigation with "Folders" and "Collections"
-//! expansion panels, plus the pinned "Import" button.
+//! expansion panels, plus the pinned "Import" and "Export" buttons.
 //!
 //! Pure presentation plus local navigation state. Clicks return a
 //! `SidebarAction` for the shell to dispatch — no image or worker access
@@ -15,7 +15,7 @@
 //! Root folders live in memory this phase; persistence arrives with the
 //! Phase 4 files/config story.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
@@ -23,8 +23,16 @@ use crate::core::fs_watch::RootWatcher;
 use crate::ui::folder_tree::{self, FolderTreeAction, TreeKind, TreeSelection, TreeState};
 use crate::ui::icons;
 
-/// Height of the strip holding the pinned Import button.
-const IMPORT_STRIP_HEIGHT: f32 = 36.0;
+/// Height of the bottom strip holding the stacked Import and Export buttons.
+const ACTION_STRIP_HEIGHT: f32 = 76.0;
+
+/// Live export progress displayed inside the disabled Export button.
+#[derive(Clone, Copy, Debug)]
+pub struct ExportButtonProgress<'a> {
+    pub done: usize,
+    pub total: usize,
+    pub current_file: &'a str,
+}
 
 /// A command routed out of the sidebar to the application shell.
 pub enum SidebarAction {
@@ -33,6 +41,8 @@ pub enum SidebarAction {
     ShowInFileManager(PathBuf),
     /// Open the import dialog.
     OpenImport,
+    /// Open the export dialog.
+    OpenExport,
 }
 
 /// Left-sidebar navigation state.
@@ -105,6 +115,10 @@ impl SidebarState {
         self.selected.as_ref()
     }
 
+    pub fn selected_folder(&self) -> Option<&Path> {
+        self.selected_folder.as_deref()
+    }
+
     pub fn select_file(&mut self, path: PathBuf) {
         let mut ancestor = path.parent();
         while let Some(folder) = ancestor {
@@ -116,24 +130,38 @@ impl SidebarState {
 }
 
 /// Renders the sidebar; returns a command if the user interacted with a
-/// file, a folder's context menu, or the Import button.
-pub fn show(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAction> {
+/// file, a folder's context menu, or the Import/Export buttons.
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &mut SidebarState,
+    export_progress: Option<ExportButtonProgress<'_>>,
+) -> Option<SidebarAction> {
     let mut action = None;
 
-    // The Import button pins to the bottom: a non-resizable bottom strip
-    // inside the sidebar panel; everything below renders above it.
-    egui::Panel::bottom("sidebar-import")
-        .exact_size(IMPORT_STRIP_HEIGHT)
+    // Import and Export pin to the bottom: a non-resizable bottom strip inside
+    // the sidebar panel; the folder tree scrolls above it.
+    egui::Panel::bottom("sidebar-actions")
+        .exact_size(ACTION_STRIP_HEIGHT)
         .resizable(false)
         .show(ui, |ui| {
+            let button_height = (ui.text_style_height(&egui::TextStyle::Button)
+                + 2.0 * ui.spacing().button_padding.y)
+                .max(22.0);
+            let width = ui.available_width();
             if ui
-                .add_sized(
-                    egui::vec2(ui.available_width(), 22.0),
-                    egui::Button::new("Import"),
-                )
+                .add_sized(egui::vec2(width, button_height), egui::Button::new("Import"))
                 .clicked()
             {
                 action = Some(SidebarAction::OpenImport);
+            }
+            ui.add_space(4.0);
+            if let Some(progress) = export_progress {
+                export_progress_button(ui, egui::vec2(width, button_height), progress);
+            } else if ui
+                .add_sized(egui::vec2(width, button_height), egui::Button::new("Export"))
+                .clicked()
+            {
+                action = Some(SidebarAction::OpenExport);
             }
         });
 
@@ -173,6 +201,60 @@ pub fn show(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAction
     }
 
     action
+}
+
+/// Renders the disabled Export button with an integrated progress bar while an
+/// export batch runs on the background thread.
+fn export_progress_button(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    progress: ExportButtonProgress<'_>,
+) {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let response = response.on_hover_cursor(egui::CursorIcon::Default);
+    let painter = ui.painter();
+    let visuals = ui.visuals();
+    let disabled = visuals.widgets.noninteractive;
+    let corner_radius = visuals.widgets.inactive.corner_radius;
+
+    // Disabled button frame background.
+    painter.rect_filled(rect, corner_radius, disabled.bg_fill);
+
+    // Progress bar fill clipped cleanly to the button interior.
+    let fraction = (progress.done as f32 / progress.total.max(1) as f32).clamp(0.0, 1.0);
+    let inner = rect.shrink(1.0);
+    if fraction > 0.0 && inner.width() > 0.0 && inner.height() > 0.0 {
+        let fill_rect = egui::Rect::from_min_max(
+            inner.min,
+            egui::pos2(inner.min.x + inner.width() * fraction, inner.max.y),
+        );
+        painter
+            .with_clip_rect(inner)
+            .rect_filled(fill_rect, corner_radius, visuals.selection.bg_fill);
+    }
+
+    painter.rect_stroke(
+        rect,
+        corner_radius,
+        disabled.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let label = format!("Exporting {}/{}", progress.done, progress.total);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::TextStyle::Button.resolve(ui.style()),
+        visuals.text_color(),
+    );
+
+    if !progress.current_file.is_empty() {
+        response.on_hover_text(format!(
+            "Exporting {}/{} — {}",
+            progress.done, progress.total, progress.current_file
+        ));
+    }
 }
 
 /// One expansion-panel header row: chevron, title, and a right-aligned "+"

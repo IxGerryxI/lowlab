@@ -296,6 +296,55 @@ pub fn render_preview_into(
     )
 }
 
+/// Renders a full-resolution camera-linear RAW buffer through all 5 pipeline
+/// stages (`1 -> 2 -> 3 -> 4 -> 5 -> sRGB`) for export, taking ownership of
+/// `image` so intermediate buffers are dropped immediately and peak RAM stays
+/// minimal on 45–60 MP sensors.
+///
+/// Explicit color-space transitions:
+/// `camera-linear RGB (f32)`
+///   -> Step 1 (`Technical`: lens, blemish, crop/straighten in camera-linear RGB)
+///   -> Step 2 (`Normalization`: WB + color matrix -> working linear Rec.709/sRGB,
+///      exposure, dehaze, tone shaping, clarity/texture)
+///   -> Step 3 (`Color Grading`: preset ⊕ user in working linear Rec.709/sRGB)
+///   -> Step 4 (`Masks`: local adjustments in working linear Rec.709/sRGB)
+///   -> Step 5 (`Effects`: preset ⊕ user in working linear Rec.709/sRGB)
+///   -> 8-bit sRGB output (`Vec<u8>`, `[width, height]`).
+pub fn render_full_export_srgb(
+    mut image: LinearRgbImage,
+    camera_wb: [f32; 3],
+    color_matrix: &ColorMatrix,
+    lens_profile: Option<&ResolvedLensProfile>,
+    adjustments: &AdjustmentState,
+) -> (Vec<u8>, [usize; 2]) {
+    if let Some(corrected) =
+        apply_lens_correction(&image, &adjustments.technical.lens, lens_profile)
+    {
+        image = corrected;
+    }
+    if !adjustments.technical.spots.is_empty() {
+        apply_blemish_removal(&mut image, &adjustments.technical.spots);
+    }
+    if let Some(cropped) =
+        apply_crop_and_straighten(&image, &adjustments.technical.crop, true, true)
+    {
+        image = cropped;
+    }
+
+    apply_normalization_stage(
+        &mut image,
+        camera_wb,
+        color_matrix,
+        &adjustments.normalization,
+    );
+    apply_steps_3_4_and_5(&mut image, adjustments);
+
+    let size = [image.width, image.height];
+    let rgb8 = encode_srgb_preview(&image);
+    drop(image);
+    (rgb8, size)
+}
+
 /// Builds the shared post-Step-2 linear preview base (`<= PRESET_THUMB_MAX_EDGE`)
 /// once for all cards in the Step 3 Preset gallery.
 ///
@@ -628,5 +677,104 @@ mod tests {
         // Neutral is chromatic (R > B), while B&W preset turns R == G == B.
         assert!(neutral_rgb[0] > neutral_rgb[2]);
         assert!((bw_rgb[0] as i16 - bw_rgb[2] as i16).abs() <= 1);
+    }
+
+    #[test]
+    fn render_full_export_srgb_matches_preview_pipeline_across_all_steps() {
+        use crate::core::sidecar::{
+            CropState, GrainState, LinearGradientMask, LocalAdjustments, LocalMask, MaskCombineOp,
+            MaskComponent, MaskShape, MasksState, SharpeningState,
+        };
+
+        let mut data = Vec::with_capacity(16 * 12 * 3);
+        for y in 0..12 {
+            for x in 0..16 {
+                data.push(0.15 + 0.04 * x as f32);
+                data.push(0.10 + 0.05 * y as f32);
+                data.push(0.20 + 0.02 * (x + y) as f32);
+            }
+        }
+        let source = LinearRgbImage::new(16, 12, data).unwrap();
+        let adjustments = AdjustmentState {
+            technical: TechnicalState {
+                crop: CropState {
+                    left: 0.125,
+                    top: 0.0,
+                    right: 0.875,
+                    bottom: 0.75,
+                    ..CropState::default()
+                },
+                ..TechnicalState::default()
+            },
+            normalization: NormalizationState {
+                exposure_ev: 0.35,
+                wb_temperature: 12.0,
+                contrast: 15.0,
+                ..NormalizationState::default()
+            },
+            color: ColorGradingState {
+                vibrance: 20.0,
+                saturation: 10.0,
+                ..ColorGradingState::default()
+            },
+            masks: MasksState {
+                items: vec![LocalMask {
+                    id: Uuid::new_v4(),
+                    name: "Top gradient".to_string(),
+                    enabled: true,
+                    invert: false,
+                    opacity: 80.0,
+                    components: vec![MaskComponent::new(
+                        MaskCombineOp::Add,
+                        MaskShape::LinearGradient(LinearGradientMask::default()),
+                    )],
+                    adjustments: LocalAdjustments {
+                        exposure_ev: 0.5,
+                        saturation: 15.0,
+                        ..LocalAdjustments::default()
+                    },
+                }],
+            },
+            effects: EffectsState {
+                sharpening: SharpeningState {
+                    amount: 40.0,
+                    ..SharpeningState::default()
+                },
+                grain: GrainState {
+                    amount: 15.0,
+                    ..GrainState::default()
+                },
+                ..EffectsState::default()
+            },
+            preset: Some(AppliedPreset {
+                id: "test:warm".to_string(),
+                name: "Warm".to_string(),
+                color: ColorGradingState {
+                    saturation: 8.0,
+                    ..ColorGradingState::default()
+                },
+                effects: EffectsState::default(),
+            }),
+        };
+
+        let mut scratch = Vec::new();
+        let preview_rgb = render_preview_into(
+            &source,
+            &mut scratch,
+            [1.6, 1.0, 1.3],
+            &ColorMatrix::IDENTITY,
+            &adjustments,
+        );
+        let (export_rgb, export_size) = render_full_export_srgb(
+            source,
+            [1.6, 1.0, 1.3],
+            &ColorMatrix::IDENTITY,
+            None,
+            &adjustments,
+        );
+
+        assert_eq!(export_size, [12, 9]);
+        assert_eq!(export_rgb.len(), export_size[0] * export_size[1] * 3);
+        assert_eq!(export_rgb, preview_rgb);
     }
 }

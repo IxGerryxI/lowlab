@@ -9,9 +9,12 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+use crate::core::export::{
+    ExportCollisionPolicy, DEFAULT_JPEG_QUALITY, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY,
+};
 use crate::core::import::ImportMode;
 
-const DATABASE_SCHEMA_VERSION: i64 = 2;
+const DATABASE_SCHEMA_VERSION: i64 = 3;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +54,12 @@ pub struct AppPreferences {
     pub library_sort: LibrarySort,
     /// Optional user directory containing additional Lensfun XML profile files.
     pub lensfun_dir: Option<PathBuf>,
+    /// Last directory used in the Export dialog.
+    pub export_dir: Option<PathBuf>,
+    /// Last JPEG quality (`1..=100`) used in the Export dialog.
+    pub export_quality: u8,
+    /// Last filename collision policy used in the Export dialog.
+    pub export_collision: ExportCollisionPolicy,
 }
 
 impl Default for AppPreferences {
@@ -64,6 +73,9 @@ impl Default for AppPreferences {
             import_mode: ImportMode::Move,
             library_sort: LibrarySort::CaptureDate,
             lensfun_dir: None,
+            export_dir: None,
+            export_quality: DEFAULT_JPEG_QUALITY,
+            export_collision: ExportCollisionPolicy::default(),
         }
     }
 }
@@ -198,18 +210,31 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
                 show_only_images INTEGER NOT NULL,
                 import_mode TEXT NOT NULL,
                 library_sort TEXT NOT NULL,
-                lensfun_dir BLOB
+                lensfun_dir BLOB,
+                export_dir BLOB,
+                export_quality INTEGER NOT NULL DEFAULT 90,
+                export_collision TEXT NOT NULL DEFAULT 'auto_rename'
             );
             CREATE TABLE IF NOT EXISTS library_roots (
                 position INTEGER PRIMARY KEY,
                 path BLOB NOT NULL UNIQUE
             );
-            PRAGMA user_version = 2;",
+            PRAGMA user_version = 3;",
         )?;
     } else if version == 1 {
         transaction.execute_batch(
             "ALTER TABLE app_preferences ADD COLUMN lensfun_dir BLOB;
-            PRAGMA user_version = 2;",
+            ALTER TABLE app_preferences ADD COLUMN export_dir BLOB;
+            ALTER TABLE app_preferences ADD COLUMN export_quality INTEGER NOT NULL DEFAULT 90;
+            ALTER TABLE app_preferences ADD COLUMN export_collision TEXT NOT NULL DEFAULT 'auto_rename';
+            PRAGMA user_version = 3;",
+        )?;
+    } else if version == 2 {
+        transaction.execute_batch(
+            "ALTER TABLE app_preferences ADD COLUMN export_dir BLOB;
+            ALTER TABLE app_preferences ADD COLUMN export_quality INTEGER NOT NULL DEFAULT 90;
+            ALTER TABLE app_preferences ADD COLUMN export_collision TEXT NOT NULL DEFAULT 'auto_rename';
+            PRAGMA user_version = 3;",
         )?;
     }
     transaction.commit()?;
@@ -220,7 +245,8 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
     let stored = connection
         .query_row(
             "SELECT folders_only, include_subfolders, separate_by_folder,
-                    show_only_images, import_mode, library_sort, lensfun_dir
+                    show_only_images, import_mode, library_sort, lensfun_dir,
+                    export_dir, export_quality, export_collision
              FROM app_preferences WHERE singleton = 1",
             [],
             |row| {
@@ -232,6 +258,9 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<Vec<u8>>>(6)?,
+                    row.get::<_, Option<Vec<u8>>>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
                 ))
             },
         )
@@ -244,6 +273,9 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         mode,
         sort,
         lensfun_dir_bytes,
+        export_dir_bytes,
+        export_quality_raw,
+        export_collision_raw,
     )) = stored
     else {
         return Ok(AppPreferences::default());
@@ -263,6 +295,13 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
             )))
         }
     };
+    let export_collision = ExportCollisionPolicy::parse_db_value(&export_collision_raw)
+        .ok_or_else(|| {
+            SettingsError::Invalid(format!("unknown export collision {export_collision_raw:?}"))
+        })?;
+    let export_quality = export_quality_raw
+        .clamp(i64::from(MIN_JPEG_QUALITY), i64::from(MAX_JPEG_QUALITY))
+        as u8;
     Ok(AppPreferences {
         library_roots: roots,
         folders_only,
@@ -272,6 +311,9 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         import_mode,
         library_sort: LibrarySort::parse(&sort)?,
         lensfun_dir: lensfun_dir_bytes.map(path_from_bytes),
+        export_dir: export_dir_bytes.map(path_from_bytes),
+        export_quality,
+        export_collision,
     })
 }
 
@@ -290,11 +332,18 @@ fn write_preferences_transaction(
     preferences: &AppPreferences,
 ) -> Result<(), SettingsError> {
     let lensfun_dir_bytes = preferences.lensfun_dir.as_deref().map(path_to_bytes);
+    let export_dir_bytes = preferences.export_dir.as_deref().map(path_to_bytes);
+    let export_quality = i64::from(
+        preferences
+            .export_quality
+            .clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
+    );
     transaction.execute(
         "INSERT INTO app_preferences
             (singleton, folders_only, include_subfolders, separate_by_folder,
-             show_only_images, import_mode, library_sort, lensfun_dir)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             show_only_images, import_mode, library_sort, lensfun_dir,
+             export_dir, export_quality, export_collision)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(singleton) DO UPDATE SET
             folders_only=excluded.folders_only,
             include_subfolders=excluded.include_subfolders,
@@ -302,7 +351,10 @@ fn write_preferences_transaction(
             show_only_images=excluded.show_only_images,
             import_mode=excluded.import_mode,
             library_sort=excluded.library_sort,
-            lensfun_dir=excluded.lensfun_dir",
+            lensfun_dir=excluded.lensfun_dir,
+            export_dir=excluded.export_dir,
+            export_quality=excluded.export_quality,
+            export_collision=excluded.export_collision",
         params![
             preferences.folders_only,
             preferences.include_subfolders,
@@ -314,6 +366,9 @@ fn write_preferences_transaction(
             },
             preferences.library_sort.as_db_value(),
             lensfun_dir_bytes,
+            export_dir_bytes,
+            export_quality,
+            preferences.export_collision.as_db_value(),
         ],
     )?;
     transaction.execute("DELETE FROM library_roots", [])?;
@@ -436,6 +491,9 @@ mod tests {
             import_mode: ImportMode::Copy,
             library_sort: LibrarySort::Rating,
             lensfun_dir: Some(PathBuf::from("/custom/lensfun")),
+            export_dir: Some(PathBuf::from("/exports/web")),
+            export_quality: 82,
+            export_collision: ExportCollisionPolicy::Overwrite,
         };
         worker.save(preferences.clone());
         drop(worker); // shutdown flushes the latest snapshot
@@ -447,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_database_to_v2_preserving_preferences() {
+    fn migrates_v1_database_to_v3_preserving_preferences() {
         let path = temporary_database();
         {
             let connection = Connection::open(&path).unwrap();
@@ -477,6 +535,44 @@ mod tests {
         assert_eq!(loaded.import_mode, ImportMode::Copy);
         assert_eq!(loaded.library_sort, LibrarySort::Rating);
         assert_eq!(loaded.lensfun_dir, None);
+        assert_eq!(loaded.export_dir, None);
+        assert_eq!(loaded.export_quality, DEFAULT_JPEG_QUALITY);
+        assert_eq!(loaded.export_collision, ExportCollisionPolicy::AutoRename);
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_v2_database_to_v3_preserving_preferences() {
+        let path = temporary_database();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        library_sort TEXT NOT NULL,
+                        lensfun_dir BLOB
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    INSERT INTO app_preferences VALUES (1, 0, 1, 0, 1, 'move', 'capture_date', X'2F6C656E73');
+                    PRAGMA user_version = 2;",
+                )
+                .unwrap();
+        }
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.lensfun_dir, Some(PathBuf::from("/lens")));
+        assert_eq!(loaded.export_dir, None);
+        assert_eq!(loaded.export_quality, DEFAULT_JPEG_QUALITY);
+        assert_eq!(loaded.export_collision, ExportCollisionPolicy::AutoRename);
         drop(worker);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

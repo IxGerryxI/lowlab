@@ -287,12 +287,19 @@ impl std::error::Error for LoadError {}
 
 /// Decodes `path` for on-screen preview at half resolution.
 ///
-/// Half resolution is the provisional Phase 1 preview strategy: full-size
-/// processing of 45–60 MP files takes 5–7 s and hundreds of MB (Phase 0
-/// spike), while half-size decoding stays around 1–2 s. The interactive
-/// preview strategy is an open Phase 2 design item; export (Phase 5) will
-/// run a full-resolution path on a worker.
+/// Half resolution keeps interactive decoding around 1–2 s on 45–60 MP sensors;
+/// full-resolution export uses [`load_full_raw`].
 pub fn load_preview(path: &Path) -> Result<LoadedRaw, LoadError> {
+    load_raw_camera_linear(path, true)
+}
+
+/// Decodes `path` at full sensor resolution (`half_size = false`) into
+/// camera-linear f32 RGB for high-fidelity export.
+pub fn load_full_raw(path: &Path) -> Result<LoadedRaw, LoadError> {
+    load_raw_camera_linear(path, false)
+}
+
+fn load_raw_camera_linear(path: &Path, half_size: bool) -> Result<LoadedRaw, LoadError> {
     let file_bytes = fs::read(path).map_err(|source| LoadError::Io {
         path: path.to_path_buf(),
         source,
@@ -303,7 +310,7 @@ pub fn load_preview(path: &Path) -> Result<LoadedRaw, LoadError> {
         message: error.to_string(),
     })?;
 
-    configure_camera_linear_output(&mut raw);
+    configure_camera_linear_output(&mut raw, half_size);
     raw.unpack().map_err(|error| LoadError::Decode {
         path: path.to_path_buf(),
         message: error.to_string(),
@@ -334,11 +341,11 @@ pub fn load_preview(path: &Path) -> Result<LoadedRaw, LoadError> {
 }
 
 /// Configures LibRaw for camera-linear RGB output (module docs).
-fn configure_camera_linear_output(raw: &mut RawImage) {
+fn configure_camera_linear_output(raw: &mut RawImage, half_size: bool) {
     raw.set_use_camera_wb(false);
     raw.set_use_camera_matrix(false);
     // Per rsraw docs: half_size must be set before unpack().
-    raw.set_half_size(true);
+    raw.set_half_size(half_size);
 
     let data = raw.as_mut();
     let params = &mut data.params;

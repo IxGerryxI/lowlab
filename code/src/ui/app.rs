@@ -11,11 +11,16 @@
 //! GPS sections once the RAW is decoded), and the viewport plus its info
 //! line in the center.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use eframe::egui;
 use uuid::Uuid;
 
+use crate::core::export::{
+    plan_export, run_export, summarize_export, ExportContext, ExportHandle, ExportUpdate,
+};
 use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::preset_worker::{PresetUpdate, PresetWorker};
 use crate::core::presets::{self, PresetDefinition};
@@ -28,6 +33,7 @@ use crate::ui::develop::{
     self, ColorGradingUiState, DevelopUiResult, ExposureWbUiState, MasksUiState, TechnicalContext,
     TechnicalTool, TechnicalUiState,
 };
+use crate::ui::export_dialog::{self, ExportDialogAction, ExportDialogState, ExportStartRequest};
 use crate::ui::file_info::{self, FileInfo};
 use crate::ui::filmstrip::{self, FilmstripState};
 use crate::ui::header::{self, MainTab};
@@ -37,7 +43,7 @@ use crate::ui::library::{LibraryAction, LibraryState};
 use crate::ui::mask_overlay::{self, MaskOverlaySettings, MaskOverlayState};
 use crate::ui::preset_dialog::{self, PresetDialogState};
 use crate::ui::settings::{self, SettingsDialogState};
-use crate::ui::sidebar::{self, SidebarAction, SidebarState};
+use crate::ui::sidebar::{self, ExportButtonProgress, SidebarAction, SidebarState};
 use crate::ui::sidecar_controls::{self, SidecarUiResult};
 use crate::ui::spot_overlay::{self, SpotOverlayState, SpotToolSettings};
 use crate::ui::viewport::ViewportState;
@@ -96,8 +102,21 @@ pub struct LowLabApp {
     /// The import dialog; `Some` while open. Dropped on close, taking its
     /// thumbnails, workers, and textures along.
     import: Option<ImportDialogState>,
-    /// One-line import summary, shown in the footer until the next one.
+    /// The export dialog; `Some` while open. Dropped immediately on close or
+    /// when export starts so its thumbnails and worker are freed at once.
+    export_dialog: Option<ExportDialogState>,
+    /// Background full-resolution export job currently running, rendered as a
+    /// progress bar inside the disabled sidebar Export button.
+    export_job: Option<RunningExport>,
+    /// One-line status summary (import/export/WB/errors), shown in the footer.
     footer_message: Option<String>,
+}
+
+struct RunningExport {
+    done: usize,
+    total: usize,
+    current_file: String,
+    handle: ExportHandle,
 }
 
 struct ActiveSidecar {
@@ -193,6 +212,8 @@ impl LowLabApp {
             settings_error,
             file_info: None,
             import: None,
+            export_dialog: None,
+            export_job: None,
         }
     }
 }
@@ -275,6 +296,15 @@ impl eframe::App for LowLabApp {
                 self.footer_message = Some(summary);
             }
         }
+
+        // Export dialog thumbnail/mount worker while open.
+        if let Some(dialog) = self.export_dialog.as_mut() {
+            dialog.poll(ctx);
+        }
+
+        // Background export job (runs after the dialog closes); drains
+        // progress non-blockingly and clears when finished.
+        self.poll_export_job(ctx);
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -309,30 +339,42 @@ impl eframe::App for LowLabApp {
                 }
             });
 
+        let mut sidebar_action = None;
         egui::Panel::left("sidebar-left")
             .default_size(LEFT_SIDEBAR_DEFAULT_WIDTH)
             .min_size(LEFT_SIDEBAR_MIN_WIDTH)
             .resizable(true)
-            .show(root_ui, |ui| match sidebar::show(ui, &mut self.sidebar) {
-                Some(SidebarAction::OpenFile(path)) => {
-                    self.open_file(path);
-                }
-                Some(SidebarAction::NavigateFolder(path)) => {
-                    self.active_tab = MainTab::Library;
-                    self.library.request_folder(path);
-                }
-                Some(SidebarAction::ShowInFileManager(path)) => {
-                    open_in_file_manager(&path);
-                }
-                Some(SidebarAction::OpenImport) => {
-                    self.import = Some(ImportDialogState::open(
-                        self.sidebar.roots(),
-                        self.preferences.import_mode,
-                        ui.ctx().clone(),
-                    ));
-                }
-                None => {}
+            .show(root_ui, |ui| {
+                let export_progress = self.export_job.as_ref().map(|job| ExportButtonProgress {
+                    done: job.done,
+                    total: job.total,
+                    current_file: &job.current_file,
+                });
+                sidebar_action = sidebar::show(ui, &mut self.sidebar, export_progress);
             });
+        match sidebar_action {
+            Some(SidebarAction::OpenFile(path)) => {
+                self.open_file(path);
+            }
+            Some(SidebarAction::NavigateFolder(path)) => {
+                self.active_tab = MainTab::Library;
+                self.library.request_folder(path);
+            }
+            Some(SidebarAction::ShowInFileManager(path)) => {
+                open_in_file_manager(&path);
+            }
+            Some(SidebarAction::OpenImport) => {
+                self.import = Some(ImportDialogState::open(
+                    self.sidebar.roots(),
+                    self.preferences.import_mode,
+                    root_ui.ctx().clone(),
+                ));
+            }
+            Some(SidebarAction::OpenExport) if self.export_job.is_none() => {
+                self.open_export_dialog(root_ui.ctx());
+            }
+            Some(SidebarAction::OpenExport) | None => {}
+        }
 
         let embedded_rating = self
             .current_image_metadata()
@@ -468,6 +510,21 @@ impl eframe::App for LowLabApp {
             self.import = None;
         }
 
+        let export_action = match self.export_dialog.as_mut() {
+            Some(dialog) => export_dialog::show(root_ui.ctx(), dialog),
+            None => ExportDialogAction::None,
+        };
+        match export_action {
+            ExportDialogAction::None => {}
+            ExportDialogAction::Cancel => {
+                self.export_dialog = None;
+            }
+            ExportDialogAction::StartExport(request) => {
+                self.export_dialog = None;
+                self.start_export(request, root_ui.ctx());
+            }
+        }
+
         self.show_presets_modal(root_ui.ctx());
 
         self.persist_preferences();
@@ -479,15 +536,155 @@ impl eframe::App for LowLabApp {
             || self.state.lens_db().is_none()
             || self.library.is_loading()
             || self.import.is_some()
+            || self.export_dialog.is_some()
         {
             // Pending decodes, live slider renders, and dialog-driven updates
             // need the loop to keep running.
             root_ui.ctx().request_repaint();
+        } else if self.export_job.is_some() {
+            // Export wakes the UI via callback on each update; a gentle
+            // fallback timer catches unexpected worker exits without busy-spin.
+            root_ui
+                .ctx()
+                .request_repaint_after(Duration::from_millis(250));
         }
     }
 }
 
 impl LowLabApp {
+    fn open_export_dialog(&mut self, ctx: &egui::Context) {
+        let initial_folder = self
+            .library
+            .folder()
+            .map(Path::to_path_buf)
+            .or_else(|| self.sidebar.selected_folder().map(Path::to_path_buf))
+            .or_else(|| {
+                self.file_info
+                    .as_ref()
+                    .and_then(|info| info.path.parent())
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| self.sidebar.roots().first().cloned());
+        let initial_selected = self
+            .file_info
+            .as_ref()
+            .map(|info| info.path.clone())
+            .or_else(|| self.state.current().map(|c| c.path().to_path_buf()))
+            .filter(|path| loader::is_importable_image(path));
+        self.export_dialog = Some(ExportDialogState::open(
+            self.sidebar.roots(),
+            initial_folder,
+            initial_selected,
+            self.preferences.export_dir.clone(),
+            self.preferences.export_quality,
+            self.preferences.export_collision,
+            ctx.clone(),
+        ));
+    }
+
+    fn start_export(&mut self, request: ExportStartRequest, ctx: &egui::Context) {
+        let next_dir = Some(request.settings.dest_folder.clone());
+        let next_quality = request.settings.clamped_quality();
+        let next_collision = request.settings.collision;
+        if self.preferences.export_dir != next_dir
+            || self.preferences.export_quality != next_quality
+            || self.preferences.export_collision != next_collision
+        {
+            self.preferences.export_dir = next_dir;
+            self.preferences.export_quality = next_quality;
+            self.preferences.export_collision = next_collision;
+            if let Some(worker) = self.settings_worker.as_ref() {
+                worker.save(self.preferences.clone());
+            }
+        }
+
+        let plan = plan_export(&request.files, &request.settings);
+        let total = plan.jobs.len();
+        if total == 0 {
+            self.footer_message = Some(summarize_export(
+                0,
+                plan.skipped.len(),
+                0,
+                request.settings.destination_folder().ok().as_deref(),
+            ));
+            return;
+        }
+
+        let mut in_memory_adjustments = HashMap::new();
+        if let Some(active) = self.active_sidecar.as_ref() {
+            if let ActiveSidecarState::Ready { sidecar, .. } = &active.state {
+                if let Some(edit) = sidecar.active_edit() {
+                    in_memory_adjustments.insert(active.path.clone(), edit.adjustments.clone());
+                }
+            }
+        }
+        let context = ExportContext {
+            lens_db: self.state.lens_db().cloned(),
+            lensfun_extra_dir: self.preferences.lensfun_dir.clone(),
+            in_memory_adjustments,
+        };
+        let wake_ctx = ctx.clone();
+        match run_export(plan, request.settings, context, move || {
+            wake_ctx.request_repaint();
+        }) {
+            Ok(handle) => {
+                self.export_job = Some(RunningExport {
+                    done: 0,
+                    total,
+                    current_file: String::new(),
+                    handle,
+                });
+                ctx.request_repaint();
+            }
+            Err(error) => {
+                self.footer_message = Some(format!("Could not start export: {error}"));
+            }
+        }
+    }
+
+    fn poll_export_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.export_job.as_mut() else {
+            return;
+        };
+        let mut finished_summary = None;
+        for update in job.handle.drain_updates() {
+            match update {
+                ExportUpdate::Progress {
+                    done,
+                    total,
+                    current_file,
+                } => {
+                    job.done = done;
+                    job.total = total;
+                    job.current_file = current_file;
+                    ctx.request_repaint();
+                }
+                ExportUpdate::Finished {
+                    exported,
+                    skipped,
+                    failed,
+                    destination,
+                } => {
+                    finished_summary = Some(summarize_export(
+                        exported,
+                        skipped,
+                        failed,
+                        destination.as_deref(),
+                    ));
+                }
+            }
+        }
+        if let Some(summary) = finished_summary {
+            self.export_job = None;
+            self.footer_message = Some(summary);
+            ctx.request_repaint();
+        } else if job.handle.is_finished() {
+            self.export_job = None;
+            self.footer_message = Some("Export stopped unexpectedly".to_string());
+            ctx.request_repaint();
+        }
+    }
+
     fn persist_preferences(&mut self) {
         let (include_subfolders, separate_by_folder, show_only_images, library_sort) =
             self.library.persistent_settings();
@@ -500,6 +697,9 @@ impl LowLabApp {
             import_mode: self.preferences.import_mode,
             library_sort,
             lensfun_dir: self.preferences.lensfun_dir.clone(),
+            export_dir: self.preferences.export_dir.clone(),
+            export_quality: self.preferences.export_quality,
+            export_collision: self.preferences.export_collision,
         };
         if preferences != self.preferences {
             self.preferences = preferences.clone();

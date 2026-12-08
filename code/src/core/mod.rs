@@ -2,6 +2,7 @@
 //! (AGENTS.md architecture).
 
 mod app_state;
+pub mod export;
 pub mod fs_watch;
 pub mod import;
 pub mod lens_db;

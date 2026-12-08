@@ -1,5 +1,13 @@
 # LowLab Changelog
 
+## 2026-12-08 — Phase 6 (Part 1): Full-Resolution sRGB JPEG Export
+
+- **Full-resolution decode & memory-minimal export pipeline** (`core/loader.rs`, `pipeline/preview.rs`, `pipeline/mod.rs`): added `load_full_raw` (`half_size = false`) sharing camera-linear LibRaw configuration with `load_preview`; added ownership-taking `render_full_export_srgb` executing all 5 pipeline stages (`Technical → Normalization → Color Grading → Masks → Effects → sRGB`) in place and dropping intermediate buffers immediately before JPEG encoding.
+- **Background export planner & worker** (`core/export.rs`, `core/mod.rs`): added `ExportSettings`, `ExportCollisionPolicy` (`AutoRename`, `Skip`, `Overwrite`), `plan_export`, `run_export`, and `ExportHandle` with atomic temp-file writes via `image::codecs::jpeg::JpegEncoder` (zero new crates), non-destructive source-overwrite protection, non-RAW upright JPEG export, Lensfun DB sharing, and active in-memory sidecar overrides (avoiding stale reads during the 300 ms `SidecarWorker` debounce).
+- **Settings SQLite v3 migration** (`core/settings.rs`): bumped `settings.sqlite3` to schema v3 (`export_dir`, `export_quality`, `export_collision`) with non-destructive v1→v3 and v2→v3 migrations and round-trip tests.
+- **Export modal & sidebar inline progress button** (`ui/export_dialog.rs`, `ui/sidebar.rs`, `ui/library.rs`, `ui/app.rs`, `ui/mod.rs`): placed **Export** directly below **Import** in the bottom-pinned sidebar strip; built a 90%-viewport 3-column Export dialog (Library folders tree, multi-folder thumbnail selection grid with pre-selected active image and `Select all` / `Deselect folder` / `Clear all`, right settings panel with JPEG quality slider `1–100`, collision policy radios, path input, mounted-drives folder tree, and optional new subfolder). Clicking **Export** closes the dialog immediately, disables the sidebar Export button, and renders a live progress bar (`Exporting X/Y` + filename tooltip) inside the button until completion, posting a summary to the footer.
+- **Verification (WSL Ubuntu):** `cargo build` (0 warnings), `cargo test` (185 passed, 0 failed, 2 ignored), and `cargo clippy --all-targets` (0 warnings in touched/new files).
+
 ## 2026-12-07 — Phase 5: Step 4 Local Adjustments / Masks
 
 - **Sidecar v1 mask schema** (`core/sidecar.rs`): added `[edits.adjustments.masks]` (`MasksState`, `LocalMask`, `MaskComponent` with `Add`/`Subtract`/`Intersect`, `MaskShape` for `LinearGradient`, `RadialGradient`, `Brush`, and `LuminanceRange`, plus 14-slider `LocalAdjustments`), omitted when empty, range-validated, and round-trip tested.

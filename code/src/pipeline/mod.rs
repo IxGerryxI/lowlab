@@ -40,6 +40,7 @@ pub use lens::{
     VignettingModel,
 };
 pub use preview::{
-    apply_color_grading_into, apply_normalization_into, render_post_step2_into,
-    render_post_step3_into, render_preset_thumb_into, render_preview_into, PRESET_THUMB_MAX_EDGE,
+    apply_color_grading_into, apply_normalization_into, render_full_export_srgb,
+    render_post_step2_into, render_post_step3_into, render_preset_thumb_into, render_preview_into,
+    PRESET_THUMB_MAX_EDGE,
 };

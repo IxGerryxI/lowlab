@@ -6,6 +6,7 @@ mod crop_overlay;
 mod cull_dialog;
 mod curve_widget;
 mod develop;
+mod export_dialog;
 mod file_info;
 mod filmstrip;
 mod folder_tree;

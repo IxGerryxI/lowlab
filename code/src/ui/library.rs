@@ -120,6 +120,10 @@ impl LibraryState {
         self.request_listing(folder);
     }
 
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
     /// Ensures the Library folder listing covers `file` (e.g. when opening a
     /// photo via CLI or directly from the folder tree without first clicking
     /// its folder), so the Develop filmstrip always shows its folder siblings.

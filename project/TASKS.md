@@ -13,7 +13,14 @@
   - [x] Step 4 Develop UI, icons & interactive viewport overlay (`assets/icons/mask-*.svg`, `eye*.svg`, `src/ui/icons.rs`, `src/ui/workflow_bar.rs`, `src/ui/mask_overlay.rs`, `src/ui/develop.rs`, `src/ui/app.rs`): enabled Step 4 in 5-chevron bar, mask & component lists (`+ Add`/`− Sub`/`∩ Int`), inline mask renaming, interactive Luminance Range bar, 14 local sliders, draggable Linear/Radial handles, live dual-ring Brush cursor (`[`/`]` & `Shift+Scroll`, `Ctrl+Z`), and ruby-lith overlay (`O` + Auto while editing).
   - [x] Automated verification (WSL Ubuntu): `cargo build` (0 warnings), `cargo test` (172 passed, 0 failed, 2 ignored), `cargo clippy --all-targets` (0 warnings in touched/new files).
   - [ ] Manual GUI check on real RAW images (Linear/Radial/Brush/Luminance masks, Add/Subtract/Intersect composition, `O`/Auto red overlay, preset isolation, sidecar reload persistence).
-- **Phase 6 (Next) — Export & Packaging:** Full-res sRGB JPEG export + quality slider, Settings dialog, standalone binary / AppImage.
+- **Phase 6 (In progress) — Export & Packaging:**
+  - [x] Full-resolution RAW decode (`src/core/loader.rs`) and ownership-taking 5-step export render stage (`src/pipeline/preview.rs`, `src/pipeline/mod.rs`) dropping intermediate buffers immediately for 45–60 MP RAM efficiency.
+  - [x] Background export planner & worker (`src/core/export.rs`): full-res sRGB JPEG encoding (`image::codecs::jpeg::JpegEncoder`, zero new crates), quality `1–100`, configurable collision policy (`AutoRename` default / `Skip` / `Overwrite` with source-overwrite protection), atomic temp-file writes, Lensfun DB reuse, and in-memory active sidecar override.
+  - [x] Settings schema v3 migration (`src/core/settings.rs`): persists `export_dir`, `export_quality`, and `export_collision` with v1/v2 → v3 migrations.
+  - [x] Export modal & sidebar inline progress button (`src/ui/export_dialog.rs`, `src/ui/sidebar.rs`, `src/ui/library.rs`, `src/ui/app.rs`): Export button directly below Import, 3-column 90%-viewport modal (Library folders tree, multi-folder thumbnail grid with Select all / Deselect folder / Clear all, JPEG quality/collision/mounted-drives destination panel), immediate close on Export click with disabled Export button showing live progress bar + current-file tooltip, and completion summary in footer.
+  - [x] Automated verification (WSL Ubuntu): `cargo build` (0 warnings), `cargo test` (185 passed, 0 failed, 2 ignored), `cargo clippy --all-targets` (0 warnings in touched/new files).
+  - [ ] Manual GUI check on real RAW images (multi-folder selection, dialog close + disabled progress bar button, full-res edit parity, collision policies, preference persistence).
+  - [ ] Remaining Phase 6 items: complete Settings dialog polish, standalone binary / AppImage packaging, pre-release LibRaw license review.
 
 ## Open design items (for their phases, not actionable yet)
 

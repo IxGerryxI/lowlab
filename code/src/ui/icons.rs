@@ -225,6 +225,16 @@ impl StepIcon {
     }
 }
 
+/// Monochrome SVG image for a `StepIcon` (used in tool buttons and menus).
+pub fn step_icon_image(
+    icon: StepIcon,
+    size: f32,
+    tint: egui::Color32,
+) -> egui::Image<'static> {
+    let (uri, bytes) = icon.asset();
+    svg_image(uri, bytes, egui::vec2(size, size), tint)
+}
+
 /// Compact inline visibility (eye / eye-off) toggle button for Step 4 mask rows.
 pub fn eye_toggle_button(ui: &mut egui::Ui, visible: bool, tooltip: &str) -> egui::Response {
     let (uri, bytes, tint) = if visible {
@@ -255,6 +265,69 @@ pub fn mask_op_icon(
         }
     };
     svg_image(uri, bytes, egui::vec2(size, size), tint)
+}
+
+/// Compact `+` icon menu button used on Step 4 `Masks` and `Components` headers.
+pub fn plus_menu_button<R>(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    tooltip: &str,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<egui::InnerResponse<R>> {
+    let tint = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let icon = svg_image("bytes://mask-op-add.svg", MASK_OP_ADD, egui::vec2(14.0, 14.0), tint);
+    let original_padding = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+    let button = egui::Button::image(icon)
+        .frame(false)
+        .min_size(egui::vec2(22.0, 22.0));
+    let menu = if enabled {
+        let (response, inner) =
+            egui::containers::menu::MenuButton::from_button(button).ui(ui, |menu_ui| {
+                menu_ui.style_mut().spacing.button_padding = original_padding;
+                content(menu_ui)
+            });
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tooltip);
+        inner
+    } else {
+        ui.add_enabled(false, button)
+            .on_disabled_hover_text(tooltip);
+        None
+    };
+    ui.spacing_mut().button_padding = original_padding;
+    menu
+}
+
+/// Compact frameless menu button showing a component's boolean combine icon
+/// (`Add` / `Subtract` / `Intersect`), opening a mode picker on click.
+pub fn mask_op_menu_button<R>(
+    ui: &mut egui::Ui,
+    op: crate::core::sidecar::MaskCombineOp,
+    tint: egui::Color32,
+    tooltip: &str,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<egui::InnerResponse<R>> {
+    let original_padding = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+    let button = egui::Button::image(mask_op_icon(op, 12.0, tint))
+        .frame(false)
+        .min_size(egui::vec2(20.0, 20.0));
+    let (response, menu) =
+        egui::containers::menu::MenuButton::from_button(button).ui(ui, |menu_ui| {
+            menu_ui.style_mut().spacing.button_padding = original_padding;
+            content(menu_ui)
+        });
+    ui.spacing_mut().button_padding = original_padding;
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    menu
 }
 
 /// Compact square icon toggle/action button (`30×28 px`, 18px SVG) for tool

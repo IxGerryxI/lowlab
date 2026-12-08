@@ -151,6 +151,12 @@ pub struct ColorGradingUiState {
 pub struct MasksUiState {
     pub selected_mask_id: Option<Uuid>,
     pub selected_component_id: Option<Uuid>,
+    /// Whether the selected mask's accordion (Opacity, Components, Local
+    /// Adjustments) is currently expanded.
+    pub mask_accordion_open: bool,
+    /// Whether the selected component's accordion (shape settings) is
+    /// currently expanded inside the mask accordion.
+    pub component_accordion_open: bool,
     pub show_overlay: bool,
     pub auto_show_overlay: bool,
     /// True during the current frame while dragging radial feather or luminance
@@ -162,6 +168,7 @@ pub struct MasksUiState {
     pub brush_flow: f32,
     pub renaming_mask_id: Option<Uuid>,
     pub rename_buffer: String,
+    rename_focus_pending: bool,
 }
 
 impl Default for MasksUiState {
@@ -169,6 +176,8 @@ impl Default for MasksUiState {
         Self {
             selected_mask_id: None,
             selected_component_id: None,
+            mask_accordion_open: true,
+            component_accordion_open: true,
             show_overlay: false,
             auto_show_overlay: true,
             sidebar_editing_active: false,
@@ -178,6 +187,7 @@ impl Default for MasksUiState {
             brush_flow: DEFAULT_BRUSH_FLOW,
             renaming_mask_id: None,
             rename_buffer: String::new(),
+            rename_focus_pending: false,
         }
     }
 }
@@ -186,9 +196,12 @@ impl MasksUiState {
     pub fn reset_selection(&mut self) {
         self.selected_mask_id = None;
         self.selected_component_id = None;
+        self.mask_accordion_open = true;
+        self.component_accordion_open = true;
         self.sidebar_editing_active = false;
         self.renaming_mask_id = None;
         self.rename_buffer.clear();
+        self.rename_focus_pending = false;
     }
 }
 
@@ -2228,6 +2241,16 @@ struct MasksStepResult {
     needs_render: bool,
 }
 
+enum MaskAction {
+    Duplicate { idx: usize, invert: bool },
+    Delete { idx: usize },
+}
+
+enum ComponentAction {
+    Duplicate { idx: usize, invert: bool },
+    Delete { idx: usize },
+}
+
 fn show_masks_step(
     ui: &mut egui::Ui,
     masks: &mut MasksState,
@@ -2246,52 +2269,61 @@ fn show_masks_step(
         masks_ui.selected_mask_id = masks.items.first().map(|m| m.id);
     }
 
-    // 1. Create Mask toolbar (Linear, Radial, Brush, Luminance).
-    type ShapeFactory = fn() -> MaskShape;
+    // 1. Masks headline + "+" creation menu.
     let can_add_mask = masks.items.len() < MAX_MASKS;
+    let heading = if masks.items.is_empty() {
+        "Masks".to_string()
+    } else {
+        format!("Masks ({})", masks.items.len())
+    };
+    let add_tooltip = if can_add_mask {
+        "Add mask"
+    } else {
+        "Maximum number of masks reached"
+    };
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("New Mask")
+            egui::RichText::new(heading)
                 .size(GROUP_HEADER_SIZE)
                 .weak()
                 .strong(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let creators: [(StepIcon, &str, ShapeFactory); 4] = [
-                (StepIcon::MaskLuma, "Add Luminance Range mask", || {
-                    MaskShape::LuminanceRange(LuminanceRangeMask::default())
-                }),
-                (StepIcon::MaskBrush, "Add Brush mask", || {
-                    MaskShape::Brush(BrushMask::default())
-                }),
-                (StepIcon::MaskRadial, "Add Radial Gradient mask", || {
-                    MaskShape::RadialGradient(RadialGradientMask::default())
-                }),
-                (StepIcon::MaskLinear, "Add Linear Gradient mask", || {
-                    MaskShape::LinearGradient(LinearGradientMask::default())
-                }),
-            ];
-            for (icon, tooltip, make_shape) in creators {
-                if icons::icon_toggle_button(ui, icon, false, can_add_mask, tooltip).clicked() {
-                    let shape = make_shape();
-                    let name = masks.next_default_name(shape.default_mask_prefix());
+            icons::plus_menu_button(ui, can_add_mask, add_tooltip, |menu_ui| {
+                if let Some(shape) = show_mask_shape_menu(menu_ui) {
+                    let name = masks.next_mask_name();
                     let new_mask = LocalMask::new(name, shape);
                     let mask_id = new_mask.id;
                     let comp_id = new_mask.components.first().map(|c| c.id);
                     masks.items.push(new_mask);
                     masks_ui.selected_mask_id = Some(mask_id);
                     masks_ui.selected_component_id = comp_id;
+                    masks_ui.mask_accordion_open = true;
+                    masks_ui.component_accordion_open = true;
                     res.changed = true;
                     res.needs_render = true;
                 }
-            }
+            });
         });
     });
 
-    ui.add_space(4.0);
+    if masks.items.is_empty() {
+        ui.add_space(6.0);
+        indented_section(ui, |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Click + to create a Linear Gradient, Radial Gradient, Brush, or Luminance Range mask.",
+                )
+                .size(12.0)
+                .weak(),
+            );
+        });
+        return res;
+    }
 
-    // 2. Overlay visualization controls.
+    // 2. Overlay visualization controls (kept above the mask list so they stay
+    // reachable even when a mask's Local Adjustments accordion is expanded).
+    ui.add_space(4.0);
     indented_section(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -2309,164 +2341,417 @@ fn show_masks_step(
         });
     });
 
-    if masks.items.is_empty() {
-        ui.add_space(8.0);
-        indented_section(ui, |ui| {
-            ui.label(
-                egui::RichText::new(
-                    "Create a Linear Gradient, Radial Gradient, Brush, or Luminance Range mask above to apply local adjustments.",
-                )
-                .size(12.0)
-                .weak(),
-            );
-        });
-        return res;
-    }
-
-    ui.add_space(6.0);
-    ui.separator();
     ui.add_space(6.0);
 
-    // 3. Mask List.
-    ui.label(
-        egui::RichText::new(format!("Masks ({})", masks.items.len()))
-            .size(GROUP_HEADER_SIZE)
-            .weak()
-            .strong(),
-    );
-    ui.add_space(4.0);
+    // 3. Mask list (with inline accordion for Opacity, Components & Local Adjustments).
+    let can_duplicate_mask = masks.items.len() < MAX_MASKS;
+    let mut pending_mask_action: Option<MaskAction> = None;
 
-    let mut delete_mask_idx: Option<usize> = None;
     indented_section(ui, |ui| {
         for (idx, mask) in masks.items.iter_mut().enumerate() {
-            let is_selected = masks_ui.selected_mask_id == Some(mask.id);
-            let row_fill = if is_selected {
-                ui.visuals().selection.bg_fill.gamma_multiply(0.55)
-            } else {
-                egui::Color32::TRANSPARENT
-            };
-            let row_stroke = if is_selected {
-                egui::Stroke::new(1.0, ui.visuals().selection.stroke.color)
-            } else {
-                egui::Stroke::NONE
-            };
+            ui.push_id(mask.id, |ui| {
+                let is_selected = masks_ui.selected_mask_id == Some(mask.id);
+                let is_expanded = is_selected && masks_ui.mask_accordion_open;
 
-            egui::Frame::NONE
-                .fill(row_fill)
-                .stroke(row_stroke)
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(4, 2))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if icons::eye_toggle_button(
-                            ui,
-                            mask.enabled,
-                            if mask.enabled {
-                                "Hide mask effect"
-                            } else {
-                                "Enable mask effect"
-                            },
-                        )
-                        .clicked()
-                        {
-                            mask.enabled = !mask.enabled;
-                            res.changed = true;
-                            res.needs_render = true;
-                        }
+                let row_fill = if is_selected {
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.45)
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                let row_stroke = if is_selected {
+                    egui::Stroke::new(1.0, ui.visuals().selection.stroke.color)
+                } else {
+                    egui::Stroke::NONE
+                };
 
-                        if masks_ui.renaming_mask_id == Some(mask.id) {
-                            let edit_resp = ui.add(
-                                egui::TextEdit::singleline(&mut masks_ui.rename_buffer)
-                                    .desired_width((ui.available_width() - 32.0).max(60.0))
-                                    .font(egui::FontId::proportional(12.5)),
-                            );
-                            let commit = edit_resp.lost_focus()
-                                || ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                            if cancel {
-                                masks_ui.renaming_mask_id = None;
-                            } else if commit {
-                                let trimmed = masks_ui.rename_buffer.trim();
-                                if !trimmed.is_empty() && trimmed != mask.name {
-                                    mask.name = trimmed.to_string();
-                                    res.changed = true;
-                                }
-                                masks_ui.renaming_mask_id = None;
-                            }
-                        } else {
-                            let label_text = if !mask.adjustments.is_neutral() {
-                                format!("{} •", mask.name)
+                egui::Frame::NONE
+                    .fill(row_fill)
+                    .stroke(row_stroke)
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(4, 3))
+                    .show(ui, |ui| {
+                        // Header row: chevron + eye + full-width clickable/right-clickable label.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+
+                            let chevron_tooltip = if is_expanded {
+                                "Collapse mask details"
                             } else {
-                                mask.name.clone()
+                                "Expand mask details"
                             };
-                            let mut text = egui::RichText::new(label_text).size(12.5);
-                            if !mask.enabled {
-                                text = text.weak();
-                            } else if is_selected {
-                                text = text.strong();
+                            if accordion_chevron(ui, is_expanded, chevron_tooltip).clicked() {
+                                if is_selected {
+                                    masks_ui.mask_accordion_open = !masks_ui.mask_accordion_open;
+                                } else {
+                                    masks_ui.selected_mask_id = Some(mask.id);
+                                    masks_ui.selected_component_id =
+                                        mask.components.first().map(|c| c.id);
+                                    masks_ui.mask_accordion_open = true;
+                                    res.needs_render = true;
+                                }
                             }
-                            let label_resp = ui
-                                .add(
-                                    egui::Label::new(text)
-                                        .truncate()
-                                        .sense(egui::Sense::click()),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Click to select · Double-click to rename");
-                            if label_resp.double_clicked() {
-                                masks_ui.selected_mask_id = Some(mask.id);
-                                masks_ui.renaming_mask_id = Some(mask.id);
-                                masks_ui.rename_buffer = mask.name.clone();
-                            } else if label_resp.clicked() && !is_selected {
-                                masks_ui.selected_mask_id = Some(mask.id);
-                                masks_ui.selected_component_id =
-                                    mask.components.first().map(|c| c.id);
+
+                            if icons::eye_toggle_button(
+                                ui,
+                                mask.enabled,
+                                if mask.enabled {
+                                    "Hide mask effect"
+                                } else {
+                                    "Enable mask effect"
+                                },
+                            )
+                            .clicked()
+                            {
+                                mask.enabled = !mask.enabled;
+                                res.changed = true;
                                 res.needs_render = true;
                             }
-                        }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().button_padding = egui::vec2(4.0, 1.0);
-                            if ui
-                                .button(egui::RichText::new("×").size(12.0))
-                                .on_hover_text("Delete mask")
-                                .clicked()
-                            {
-                                delete_mask_idx = Some(idx);
+                            if masks_ui.renaming_mask_id == Some(mask.id) {
+                                let edit_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut masks_ui.rename_buffer)
+                                        .desired_width(ui.available_width().max(60.0))
+                                        .font(egui::FontId::proportional(12.5)),
+                                );
+                                if masks_ui.rename_focus_pending {
+                                    edit_resp.request_focus();
+                                    masks_ui.rename_focus_pending = false;
+                                }
+                                let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                let commit = edit_resp.lost_focus()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if cancel {
+                                    masks_ui.renaming_mask_id = None;
+                                } else if commit {
+                                    let trimmed = masks_ui.rename_buffer.trim();
+                                    if !trimmed.is_empty() && trimmed != mask.name {
+                                        mask.name = trimmed.to_string();
+                                        res.changed = true;
+                                    }
+                                    masks_ui.renaming_mask_id = None;
+                                }
+                            } else {
+                                let mut label_text = mask.name.clone();
+                                if mask.invert {
+                                    label_text.push_str(" (inv)");
+                                }
+                                if !mask.adjustments.is_neutral() {
+                                    label_text.push_str(" •");
+                                }
+                                let text_color = if !mask.enabled {
+                                    ui.visuals().weak_text_color()
+                                } else if is_selected {
+                                    ui.visuals().strong_text_color()
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let label_resp = row_clickable_label(
+                                    ui,
+                                    &label_text,
+                                    12.5,
+                                    text_color,
+                                    "Click to select · Double-click to rename · Right-click for options",
+                                );
+                                if label_resp.double_clicked() {
+                                    masks_ui.selected_mask_id = Some(mask.id);
+                                    masks_ui.renaming_mask_id = Some(mask.id);
+                                    masks_ui.rename_buffer = mask.name.clone();
+                                    masks_ui.rename_focus_pending = true;
+                                } else if label_resp.clicked() && !is_selected {
+                                    masks_ui.selected_mask_id = Some(mask.id);
+                                    masks_ui.selected_component_id =
+                                        mask.components.first().map(|c| c.id);
+                                    res.needs_render = true;
+                                }
+                                label_resp.context_menu(|menu_ui| {
+                                    show_mask_context_menu(
+                                        menu_ui,
+                                        idx,
+                                        mask,
+                                        can_duplicate_mask,
+                                        &mut pending_mask_action,
+                                        &mut res,
+                                    );
+                                });
                             }
                         });
+
+                        // Accordion body: Opacity, Components (with nested component
+                        // accordions) & Local Adjustments.
+                        if is_expanded {
+                            show_mask_accordion_body(ui, mask, masks_ui, &mut res);
+                        }
                     });
-                });
+            });
+            ui.add_space(2.0);
         }
     });
 
-    if let Some(idx) = delete_mask_idx {
-        let removed_id = masks.items[idx].id;
-        masks.items.remove(idx);
-        if masks_ui.selected_mask_id == Some(removed_id) {
-            masks_ui.selected_mask_id = masks
-                .items
-                .get(idx.saturating_sub(1))
-                .or_else(|| masks.items.first())
-                .map(|m| m.id);
-            masks_ui.selected_component_id = None;
+    if let Some(action) = pending_mask_action {
+        match action {
+            MaskAction::Duplicate { idx, invert } => {
+                if idx < masks.items.len() && masks.items.len() < MAX_MASKS {
+                    let name = masks.next_duplicate_name(&masks.items[idx].name, invert);
+                    let dup = masks.items[idx].duplicate(name, invert);
+                    let new_id = dup.id;
+                    let new_comp_id = dup.components.first().map(|c| c.id);
+                    masks.items.insert(idx + 1, dup);
+                    masks_ui.selected_mask_id = Some(new_id);
+                    masks_ui.selected_component_id = new_comp_id;
+                    masks_ui.mask_accordion_open = true;
+                    masks_ui.component_accordion_open = true;
+                    res.changed = true;
+                    res.needs_render = true;
+                }
+            }
+            MaskAction::Delete { idx } => {
+                if idx < masks.items.len() {
+                    let removed_id = masks.items[idx].id;
+                    masks.items.remove(idx);
+                    if masks_ui.selected_mask_id == Some(removed_id) {
+                        masks_ui.selected_mask_id = masks
+                            .items
+                            .get(idx.saturating_sub(1))
+                            .or_else(|| masks.items.first())
+                            .map(|m| m.id);
+                        masks_ui.selected_component_id = None;
+                    }
+                    if masks_ui.renaming_mask_id == Some(removed_id) {
+                        masks_ui.renaming_mask_id = None;
+                        masks_ui.rename_focus_pending = false;
+                    }
+                    res.changed = true;
+                    res.needs_render = true;
+                }
+            }
         }
-        if masks_ui.renaming_mask_id == Some(removed_id) {
-            masks_ui.renaming_mask_id = None;
+    }
+
+    // Keep selected_component_id valid even when the accordion is collapsed
+    // (viewport overlay relies on it).
+    if let Some(mask) = masks_ui
+        .selected_mask_id
+        .and_then(|id| masks.items.iter().find(|m| m.id == id))
+    {
+        if masks_ui
+            .selected_component_id
+            .is_some_and(|cid| !mask.components.iter().any(|c| c.id == cid))
+        {
+            masks_ui.selected_component_id = mask.components.first().map(|c| c.id);
+        } else if masks_ui.selected_component_id.is_none() {
+            masks_ui.selected_component_id = mask.components.first().map(|c| c.id);
         }
+    }
+
+    res
+}
+
+fn show_mask_shape_menu(menu_ui: &mut egui::Ui) -> Option<MaskShape> {
+    type ShapeFactory = fn() -> MaskShape;
+    let choices: [(StepIcon, &str, ShapeFactory); 4] = [
+        (StepIcon::MaskLinear, "Linear Gradient", || {
+            MaskShape::LinearGradient(LinearGradientMask::default())
+        }),
+        (StepIcon::MaskRadial, "Radial Gradient", || {
+            MaskShape::RadialGradient(RadialGradientMask::default())
+        }),
+        (StepIcon::MaskBrush, "Brush", || {
+            MaskShape::Brush(BrushMask::default())
+        }),
+        (StepIcon::MaskLuma, "Luminance Range", || {
+            MaskShape::LuminanceRange(LuminanceRangeMask::default())
+        }),
+    ];
+    let tint = menu_ui.visuals().text_color();
+    let mut picked = None;
+    for (icon, label, make_shape) in choices {
+        let btn = egui::Button::image_and_text(
+            icons::step_icon_image(icon, 14.0, tint),
+            egui::RichText::new(label).size(12.5),
+        );
+        if menu_ui.add(btn).clicked() {
+            picked = Some(make_shape());
+            menu_ui.close();
+        }
+    }
+    picked
+}
+
+fn show_combine_op_menu_items(menu_ui: &mut egui::Ui, current: &mut MaskCombineOp) -> bool {
+    let mut changed = false;
+    for op in [
+        MaskCombineOp::Add,
+        MaskCombineOp::Subtract,
+        MaskCombineOp::Intersect,
+    ] {
+        let is_active = *current == op;
+        let tint = if is_active {
+            menu_ui.visuals().strong_text_color()
+        } else {
+            menu_ui.visuals().text_color()
+        };
+        let label = if is_active {
+            format!("{} ✓", op.label())
+        } else {
+            op.label().to_string()
+        };
+        let btn = egui::Button::image_and_text(
+            icons::mask_op_icon(op, 12.0, tint),
+            egui::RichText::new(label).size(12.5),
+        );
+        if menu_ui.add(btn).clicked() {
+            if *current != op {
+                *current = op;
+                changed = true;
+            }
+            menu_ui.close();
+        }
+    }
+    changed
+}
+
+fn accordion_chevron(ui: &mut egui::Ui, open: bool, tooltip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(12.0, 12.0));
+    let mut icon_resp = response.clone();
+    icon_resp.rect = icon_rect;
+    egui::containers::collapsing_header::paint_default_icon(
+        ui,
+        if open { 1.0 } else { 0.0 },
+        &icon_resp,
+    );
+    response
+}
+
+fn row_clickable_label(
+    ui: &mut egui::Ui,
+    text: &str,
+    font_size: f32,
+    color: egui::Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let width = ui.available_width().max(40.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+
+    let inner_clip = rect.shrink2(egui::vec2(2.0, 0.0));
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat::simple(egui::FontId::proportional(font_size), color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: inner_clip.width().max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let text_pos = egui::pos2(inner_clip.left(), rect.center().y - galley.size().y * 0.5);
+    ui.painter()
+        .with_clip_rect(inner_clip)
+        .galley(text_pos, galley, color);
+
+    response
+}
+
+fn show_mask_context_menu(
+    menu_ui: &mut egui::Ui,
+    idx: usize,
+    mask: &mut LocalMask,
+    can_duplicate: bool,
+    pending_action: &mut Option<MaskAction>,
+    res: &mut MasksStepResult,
+) {
+    let invert_label = if mask.invert { "✓ Invert" } else { "Invert" };
+    if menu_ui.button(invert_label).clicked() {
+        mask.invert = !mask.invert;
+        res.changed = true;
+        res.needs_render = true;
+        menu_ui.close();
+    }
+    let dup_resp = menu_ui
+        .add_enabled(can_duplicate, egui::Button::new("Duplicate"))
+        .on_disabled_hover_text("Maximum number of masks reached");
+    if dup_resp.clicked() {
+        *pending_action = Some(MaskAction::Duplicate { idx, invert: false });
+        menu_ui.close();
+    }
+    let dup_inv_resp = menu_ui
+        .add_enabled(can_duplicate, egui::Button::new("Duplicate & Invert"))
+        .on_disabled_hover_text("Maximum number of masks reached");
+    if dup_inv_resp.clicked() {
+        *pending_action = Some(MaskAction::Duplicate { idx, invert: true });
+        menu_ui.close();
+    }
+    menu_ui.separator();
+    if menu_ui.button("Delete").clicked() {
+        *pending_action = Some(MaskAction::Delete { idx });
+        menu_ui.close();
+    }
+}
+
+fn show_component_context_menu(
+    menu_ui: &mut egui::Ui,
+    c_idx: usize,
+    comp: &mut MaskComponent,
+    can_duplicate: bool,
+    can_delete: bool,
+    pending_action: &mut Option<ComponentAction>,
+    res: &mut MasksStepResult,
+) {
+    if show_combine_op_menu_items(menu_ui, &mut comp.op) {
         res.changed = true;
         res.needs_render = true;
     }
+    menu_ui.separator();
+    let invert_label = if comp.invert { "✓ Invert" } else { "Invert" };
+    if menu_ui.button(invert_label).clicked() {
+        comp.invert = !comp.invert;
+        res.changed = true;
+        res.needs_render = true;
+        menu_ui.close();
+    }
+    let dup_resp = menu_ui
+        .add_enabled(can_duplicate, egui::Button::new("Duplicate"))
+        .on_disabled_hover_text("Maximum number of components reached");
+    if dup_resp.clicked() {
+        *pending_action = Some(ComponentAction::Duplicate {
+            idx: c_idx,
+            invert: false,
+        });
+        menu_ui.close();
+    }
+    let dup_inv_resp = menu_ui
+        .add_enabled(can_duplicate, egui::Button::new("Duplicate & Invert"))
+        .on_disabled_hover_text("Maximum number of components reached");
+    if dup_inv_resp.clicked() {
+        *pending_action = Some(ComponentAction::Duplicate {
+            idx: c_idx,
+            invert: true,
+        });
+        menu_ui.close();
+    }
+    menu_ui.separator();
+    let del_resp = menu_ui
+        .add_enabled(can_delete, egui::Button::new("Delete"))
+        .on_disabled_hover_text("A mask must keep at least one component");
+    if del_resp.clicked() {
+        *pending_action = Some(ComponentAction::Delete { idx: c_idx });
+        menu_ui.close();
+    }
+}
 
-    // 4. Selected Mask properties, components & local adjustments.
-    let Some(sel_mask_id) = masks_ui.selected_mask_id else {
-        return res;
-    };
-    let Some(mask) = masks.items.iter_mut().find(|m| m.id == sel_mask_id) else {
-        return res;
-    };
-
+fn show_mask_accordion_body(
+    ui: &mut egui::Ui,
+    mask: &mut LocalMask,
+    masks_ui: &mut MasksUiState,
+    res: &mut MasksStepResult,
+) {
     if masks_ui
         .selected_component_id
         .is_some_and(|cid| !mask.components.iter().any(|c| c.id == cid))
@@ -2476,112 +2761,101 @@ fn show_masks_step(
         masks_ui.selected_component_id = mask.components.first().map(|c| c.id);
     }
 
-    ui.add_space(6.0);
-    indented_section(ui, |ui| {
-        if adjustment_slider_default(
-            ui,
-            "Opacity",
-            &mut mask.opacity,
-            DEFAULT_MASK_OPACITY,
-            MASK_OPACITY_MIN..=MASK_OPACITY_MAX,
-            1.0,
-            SliderFormat::Percent0,
-        ) {
-            res.changed = true;
-            res.needs_render = true;
-        }
-        if ui.checkbox(&mut mask.invert, "Invert mask").changed() {
-            res.changed = true;
-            res.needs_render = true;
-        }
-    });
-
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     ui.separator();
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
-    // 5. Components sub-list (Add / Subtract / Intersect).
+    // Mask Opacity
+    if adjustment_slider_default(
+        ui,
+        "Opacity",
+        &mut mask.opacity,
+        DEFAULT_MASK_OPACITY,
+        MASK_OPACITY_MIN..=MASK_OPACITY_MAX,
+        1.0,
+        SliderFormat::Percent0,
+    ) {
+        res.changed = true;
+        res.needs_render = true;
+    }
+
+    ui.add_space(4.0);
+
+    // Components header + "+" button
     let can_add_comp = mask.components.len() < MAX_MASK_COMPONENTS;
+    let add_comp_tooltip = if can_add_comp {
+        "Add component"
+    } else {
+        "Maximum number of components reached"
+    };
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Components")
-                .size(GROUP_HEADER_SIZE)
+                .size(12.5)
                 .weak()
                 .strong(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-            for op in [
-                MaskCombineOp::Intersect,
-                MaskCombineOp::Subtract,
-                MaskCombineOp::Add,
-            ] {
-                ui.add_enabled_ui(can_add_comp, |ui| {
-                    let (btn_label, tooltip) = match op {
-                        MaskCombineOp::Add => ("Add", "Add a component to this mask"),
-                        MaskCombineOp::Subtract => ("Sub", "Subtract a component from this mask"),
-                        MaskCombineOp::Intersect => ("Int", "Intersect this mask with a component"),
-                    };
-                    let tint = if can_add_comp {
-                        ui.visuals().text_color()
-                    } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    let btn = egui::Button::image_and_text(
-                        icons::mask_op_icon(op, 12.0, tint),
-                        egui::RichText::new(btn_label).size(11.0),
-                    );
-                    let (resp, _) =
-                        egui::containers::menu::MenuButton::from_button(btn).ui(ui, |menu_ui| {
-                            let choices: [(&str, ShapeFactory); 4] = [
-                                ("Linear Gradient", || {
-                                    MaskShape::LinearGradient(LinearGradientMask::default())
-                                }),
-                                ("Radial Gradient", || {
-                                    MaskShape::RadialGradient(RadialGradientMask::default())
-                                }),
-                                ("Brush", || MaskShape::Brush(BrushMask::default())),
-                                ("Luminance Range", || {
-                                    MaskShape::LuminanceRange(LuminanceRangeMask::default())
-                                }),
-                            ];
-                            for (label, make_shape) in choices {
-                                if menu_ui.button(label).clicked() {
-                                    let comp = MaskComponent::new(op, make_shape());
-                                    let cid = comp.id;
-                                    mask.components.push(comp);
-                                    masks_ui.selected_component_id = Some(cid);
-                                    res.changed = true;
-                                    res.needs_render = true;
-                                    menu_ui.close();
-                                }
-                            }
-                        });
-                    resp.on_hover_text(tooltip);
-                });
-            }
+            icons::plus_menu_button(ui, can_add_comp, add_comp_tooltip, |menu_ui| {
+                if let Some(shape) = show_mask_shape_menu(menu_ui) {
+                    let comp = MaskComponent::new(MaskCombineOp::Add, shape);
+                    let cid = comp.id;
+                    mask.components.push(comp);
+                    masks_ui.selected_component_id = Some(cid);
+                    masks_ui.component_accordion_open = true;
+                    res.changed = true;
+                    res.needs_render = true;
+                }
+            });
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(2.0);
 
-    let mut delete_comp_idx: Option<usize> = None;
-    let comp_count = mask.components.len();
-    indented_section(ui, |ui| {
-        for (c_idx, comp) in mask.components.iter_mut().enumerate() {
+    // Component accordion cards
+    let can_duplicate_comp = mask.components.len() < MAX_MASK_COMPONENTS;
+    let can_delete_comp = mask.components.len() > 1;
+    let mut pending_comp_action: Option<ComponentAction> = None;
+
+    for (c_idx, comp) in mask.components.iter_mut().enumerate() {
+        ui.push_id(comp.id, |ui| {
             let is_sel = masks_ui.selected_component_id == Some(comp.id);
+            let is_comp_expanded = is_sel && masks_ui.component_accordion_open;
             let fill = if is_sel {
-                ui.visuals().selection.bg_fill.gamma_multiply(0.45)
+                ui.visuals().selection.bg_fill.gamma_multiply(0.35)
             } else {
                 egui::Color32::TRANSPARENT
             };
+            let stroke = if is_sel {
+                egui::Stroke::new(
+                    1.0,
+                    ui.visuals().selection.stroke.color.gamma_multiply(0.7),
+                )
+            } else {
+                egui::Stroke::NONE
+            };
             egui::Frame::NONE
                 .fill(fill)
+                .stroke(stroke)
                 .corner_radius(egui::CornerRadius::same(4))
                 .inner_margin(egui::Margin::symmetric(4, 2))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
+                        let chevron_tooltip = if is_comp_expanded {
+                            "Collapse component settings"
+                        } else {
+                            "Expand component settings"
+                        };
+                        if accordion_chevron(ui, is_comp_expanded, chevron_tooltip).clicked() {
+                            if is_sel {
+                                masks_ui.component_accordion_open =
+                                    !masks_ui.component_accordion_open;
+                            } else {
+                                masks_ui.selected_component_id = Some(comp.id);
+                                masks_ui.component_accordion_open = true;
+                            }
+                        }
+
                         if icons::eye_toggle_button(
                             ui,
                             comp.enabled,
@@ -2605,8 +2879,13 @@ fn show_masks_step(
                         } else {
                             ui.visuals().text_color()
                         };
-                        ui.add(icons::mask_op_icon(comp.op, 12.0, op_tint))
-                            .on_hover_text(comp.op.label());
+                        let op_tooltip = format!("Combine mode: {} — click to change", comp.op.label());
+                        icons::mask_op_menu_button(ui, comp.op, op_tint, &op_tooltip, |menu_ui| {
+                            if show_combine_op_menu_items(menu_ui, &mut comp.op) {
+                                res.changed = true;
+                                res.needs_render = true;
+                            }
+                        });
 
                         let summary = comp.shape.summary();
                         let label_str = if comp.invert {
@@ -2614,272 +2893,296 @@ fn show_masks_step(
                         } else {
                             summary
                         };
-                        let mut text = egui::RichText::new(label_str).size(12.0);
-                        if !comp.enabled {
-                            text = text.weak();
+                        let text_color = if !comp.enabled {
+                            ui.visuals().weak_text_color()
                         } else if is_sel {
-                            text = text.strong();
-                        }
-                        if ui
-                            .add(egui::Label::new(text).truncate().sense(egui::Sense::click()))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("{} component — click to edit", comp.op.label()))
-                            .clicked()
-                        {
+                            ui.visuals().strong_text_color()
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let comp_resp = row_clickable_label(
+                            ui,
+                            &label_str,
+                            12.0,
+                            text_color,
+                            "Click to edit · Right-click for options",
+                        );
+                        if comp_resp.clicked() {
                             masks_ui.selected_component_id = Some(comp.id);
                         }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().button_padding = egui::vec2(4.0, 1.0);
-                            if comp_count > 1
-                                && ui
-                                    .button(egui::RichText::new("×").size(11.5))
-                                    .on_hover_text("Remove component")
-                                    .clicked()
-                            {
-                                delete_comp_idx = Some(c_idx);
-                            }
-                            if aspect_ratio_chip(ui, "Inv", comp.invert) {
-                                comp.invert = !comp.invert;
-                                res.changed = true;
-                                res.needs_render = true;
-                            }
+                        comp_resp.context_menu(|menu_ui| {
+                            show_component_context_menu(
+                                menu_ui,
+                                c_idx,
+                                comp,
+                                can_duplicate_comp,
+                                can_delete_comp,
+                                &mut pending_comp_action,
+                                res,
+                            );
                         });
                     });
-                });
-        }
-    });
 
-    if let Some(c_idx) = delete_comp_idx {
-        let removed_cid = mask.components[c_idx].id;
-        mask.components.remove(c_idx);
-        if masks_ui.selected_component_id == Some(removed_cid) {
-            masks_ui.selected_component_id = mask.components.first().map(|c| c.id);
-        }
-        res.changed = true;
-        res.needs_render = true;
-    }
-
-    // 6. Selected Component Settings.
-    if let Some(comp) = masks_ui
-        .selected_component_id
-        .and_then(|cid| mask.components.iter_mut().find(|c| c.id == cid))
-    {
-        ui.add_space(6.0);
-        indented_section(ui, |ui| match &mut comp.shape {
-            MaskShape::LinearGradient(grad) => {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Drag handles on image · Shift snaps 15°")
-                            .size(11.5)
-                            .weak(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-                        if ui
-                            .button(egui::RichText::new("Reset").size(11.0))
-                            .on_hover_text("Reset gradient endpoints")
-                            .clicked()
-                        {
-                            *grad = LinearGradientMask::default();
-                            res.changed = true;
-                            res.needs_render = true;
-                        }
-                    });
+                    // Component settings accordion body.
+                    if is_comp_expanded {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        show_component_settings(ui, comp, masks_ui, res);
+                    }
                 });
-            }
-            MaskShape::RadialGradient(radial) => {
-                let (feather_changed, feather_dragging) = slider_with_dragging(
-                    ui,
-                    "Feather",
-                    &mut radial.feather,
-                    DEFAULT_MASK_FEATHER,
-                    MASK_FEATHER_MIN..=MASK_FEATHER_MAX,
-                    1.0,
-                    SliderFormat::Percent0,
-                );
-                if feather_dragging {
-                    masks_ui.sidebar_editing_active = true;
-                }
-                if feather_changed {
-                    res.changed = true;
-                    res.needs_render = true;
-                }
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Drag handles · Shift locks circle / 15°")
-                            .size(11.5)
-                            .weak(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-                        if ui
-                            .button(egui::RichText::new("Reset").size(11.0))
-                            .on_hover_text("Reset radial ellipse")
-                            .clicked()
-                        {
-                            *radial = RadialGradientMask::default();
-                            res.changed = true;
-                            res.needs_render = true;
-                        }
-                    });
-                });
-            }
-            MaskShape::Brush(brush) => {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if aspect_ratio_chip(ui, "Paint", !masks_ui.brush_erase) {
-                        masks_ui.brush_erase = false;
-                    }
-                    if aspect_ratio_chip(ui, "Erase", masks_ui.brush_erase) {
-                        masks_ui.brush_erase = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-                        if !brush.strokes.is_empty() {
-                            if ui
-                                .button(egui::RichText::new("Clear").size(11.0))
-                                .on_hover_text("Clear all strokes in this brush component")
-                                .clicked()
-                            {
-                                brush.strokes.clear();
-                                res.changed = true;
-                                res.needs_render = true;
-                            }
-                            if ui
-                                .button(egui::RichText::new("Undo").size(11.0))
-                                .on_hover_text("Undo last brush stroke (Ctrl+Z)")
-                                .clicked()
-                            {
-                                brush.strokes.pop();
-                                res.changed = true;
-                                res.needs_render = true;
-                            }
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                let mut size_pct = masks_ui.brush_radius * 100.0;
-                if adjustment_slider_default(
-                    ui,
-                    "Size",
-                    &mut size_pct,
-                    DEFAULT_MASK_BRUSH_RADIUS * 100.0,
-                    (MASK_BRUSH_RADIUS_MIN * 100.0)..=(MASK_BRUSH_RADIUS_MAX * 100.0),
-                    0.2,
-                    SliderFormat::Percent1,
-                ) {
-                    masks_ui.brush_radius =
-                        (size_pct / 100.0).clamp(MASK_BRUSH_RADIUS_MIN, MASK_BRUSH_RADIUS_MAX);
-                }
-                adjustment_slider_default(
-                    ui,
-                    "Feather",
-                    &mut masks_ui.brush_feather,
-                    DEFAULT_MASK_FEATHER,
-                    MASK_FEATHER_MIN..=MASK_FEATHER_MAX,
-                    1.0,
-                    SliderFormat::Percent0,
-                );
-                adjustment_slider_default(
-                    ui,
-                    "Flow",
-                    &mut masks_ui.brush_flow,
-                    DEFAULT_BRUSH_FLOW,
-                    BRUSH_FLOW_MIN..=BRUSH_FLOW_MAX,
-                    1.0,
-                    SliderFormat::Percent0,
-                );
-                ui.label(
-                    egui::RichText::new("Paint on image · [ / ] or Shift+Scroll resizes")
-                        .size(11.5)
-                        .weak(),
-                );
-            }
-            MaskShape::LuminanceRange(luma) => {
-                let (bar_changed, bar_dragging) = show_luminance_range_bar(ui, luma);
-                if bar_dragging {
-                    masks_ui.sidebar_editing_active = true;
-                }
-                if bar_changed {
-                    res.changed = true;
-                    res.needs_render = true;
-                }
-                ui.add_space(4.0);
-                let mut min_pct = luma.min * 100.0;
-                let (min_ch, min_drag) = slider_with_dragging(
-                    ui,
-                    "Min Luma",
-                    &mut min_pct,
-                    50.0,
-                    0.0..=100.0,
-                    1.0,
-                    SliderFormat::Percent0,
-                );
-                if min_drag {
-                    masks_ui.sidebar_editing_active = true;
-                }
-                if min_ch {
-                    luma.min = (min_pct / 100.0).clamp(0.0, 1.0);
-                    if luma.max < luma.min {
-                        luma.max = luma.min;
-                    }
-                    res.changed = true;
-                    res.needs_render = true;
-                }
-
-                let mut max_pct = luma.max * 100.0;
-                let (max_ch, max_drag) = slider_with_dragging(
-                    ui,
-                    "Max Luma",
-                    &mut max_pct,
-                    100.0,
-                    0.0..=100.0,
-                    1.0,
-                    SliderFormat::Percent0,
-                );
-                if max_drag {
-                    masks_ui.sidebar_editing_active = true;
-                }
-                if max_ch {
-                    luma.max = (max_pct / 100.0).clamp(0.0, 1.0);
-                    if luma.min > luma.max {
-                        luma.min = luma.max;
-                    }
-                    res.changed = true;
-                    res.needs_render = true;
-                }
-
-                let (f_ch, f_drag) = slider_with_dragging(
-                    ui,
-                    "Feather",
-                    &mut luma.feather,
-                    DEFAULT_LUMA_FEATHER,
-                    MASK_FEATHER_MIN..=MASK_FEATHER_MAX,
-                    1.0,
-                    SliderFormat::Percent0,
-                );
-                if f_drag {
-                    masks_ui.sidebar_editing_active = true;
-                }
-                if f_ch {
-                    res.changed = true;
-                    res.needs_render = true;
-                }
-            }
         });
+        ui.add_space(2.0);
     }
 
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(6.0);
+    if let Some(action) = pending_comp_action {
+        match action {
+            ComponentAction::Duplicate { idx, invert } => {
+                if idx < mask.components.len() && mask.components.len() < MAX_MASK_COMPONENTS {
+                    let dup = mask.components[idx].duplicate(invert);
+                    let new_cid = dup.id;
+                    mask.components.insert(idx + 1, dup);
+                    masks_ui.selected_component_id = Some(new_cid);
+                    masks_ui.component_accordion_open = true;
+                    res.changed = true;
+                    res.needs_render = true;
+                }
+            }
+            ComponentAction::Delete { idx } => {
+                if idx < mask.components.len() && mask.components.len() > 1 {
+                    let removed_cid = mask.components[idx].id;
+                    mask.components.remove(idx);
+                    if masks_ui.selected_component_id == Some(removed_cid) {
+                        masks_ui.selected_component_id = mask
+                            .components
+                            .get(idx.saturating_sub(1))
+                            .or_else(|| mask.components.first())
+                            .map(|c| c.id);
+                    }
+                    res.changed = true;
+                    res.needs_render = true;
+                }
+            }
+        }
+    }
 
-    // 7. Per-mask Local Adjustments (14 sliders).
+    // Per-mask Local Adjustments (14 sliders) inside the mask accordion.
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
     let local_changed = show_local_adjustments_section(ui, &mut mask.adjustments);
     res.changed |= local_changed;
     res.needs_render |= local_changed;
+}
 
-    res
+fn show_component_settings(
+    ui: &mut egui::Ui,
+    comp: &mut MaskComponent,
+    masks_ui: &mut MasksUiState,
+    res: &mut MasksStepResult,
+) {
+    match &mut comp.shape {
+        MaskShape::LinearGradient(grad) => {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Drag handles on image · Shift snaps 15°")
+                        .size(11.5)
+                        .weak(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                    if ui
+                        .button(egui::RichText::new("Reset").size(11.0))
+                        .on_hover_text("Reset gradient endpoints")
+                        .clicked()
+                    {
+                        *grad = LinearGradientMask::default();
+                        res.changed = true;
+                        res.needs_render = true;
+                    }
+                });
+            });
+        }
+        MaskShape::RadialGradient(radial) => {
+            let (feather_changed, feather_dragging) = slider_with_dragging(
+                ui,
+                "Feather",
+                &mut radial.feather,
+                DEFAULT_MASK_FEATHER,
+                MASK_FEATHER_MIN..=MASK_FEATHER_MAX,
+                1.0,
+                SliderFormat::Percent0,
+            );
+            if feather_dragging {
+                masks_ui.sidebar_editing_active = true;
+            }
+            if feather_changed {
+                res.changed = true;
+                res.needs_render = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Drag handles · Shift locks circle / 15°")
+                        .size(11.5)
+                        .weak(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                    if ui
+                        .button(egui::RichText::new("Reset").size(11.0))
+                        .on_hover_text("Reset radial ellipse")
+                        .clicked()
+                    {
+                        *radial = RadialGradientMask::default();
+                        res.changed = true;
+                        res.needs_render = true;
+                    }
+                });
+            });
+        }
+        MaskShape::Brush(brush) => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if aspect_ratio_chip(ui, "Paint", !masks_ui.brush_erase) {
+                    masks_ui.brush_erase = false;
+                }
+                if aspect_ratio_chip(ui, "Erase", masks_ui.brush_erase) {
+                    masks_ui.brush_erase = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                    if !brush.strokes.is_empty() {
+                        if ui
+                            .button(egui::RichText::new("Clear").size(11.0))
+                            .on_hover_text("Clear all strokes in this brush component")
+                            .clicked()
+                        {
+                            brush.strokes.clear();
+                            res.changed = true;
+                            res.needs_render = true;
+                        }
+                        if ui
+                            .button(egui::RichText::new("Undo").size(11.0))
+                            .on_hover_text("Undo last brush stroke (Ctrl+Z)")
+                            .clicked()
+                        {
+                            brush.strokes.pop();
+                            res.changed = true;
+                            res.needs_render = true;
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let mut size_pct = masks_ui.brush_radius * 100.0;
+            if adjustment_slider_default(
+                ui,
+                "Size",
+                &mut size_pct,
+                DEFAULT_MASK_BRUSH_RADIUS * 100.0,
+                (MASK_BRUSH_RADIUS_MIN * 100.0)..=(MASK_BRUSH_RADIUS_MAX * 100.0),
+                0.2,
+                SliderFormat::Percent1,
+            ) {
+                masks_ui.brush_radius =
+                    (size_pct / 100.0).clamp(MASK_BRUSH_RADIUS_MIN, MASK_BRUSH_RADIUS_MAX);
+            }
+            adjustment_slider_default(
+                ui,
+                "Feather",
+                &mut masks_ui.brush_feather,
+                DEFAULT_MASK_FEATHER,
+                MASK_FEATHER_MIN..=MASK_FEATHER_MAX,
+                1.0,
+                SliderFormat::Percent0,
+            );
+            adjustment_slider_default(
+                ui,
+                "Flow",
+                &mut masks_ui.brush_flow,
+                DEFAULT_BRUSH_FLOW,
+                BRUSH_FLOW_MIN..=BRUSH_FLOW_MAX,
+                1.0,
+                SliderFormat::Percent0,
+            );
+            ui.label(
+                egui::RichText::new("Paint on image · [ / ] or Shift+Scroll resizes")
+                    .size(11.5)
+                    .weak(),
+            );
+        }
+        MaskShape::LuminanceRange(luma) => {
+            let (bar_changed, bar_dragging) = show_luminance_range_bar(ui, luma);
+            if bar_dragging {
+                masks_ui.sidebar_editing_active = true;
+            }
+            if bar_changed {
+                res.changed = true;
+                res.needs_render = true;
+            }
+            ui.add_space(4.0);
+            let mut min_pct = luma.min * 100.0;
+            let (min_ch, min_drag) = slider_with_dragging(
+                ui,
+                "Min Luma",
+                &mut min_pct,
+                50.0,
+                0.0..=100.0,
+                1.0,
+                SliderFormat::Percent0,
+            );
+            if min_drag {
+                masks_ui.sidebar_editing_active = true;
+            }
+            if min_ch {
+                luma.min = (min_pct / 100.0).clamp(0.0, 1.0);
+                if luma.max < luma.min {
+                    luma.max = luma.min;
+                }
+                res.changed = true;
+                res.needs_render = true;
+            }
+
+            let mut max_pct = luma.max * 100.0;
+            let (max_ch, max_drag) = slider_with_dragging(
+                ui,
+                "Max Luma",
+                &mut max_pct,
+                100.0,
+                0.0..=100.0,
+                1.0,
+                SliderFormat::Percent0,
+            );
+            if max_drag {
+                masks_ui.sidebar_editing_active = true;
+            }
+            if max_ch {
+                luma.max = (max_pct / 100.0).clamp(0.0, 1.0);
+                if luma.min > luma.max {
+                    luma.min = luma.max;
+                }
+                res.changed = true;
+                res.needs_render = true;
+            }
+
+            let (f_ch, f_drag) = slider_with_dragging(
+                ui,
+                "Feather",
+                &mut luma.feather,
+                DEFAULT_LUMA_FEATHER,
+                MASK_FEATHER_MIN..=MASK_FEATHER_MAX,
+                1.0,
+                SliderFormat::Percent0,
+            );
+            if f_drag {
+                masks_ui.sidebar_editing_active = true;
+            }
+            if f_ch {
+                res.changed = true;
+                res.needs_render = true;
+            }
+        }
+    }
 }
 
 fn slider_with_dragging(
@@ -3057,7 +3360,7 @@ fn show_local_adjustments_section(ui: &mut egui::Ui, adj: &mut LocalAdjustments)
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Local Adjustments")
-                .size(GROUP_HEADER_SIZE)
+                .size(12.5)
                 .weak()
                 .strong(),
         );
@@ -3078,160 +3381,152 @@ fn show_local_adjustments_section(ui: &mut egui::Ui, adj: &mut LocalAdjustments)
     ui.add_space(4.0);
 
     // Tone
-    indented_section(ui, |ui| {
-        changed |= gradient_slider(
-            ui,
-            "Exposure",
-            &mut adj.exposure_ev,
-            EXPOSURE_MIN..=EXPOSURE_MAX,
-            0.05,
-            SliderFormat::ExposureEv,
-            EXPOSURE_GRADIENT_STOPS,
-        );
-        changed |= adjustment_slider(
-            ui,
-            "Contrast",
-            &mut adj.contrast,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-        changed |= adjustment_slider(
-            ui,
-            "Highlights",
-            &mut adj.highlights,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-        changed |= adjustment_slider(
-            ui,
-            "Shadows",
-            &mut adj.shadows,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-        changed |= adjustment_slider(
-            ui,
-            "Whites",
-            &mut adj.whites,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-        changed |= adjustment_slider(
-            ui,
-            "Blacks",
-            &mut adj.blacks,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-    });
+    changed |= gradient_slider(
+        ui,
+        "Exposure",
+        &mut adj.exposure_ev,
+        EXPOSURE_MIN..=EXPOSURE_MAX,
+        0.05,
+        SliderFormat::ExposureEv,
+        EXPOSURE_GRADIENT_STOPS,
+    );
+    changed |= adjustment_slider(
+        ui,
+        "Contrast",
+        &mut adj.contrast,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
+    changed |= adjustment_slider(
+        ui,
+        "Highlights",
+        &mut adj.highlights,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
+    changed |= adjustment_slider(
+        ui,
+        "Shadows",
+        &mut adj.shadows,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
+    changed |= adjustment_slider(
+        ui,
+        "Whites",
+        &mut adj.whites,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
+    changed |= adjustment_slider(
+        ui,
+        "Blacks",
+        &mut adj.blacks,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
 
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new("White Balance")
-            .size(12.5)
+            .size(12.0)
             .weak()
             .strong(),
     );
     ui.add_space(2.0);
-    indented_section(ui, |ui| {
-        changed |= gradient_slider(
-            ui,
-            "Temperature",
-            &mut adj.wb_temperature,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-            [
-                egui::Color32::from_rgb(0x3B, 0x82, 0xD6),
-                egui::Color32::from_rgb(0x7D, 0x80, 0x86),
-                egui::Color32::from_rgb(0xE2, 0x9B, 0x38),
-            ],
-        );
-        changed |= gradient_slider(
-            ui,
-            "Tint",
-            &mut adj.wb_tint,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-            [
-                egui::Color32::from_rgb(0x3C, 0xA8, 0x5A),
-                egui::Color32::from_rgb(0x80, 0x7C, 0x84),
-                egui::Color32::from_rgb(0xC9, 0x4B, 0xB8),
-            ],
-        );
-    });
+    changed |= gradient_slider(
+        ui,
+        "Temperature",
+        &mut adj.wb_temperature,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+        [
+            egui::Color32::from_rgb(0x3B, 0x82, 0xD6),
+            egui::Color32::from_rgb(0x7D, 0x80, 0x86),
+            egui::Color32::from_rgb(0xE2, 0x9B, 0x38),
+        ],
+    );
+    changed |= gradient_slider(
+        ui,
+        "Tint",
+        &mut adj.wb_tint,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+        [
+            egui::Color32::from_rgb(0x3C, 0xA8, 0x5A),
+            egui::Color32::from_rgb(0x80, 0x7C, 0x84),
+            egui::Color32::from_rgb(0xC9, 0x4B, 0xB8),
+        ],
+    );
 
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new("Presence & Detail")
-            .size(12.5)
+            .size(12.0)
             .weak()
             .strong(),
     );
     ui.add_space(2.0);
-    indented_section(ui, |ui| {
-        changed |= adjustment_slider(
-            ui,
-            "Texture",
-            &mut adj.texture,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-        changed |= adjustment_slider(
-            ui,
-            "Clarity",
-            &mut adj.clarity,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-        changed |= adjustment_slider(
-            ui,
-            "Dehaze",
-            &mut adj.dehaze,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-        changed |= adjustment_slider_default(
-            ui,
-            "Sharpening",
-            &mut adj.sharpening,
-            0.0,
-            SHARP_AMOUNT_MIN..=SHARP_AMOUNT_MAX,
-            1.0,
-            SliderFormat::UnsignedInt,
-        );
-    });
+    changed |= adjustment_slider(
+        ui,
+        "Texture",
+        &mut adj.texture,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
+    changed |= adjustment_slider(
+        ui,
+        "Clarity",
+        &mut adj.clarity,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
+    changed |= adjustment_slider(
+        ui,
+        "Dehaze",
+        &mut adj.dehaze,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
+    changed |= adjustment_slider_default(
+        ui,
+        "Sharpening",
+        &mut adj.sharpening,
+        0.0,
+        SHARP_AMOUNT_MIN..=SHARP_AMOUNT_MAX,
+        1.0,
+        SliderFormat::UnsignedInt,
+    );
 
     ui.add_space(6.0);
-    ui.label(egui::RichText::new("Color").size(12.5).weak().strong());
+    ui.label(egui::RichText::new("Color").size(12.0).weak().strong());
     ui.add_space(2.0);
-    indented_section(ui, |ui| {
-        changed |= adjustment_slider(
-            ui,
-            "Vibrance",
-            &mut adj.vibrance,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-        changed |= adjustment_slider(
-            ui,
-            "Saturation",
-            &mut adj.saturation,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
-        );
-    });
+    changed |= adjustment_slider(
+        ui,
+        "Vibrance",
+        &mut adj.vibrance,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
+    changed |= adjustment_slider(
+        ui,
+        "Saturation",
+        &mut adj.saturation,
+        SLIDER_MIN..=SLIDER_MAX,
+        1.0,
+        SliderFormat::Integer,
+    );
 
     changed
 }

@@ -1481,15 +1481,6 @@ impl MaskShape {
             ),
         }
     }
-
-    pub const fn default_mask_prefix(&self) -> &'static str {
-        match self {
-            Self::LinearGradient(_) => "Linear Gradient",
-            Self::RadialGradient(_) => "Radial Gradient",
-            Self::Brush(_) => "Brush",
-            Self::LuminanceRange(_) => "Luminance Range",
-        }
-    }
 }
 
 /// Single composable component inside a `LocalMask`.
@@ -1514,6 +1505,16 @@ impl MaskComponent {
             invert: false,
             shape,
         }
+    }
+
+    /// Clones this component with a fresh `Uuid`, optionally flipping `invert`.
+    pub fn duplicate(&self, toggle_invert: bool) -> Self {
+        let mut copy = self.clone();
+        copy.id = Uuid::new_v4();
+        if toggle_invert {
+            copy.invert = !copy.invert;
+        }
+        copy
     }
 
     pub fn validate(&self) -> Result<(), SidecarError> {
@@ -1635,6 +1636,22 @@ impl LocalMask {
         }
     }
 
+    /// Clones this mask with a new name and fresh `Uuid`s on the mask and all
+    /// of its components, preserving opacity, enabled state, and local
+    /// adjustments. Optionally toggles `invert`.
+    pub fn duplicate(&self, name: impl Into<String>, toggle_invert: bool) -> Self {
+        let mut copy = self.clone();
+        copy.id = Uuid::new_v4();
+        copy.name = name.into();
+        if toggle_invert {
+            copy.invert = !copy.invert;
+        }
+        for comp in &mut copy.components {
+            comp.id = Uuid::new_v4();
+        }
+        copy
+    }
+
     pub fn validate(&self) -> Result<(), SidecarError> {
         if self.name.trim().is_empty() {
             return Err(SidecarError::Invalid(
@@ -1680,11 +1697,37 @@ impl MasksState {
         Ok(())
     }
 
-    /// Generates a unique human-friendly default name like `"Linear Gradient 1"`.
-    pub fn next_default_name(&self, prefix: &str) -> String {
-        let mut n = 1usize;
+    /// Generates `"mask1"`, `"mask2"`, `"mask3"`, … always one higher than the
+    /// current highest `mask<N>` number.
+    pub fn next_mask_name(&self) -> String {
+        let highest = self
+            .items
+            .iter()
+            .filter_map(|m| {
+                let suffix = m.name.strip_prefix("mask")?;
+                if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                suffix.parse::<usize>().ok()
+            })
+            .max()
+            .unwrap_or(0);
+        format!("mask{}", highest.saturating_add(1))
+    }
+
+    /// Derives a unique name for a duplicated (or duplicated & inverted) mask.
+    pub fn next_duplicate_name(&self, source_name: &str, inverted: bool) -> String {
+        let base = if inverted {
+            format!("{source_name} (inv)")
+        } else {
+            format!("{source_name} copy")
+        };
+        if !self.items.iter().any(|m| m.name == base) {
+            return base;
+        }
+        let mut n = 2usize;
         loop {
-            let candidate = format!("{prefix} {n}");
+            let candidate = format!("{base} {n}");
             if !self.items.iter().any(|m| m.name == candidate) {
                 return candidate;
             }
@@ -2693,5 +2736,89 @@ mod tests {
         assert!(bad_local_sharp.validate().is_err());
 
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn next_mask_name_uses_highest_plus_one() {
+        let mut masks = MasksState::default();
+        assert_eq!(masks.next_mask_name(), "mask1");
+
+        let shape = || MaskShape::LinearGradient(LinearGradientMask::default());
+        masks.items.push(LocalMask::new("mask1", shape()));
+        assert_eq!(masks.next_mask_name(), "mask2");
+
+        masks.items.push(LocalMask::new("mask2", shape()));
+        masks.items.push(LocalMask::new("mask3", shape()));
+        assert_eq!(masks.next_mask_name(), "mask4");
+
+        // Deleting a middle mask still advances past the highest existing number.
+        masks.items.remove(1);
+        assert_eq!(masks.next_mask_name(), "mask4");
+
+        // Deleting the highest mask lowers the current highest.
+        masks.items.pop();
+        assert_eq!(masks.next_mask_name(), "mask2");
+
+        // Numeric ordering (mask10 > mask2) and non-matching names ignored.
+        masks.items.push(LocalMask::new("Sky", shape()));
+        masks.items.push(LocalMask::new("mask1 copy", shape()));
+        assert_eq!(masks.next_mask_name(), "mask2");
+
+        masks.items.push(LocalMask::new("mask2", shape()));
+        masks.items.push(LocalMask::new("mask10", shape()));
+        assert_eq!(masks.next_mask_name(), "mask11");
+    }
+
+    #[test]
+    fn duplicate_mask_and_component_assign_fresh_ids_and_invert() {
+        let mut orig = LocalMask::new(
+            "mask1",
+            MaskShape::RadialGradient(RadialGradientMask::default()),
+        );
+        orig.components.push(MaskComponent::new(
+            MaskCombineOp::Subtract,
+            MaskShape::Brush(BrushMask::default()),
+        ));
+        orig.opacity = 72.0;
+        orig.adjustments.exposure_ev = 0.65;
+
+        let mut masks = MasksState {
+            items: vec![orig.clone()],
+        };
+
+        let copy_name = masks.next_duplicate_name(&orig.name, false);
+        assert_eq!(copy_name, "mask1 copy");
+        let copy = orig.duplicate(copy_name, false);
+        assert_ne!(copy.id, orig.id);
+        assert_eq!(copy.invert, orig.invert);
+        assert_eq!(copy.opacity, orig.opacity);
+        assert_eq!(copy.adjustments, orig.adjustments);
+        assert_eq!(copy.components.len(), orig.components.len());
+        for (a, b) in orig.components.iter().zip(copy.components.iter()) {
+            assert_ne!(a.id, b.id);
+            assert_eq!(a.op, b.op);
+            assert_eq!(a.shape, b.shape);
+        }
+        masks.items.push(copy);
+        assert_eq!(masks.next_duplicate_name(&orig.name, false), "mask1 copy 2");
+
+        let inv_name = masks.next_duplicate_name(&orig.name, true);
+        assert_eq!(inv_name, "mask1 (inv)");
+        let inv_copy = orig.duplicate(inv_name, true);
+        assert_ne!(inv_copy.id, orig.id);
+        assert_eq!(inv_copy.invert, !orig.invert);
+        assert_eq!(inv_copy.adjustments, orig.adjustments);
+        masks.items.push(inv_copy);
+        assert_eq!(masks.next_duplicate_name(&orig.name, true), "mask1 (inv) 2");
+
+        let comp_orig = &orig.components[0];
+        let comp_dup = comp_orig.duplicate(false);
+        assert_ne!(comp_dup.id, comp_orig.id);
+        assert_eq!(comp_dup.invert, comp_orig.invert);
+        assert_eq!(comp_dup.shape, comp_orig.shape);
+
+        let comp_inv = comp_orig.duplicate(true);
+        assert_ne!(comp_inv.id, comp_orig.id);
+        assert_eq!(comp_inv.invert, !comp_orig.invert);
     }
 }

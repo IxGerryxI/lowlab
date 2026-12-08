@@ -84,8 +84,11 @@ impl DevelopStep {
 
     pub const fn is_enabled(self) -> bool {
         match self {
-            Self::Technical | Self::ExposureWb | Self::ColorGrading | Self::Effects => true,
-            Self::Masks => false,
+            Self::Technical
+            | Self::ExposureWb
+            | Self::ColorGrading
+            | Self::Masks
+            | Self::Effects => true,
         }
     }
 
@@ -94,7 +97,7 @@ impl DevelopStep {
             Self::Technical => "Lens Corrections, Crop & Straighten, and Sensor Dust Removal",
             Self::ExposureWb => "Global Exposure, White Balance, Full-Spectrum Profile & Presence",
             Self::ColorGrading => "Presets, Channel Mixer, HSL, Split Toning & Tone Curves",
-            Self::Masks => "Coming soon — Local Adjustments (Gradients & Masks)",
+            Self::Masks => "Local Adjustments — Linear/Radial Gradients, Brush & Luminance Masks",
             Self::Effects => "Sharpening & Masking, Film Grain, and Creative Vignette",
         }
     }
@@ -114,7 +117,7 @@ impl DevelopStep {
                         .as_ref()
                         .is_some_and(|p| !p.color.is_neutral())
             }
-            Self::Masks => false,
+            Self::Masks => !adjustments.masks.is_neutral(),
             Self::Effects => {
                 !adjustments.effects.is_neutral()
                     || adjustments
@@ -364,12 +367,10 @@ mod tests {
     }
 
     #[test]
-    fn enabled_state_and_navigation_skip_unbuilt_steps() {
-        assert!(DevelopStep::Technical.is_enabled());
-        assert!(DevelopStep::ExposureWb.is_enabled());
-        assert!(DevelopStep::ColorGrading.is_enabled());
-        assert!(!DevelopStep::Masks.is_enabled());
-        assert!(DevelopStep::Effects.is_enabled());
+    fn enabled_state_and_navigation_traverse_all_five_steps() {
+        for step in DevelopStep::ALL {
+            assert!(step.is_enabled());
+        }
 
         assert_eq!(DevelopStep::Technical.prev_enabled(), None);
         assert_eq!(
@@ -390,11 +391,19 @@ mod tests {
         );
         assert_eq!(
             DevelopStep::ColorGrading.next_enabled(),
+            Some(DevelopStep::Masks)
+        );
+        assert_eq!(
+            DevelopStep::Masks.prev_enabled(),
+            Some(DevelopStep::ColorGrading)
+        );
+        assert_eq!(
+            DevelopStep::Masks.next_enabled(),
             Some(DevelopStep::Effects)
         );
         assert_eq!(
             DevelopStep::Effects.prev_enabled(),
-            Some(DevelopStep::ColorGrading)
+            Some(DevelopStep::Masks)
         );
         assert_eq!(DevelopStep::Effects.next_enabled(), None);
     }

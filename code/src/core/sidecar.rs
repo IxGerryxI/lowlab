@@ -61,6 +61,28 @@ pub const VIGNETTE_FEATHER_MIN: f32 = 0.0;
 pub const VIGNETTE_FEATHER_MAX: f32 = 100.0;
 pub const DEFAULT_VIGNETTE_FEATHER: f32 = 50.0;
 
+pub const MAX_MASKS: usize = 32;
+pub const MAX_MASK_COMPONENTS: usize = 32;
+pub const MAX_BRUSH_STROKES: usize = 256;
+pub const MAX_BRUSH_POINTS_PER_STROKE: usize = 2048;
+pub const MASK_COORD_MIN: f32 = -1.0;
+pub const MASK_COORD_MAX: f32 = 2.0;
+pub const MASK_RADIAL_RADIUS_MIN: f32 = 0.005;
+pub const MASK_RADIAL_RADIUS_MAX: f32 = 2.0;
+pub const MASK_BRUSH_RADIUS_MIN: f32 = 0.004;
+pub const MASK_BRUSH_RADIUS_MAX: f32 = 0.35;
+pub const DEFAULT_MASK_BRUSH_RADIUS: f32 = 0.04;
+pub const DEFAULT_MASK_FEATHER: f32 = 50.0;
+pub const DEFAULT_LUMA_FEATHER: f32 = 20.0;
+pub const DEFAULT_MASK_OPACITY: f32 = 100.0;
+pub const DEFAULT_BRUSH_FLOW: f32 = 100.0;
+pub const MASK_FEATHER_MIN: f32 = 0.0;
+pub const MASK_FEATHER_MAX: f32 = 100.0;
+pub const MASK_OPACITY_MIN: f32 = 0.0;
+pub const MASK_OPACITY_MAX: f32 = 100.0;
+pub const BRUSH_FLOW_MIN: f32 = 1.0;
+pub const BRUSH_FLOW_MAX: f32 = 100.0;
+
 fn default_true() -> bool {
     true
 }
@@ -1169,8 +1191,509 @@ impl AppliedPreset {
     }
 }
 
+fn default_mask_feather() -> f32 {
+    DEFAULT_MASK_FEATHER
+}
+
+fn default_luma_feather() -> f32 {
+    DEFAULT_LUMA_FEATHER
+}
+
+fn default_mask_opacity() -> f32 {
+    DEFAULT_MASK_OPACITY
+}
+
+fn is_default_mask_opacity(value: &f32) -> bool {
+    (*value - DEFAULT_MASK_OPACITY).abs() <= f32::EPSILON
+}
+
+fn default_brush_radius() -> f32 {
+    DEFAULT_MASK_BRUSH_RADIUS
+}
+
+fn default_brush_flow() -> f32 {
+    DEFAULT_BRUSH_FLOW
+}
+
+/// How a `MaskComponent` combines with previous components in the same `LocalMask`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskCombineOp {
+    #[default]
+    Add,
+    Subtract,
+    Intersect,
+}
+
+impl MaskCombineOp {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Add => "Add",
+            Self::Subtract => "Subtract",
+            Self::Intersect => "Intersect",
+        }
+    }
+}
+
+/// Step 4 — Linear graduated gradient in post-crop normalized coordinates.
+/// Weight is `1.0` on the `start` side, transitions smoothly from `start -> end`,
+/// and reaches `0.0` past `end`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinearGradientMask {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub end_x: f32,
+    pub end_y: f32,
+}
+
+impl Default for LinearGradientMask {
+    fn default() -> Self {
+        Self {
+            start_x: 0.5,
+            start_y: 0.25,
+            end_x: 0.5,
+            end_y: 0.65,
+        }
+    }
+}
+
+impl LinearGradientMask {
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range("masks.linear.start_x", self.start_x, MASK_COORD_MIN, MASK_COORD_MAX)?;
+        validate_range("masks.linear.start_y", self.start_y, MASK_COORD_MIN, MASK_COORD_MAX)?;
+        validate_range("masks.linear.end_x", self.end_x, MASK_COORD_MIN, MASK_COORD_MAX)?;
+        validate_range("masks.linear.end_y", self.end_y, MASK_COORD_MIN, MASK_COORD_MAX)?;
+        Ok(())
+    }
+}
+
+/// Step 4 — Rotatable, aspect-correct radial gradient ellipse in post-crop
+/// normalized coordinates (`radius_x`/`radius_y` normalized to `long_edge`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RadialGradientMask {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub radius_x: f32,
+    pub radius_y: f32,
+    pub angle_deg: f32,
+    #[serde(default = "default_mask_feather")]
+    pub feather: f32,
+}
+
+impl Default for RadialGradientMask {
+    fn default() -> Self {
+        Self {
+            center_x: 0.5,
+            center_y: 0.5,
+            radius_x: 0.22,
+            radius_y: 0.18,
+            angle_deg: 0.0,
+            feather: DEFAULT_MASK_FEATHER,
+        }
+    }
+}
+
+impl RadialGradientMask {
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range("masks.radial.center_x", self.center_x, MASK_COORD_MIN, MASK_COORD_MAX)?;
+        validate_range("masks.radial.center_y", self.center_y, MASK_COORD_MIN, MASK_COORD_MAX)?;
+        validate_range(
+            "masks.radial.radius_x",
+            self.radius_x,
+            MASK_RADIAL_RADIUS_MIN,
+            MASK_RADIAL_RADIUS_MAX,
+        )?;
+        validate_range(
+            "masks.radial.radius_y",
+            self.radius_y,
+            MASK_RADIAL_RADIUS_MIN,
+            MASK_RADIAL_RADIUS_MAX,
+        )?;
+        validate_range("masks.radial.angle_deg", self.angle_deg, -180.0, 180.0)?;
+        validate_range(
+            "masks.radial.feather",
+            self.feather,
+            MASK_FEATHER_MIN,
+            MASK_FEATHER_MAX,
+        )?;
+        Ok(())
+    }
+}
+
+/// Single resolution-independent brush stroke (polyline in post-crop normalized
+/// coordinates, `radius` normalized to `long_edge`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrushStroke {
+    pub erase: bool,
+    #[serde(default = "default_brush_radius")]
+    pub radius: f32,
+    #[serde(default = "default_mask_feather")]
+    pub feather: f32,
+    #[serde(default = "default_brush_flow")]
+    pub flow: f32,
+    pub points: Vec<[f32; 2]>,
+}
+
+impl Default for BrushStroke {
+    fn default() -> Self {
+        Self {
+            erase: false,
+            radius: DEFAULT_MASK_BRUSH_RADIUS,
+            feather: DEFAULT_MASK_FEATHER,
+            flow: DEFAULT_BRUSH_FLOW,
+            points: Vec::new(),
+        }
+    }
+}
+
+impl BrushStroke {
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range(
+            "masks.brush.radius",
+            self.radius,
+            MASK_BRUSH_RADIUS_MIN,
+            MASK_BRUSH_RADIUS_MAX,
+        )?;
+        validate_range(
+            "masks.brush.feather",
+            self.feather,
+            MASK_FEATHER_MIN,
+            MASK_FEATHER_MAX,
+        )?;
+        validate_range(
+            "masks.brush.flow",
+            self.flow,
+            BRUSH_FLOW_MIN,
+            BRUSH_FLOW_MAX,
+        )?;
+        if self.points.len() > MAX_BRUSH_POINTS_PER_STROKE {
+            return Err(SidecarError::Invalid(format!(
+                "brush stroke exceeds maximum {MAX_BRUSH_POINTS_PER_STROKE} points"
+            )));
+        }
+        for pt in &self.points {
+            validate_range("masks.brush.point.x", pt[0], MASK_COORD_MIN, MASK_COORD_MAX)?;
+            validate_range("masks.brush.point.y", pt[1], MASK_COORD_MIN, MASK_COORD_MAX)?;
+        }
+        Ok(())
+    }
+}
+
+/// Step 4 — Collection of paint/erase brush strokes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrushMask {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strokes: Vec<BrushStroke>,
+}
+
+impl BrushMask {
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if self.strokes.len() > MAX_BRUSH_STROKES {
+            return Err(SidecarError::Invalid(format!(
+                "brush mask exceeds maximum {MAX_BRUSH_STROKES} strokes"
+            )));
+        }
+        for stroke in &self.strokes {
+            stroke.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Step 4 — Perceptual sRGB luminance range selector (`0.0` black .. `1.0` white)
+/// with smooth low/high feathering.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LuminanceRangeMask {
+    pub min: f32,
+    #[serde(default = "default_one")]
+    pub max: f32,
+    #[serde(default = "default_luma_feather")]
+    pub feather: f32,
+}
+
+impl Default for LuminanceRangeMask {
+    fn default() -> Self {
+        Self {
+            min: 0.5,
+            max: 1.0,
+            feather: DEFAULT_LUMA_FEATHER,
+        }
+    }
+}
+
+impl LuminanceRangeMask {
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range("masks.luminance.min", self.min, 0.0, 1.0)?;
+        validate_range("masks.luminance.max", self.max, 0.0, 1.0)?;
+        if self.min > self.max {
+            return Err(SidecarError::Invalid(
+                "masks.luminance.min must be <= max".to_string(),
+            ));
+        }
+        validate_range(
+            "masks.luminance.feather",
+            self.feather,
+            MASK_FEATHER_MIN,
+            MASK_FEATHER_MAX,
+        )?;
+        Ok(())
+    }
+}
+
+/// Parametric generator for one `MaskComponent`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MaskShape {
+    LinearGradient(LinearGradientMask),
+    RadialGradient(RadialGradientMask),
+    Brush(BrushMask),
+    LuminanceRange(LuminanceRangeMask),
+}
+
+impl MaskShape {
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        match self {
+            Self::LinearGradient(g) => g.validate(),
+            Self::RadialGradient(g) => g.validate(),
+            Self::Brush(b) => b.validate(),
+            Self::LuminanceRange(l) => l.validate(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::LinearGradient(_) => "Linear Gradient".to_string(),
+            Self::RadialGradient(_) => "Radial Gradient".to_string(),
+            Self::Brush(b) => match b.strokes.len() {
+                0 => "Brush (empty)".to_string(),
+                1 => "Brush (1 stroke)".to_string(),
+                n => format!("Brush ({n} strokes)"),
+            },
+            Self::LuminanceRange(l) => format!(
+                "Luminance ({:.0}–{:.0}%)",
+                l.min * 100.0,
+                l.max * 100.0
+            ),
+        }
+    }
+
+    pub const fn default_mask_prefix(&self) -> &'static str {
+        match self {
+            Self::LinearGradient(_) => "Linear Gradient",
+            Self::RadialGradient(_) => "Radial Gradient",
+            Self::Brush(_) => "Brush",
+            Self::LuminanceRange(_) => "Luminance Range",
+        }
+    }
+}
+
+/// Single composable component inside a `LocalMask`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaskComponent {
+    pub id: Uuid,
+    #[serde(default)]
+    pub op: MaskCombineOp,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub invert: bool,
+    pub shape: MaskShape,
+}
+
+impl MaskComponent {
+    pub fn new(op: MaskCombineOp, shape: MaskShape) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            op,
+            enabled: true,
+            invert: false,
+            shape,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        self.shape.validate()
+    }
+}
+
+/// Per-mask local adjustment sliders (14 controls, all neutral at `0.0`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalAdjustments {
+    // Tone
+    pub exposure_ev: f32,
+    pub contrast: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+    // White Balance (working-linear relative)
+    pub wb_temperature: f32,
+    pub wb_tint: f32,
+    // Presence & Detail
+    pub texture: f32,
+    pub clarity: f32,
+    pub dehaze: f32,
+    pub sharpening: f32,
+    // Color
+    pub vibrance: f32,
+    pub saturation: f32,
+}
+
+impl LocalAdjustments {
+    pub fn is_neutral(&self) -> bool {
+        self.exposure_ev == 0.0
+            && self.contrast == 0.0
+            && self.highlights == 0.0
+            && self.shadows == 0.0
+            && self.whites == 0.0
+            && self.blacks == 0.0
+            && self.wb_temperature == 0.0
+            && self.wb_tint == 0.0
+            && self.texture == 0.0
+            && self.clarity == 0.0
+            && self.dehaze == 0.0
+            && self.sharpening == 0.0
+            && self.vibrance == 0.0
+            && self.saturation == 0.0
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_range("masks.exposure_ev", self.exposure_ev, EXPOSURE_MIN, EXPOSURE_MAX)?;
+        validate_range("masks.contrast", self.contrast, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.highlights", self.highlights, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.shadows", self.shadows, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.whites", self.whites, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.blacks", self.blacks, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.wb_temperature", self.wb_temperature, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.wb_tint", self.wb_tint, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.texture", self.texture, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.clarity", self.clarity, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.dehaze", self.dehaze, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range(
+            "masks.sharpening",
+            self.sharpening,
+            SHARP_AMOUNT_MIN,
+            SHARP_AMOUNT_MAX,
+        )?;
+        validate_range("masks.vibrance", self.vibrance, SLIDER_MIN, SLIDER_MAX)?;
+        validate_range("masks.saturation", self.saturation, SLIDER_MIN, SLIDER_MAX)?;
+        Ok(())
+    }
+}
+
+/// One local adjustment mask with a flat list of composable components and
+/// local sliders. Never overwritten by Step 3/5 Presets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalMask {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub invert: bool,
+    #[serde(
+        default = "default_mask_opacity",
+        skip_serializing_if = "is_default_mask_opacity"
+    )]
+    pub opacity: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<MaskComponent>,
+    #[serde(default, skip_serializing_if = "LocalAdjustments::is_neutral")]
+    pub adjustments: LocalAdjustments,
+}
+
+impl Default for LocalMask {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: "Mask".to_string(),
+            enabled: true,
+            invert: false,
+            opacity: DEFAULT_MASK_OPACITY,
+            components: Vec::new(),
+            adjustments: LocalAdjustments::default(),
+        }
+    }
+}
+
+impl LocalMask {
+    pub fn new(name: impl Into<String>, first_shape: MaskShape) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            invert: false,
+            opacity: DEFAULT_MASK_OPACITY,
+            components: vec![MaskComponent::new(MaskCombineOp::Add, first_shape)],
+            adjustments: LocalAdjustments::default(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if self.name.trim().is_empty() {
+            return Err(SidecarError::Invalid(
+                "mask name must not be empty".to_string(),
+            ));
+        }
+        validate_range("masks.opacity", self.opacity, MASK_OPACITY_MIN, MASK_OPACITY_MAX)?;
+        if self.components.len() > MAX_MASK_COMPONENTS {
+            return Err(SidecarError::Invalid(format!(
+                "mask exceeds maximum {MAX_MASK_COMPONENTS} components"
+            )));
+        }
+        for comp in &self.components {
+            comp.validate()?;
+        }
+        self.adjustments.validate()?;
+        Ok(())
+    }
+}
+
+/// Step 4 — Local Adjustments / Masks container.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MasksState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<LocalMask>,
+}
+
+impl MasksState {
+    pub fn is_neutral(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if self.items.len() > MAX_MASKS {
+            return Err(SidecarError::Invalid(format!(
+                "edit exceeds maximum {MAX_MASKS} masks"
+            )));
+        }
+        for mask in &self.items {
+            mask.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Generates a unique human-friendly default name like `"Linear Gradient 1"`.
+    pub fn next_default_name(&self, prefix: &str) -> String {
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("{prefix} {n}");
+            if !self.items.iter().any(|m| m.name == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+}
+
 /// Composite per-edit parameters grouped by workflow step.
-/// Future Step 4 (`masks`) attaches as a sibling sub-table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdjustmentState {
@@ -1180,6 +1703,8 @@ pub struct AdjustmentState {
     pub normalization: NormalizationState,
     #[serde(skip_serializing_if = "ColorGradingState::is_neutral")]
     pub color: ColorGradingState,
+    #[serde(skip_serializing_if = "MasksState::is_neutral")]
+    pub masks: MasksState,
     #[serde(skip_serializing_if = "EffectsState::is_neutral")]
     pub effects: EffectsState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1191,6 +1716,7 @@ impl AdjustmentState {
         self.technical.is_neutral()
             && self.normalization.is_neutral()
             && self.color.is_neutral()
+            && self.masks.is_neutral()
             && self.effects.is_neutral()
             && self.preset.is_none()
     }
@@ -1199,6 +1725,7 @@ impl AdjustmentState {
         self.technical.validate()?;
         self.normalization.validate()?;
         self.color.validate()?;
+        self.masks.validate()?;
         self.effects.validate()?;
         if let Some(preset) = self.preset.as_ref() {
             preset.validate()?;
@@ -1988,6 +2515,7 @@ mod tests {
                     feather: 65.0,
                 },
             },
+            masks: MasksState::default(),
             preset: Some(AppliedPreset {
                 id: "builtin:warm-film".to_string(),
                 name: "Warm Film".to_string(),
@@ -2047,5 +2575,123 @@ mod tests {
             ..AdjustmentState::default()
         };
         assert!(bad_preset.validate().is_err());
+    }
+
+    #[test]
+    fn round_trips_phase5_masks_state_and_validates_bounds() {
+        let directory = temp_dir();
+        let path = directory.join("shot.NEF");
+        let mut sidecar = ImageSidecar::new();
+
+        let mut sky_mask = LocalMask::new(
+            "Sky",
+            MaskShape::LinearGradient(LinearGradientMask {
+                start_x: 0.5,
+                start_y: 0.1,
+                end_x: 0.5,
+                end_y: 0.55,
+            }),
+        );
+        sky_mask.components.push(MaskComponent::new(
+            MaskCombineOp::Subtract,
+            MaskShape::Brush(BrushMask {
+                strokes: vec![BrushStroke {
+                    erase: false,
+                    radius: 0.05,
+                    feather: 40.0,
+                    flow: 85.0,
+                    points: vec![[0.4, 0.3], [0.45, 0.32], [0.5, 0.31]],
+                }],
+            }),
+        ));
+        sky_mask.components.push(MaskComponent::new(
+            MaskCombineOp::Intersect,
+            MaskShape::LuminanceRange(LuminanceRangeMask {
+                min: 0.55,
+                max: 1.0,
+                feather: 25.0,
+            }),
+        ));
+        sky_mask.opacity = 80.0;
+        sky_mask.adjustments = LocalAdjustments {
+            exposure_ev: -0.75,
+            contrast: 12.0,
+            highlights: -35.0,
+            shadows: 10.0,
+            whites: -8.0,
+            blacks: -4.0,
+            wb_temperature: -18.0,
+            wb_tint: 6.0,
+            texture: 15.0,
+            clarity: 22.0,
+            dehaze: 30.0,
+            sharpening: 25.0,
+            vibrance: 14.0,
+            saturation: 8.0,
+        };
+
+        let mut subject_mask = LocalMask::new(
+            "Subject",
+            MaskShape::RadialGradient(RadialGradientMask {
+                center_x: 0.48,
+                center_y: 0.52,
+                radius_x: 0.25,
+                radius_y: 0.18,
+                angle_deg: -15.0,
+                feather: 60.0,
+            }),
+        );
+        subject_mask.invert = true;
+        subject_mask.adjustments.exposure_ev = 0.4;
+
+        let adjustments = AdjustmentState {
+            masks: MasksState {
+                items: vec![sky_mask, subject_mask],
+            },
+            ..AdjustmentState::default()
+        };
+        assert!(!adjustments.is_neutral());
+        assert!(adjustments.validate().is_ok());
+
+        sidecar.active_edit_mut().unwrap().adjustments = adjustments.clone();
+        write_sidecar(&path, &sidecar).unwrap();
+
+        let (loaded, exists) = read_sidecar(&path).unwrap();
+        assert!(exists);
+        assert_eq!(loaded.active_edit().unwrap().adjustments, adjustments);
+
+        // Neutral edit must omit `[edits.adjustments.masks]` cleanly.
+        let neutral_toml = toml::to_string(&ImageSidecar::new()).unwrap();
+        assert!(!neutral_toml.contains("masks"));
+
+        // Invalid mask parameters are rejected.
+        let mut bad_luma = AdjustmentState::default();
+        bad_luma.masks.items.push(LocalMask::new(
+            "Bad Luma",
+            MaskShape::LuminanceRange(LuminanceRangeMask {
+                min: 0.8,
+                max: 0.3,
+                feather: 10.0,
+            }),
+        ));
+        assert!(bad_luma.validate().is_err());
+
+        let mut bad_radial = AdjustmentState::default();
+        bad_radial.masks.items.push(LocalMask::new(
+            "Bad Radial",
+            MaskShape::RadialGradient(RadialGradientMask {
+                radius_x: 0.0,
+                ..RadialGradientMask::default()
+            }),
+        ));
+        assert!(bad_radial.validate().is_err());
+
+        let mut bad_local_sharp = AdjustmentState::default();
+        let mut m = LocalMask::new("Bad Adj", MaskShape::LinearGradient(LinearGradientMask::default()));
+        m.adjustments.sharpening = -5.0;
+        bad_local_sharp.masks.items.push(m);
+        assert!(bad_local_sharp.validate().is_err());
+
+        let _ = fs::remove_dir_all(directory);
     }
 }

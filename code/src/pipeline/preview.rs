@@ -22,7 +22,9 @@
 //!        - 3c. Vibrance & Saturation
 //!        - 3d. Split Toning (Shadows / Midtones / Highlights + Balance)
 //!        - 3e. Tone Curves (Master + R/G/B layered monotone splines)
-//!   -> [Step 4: Local Adjustments / Masks — future: MaskView-weighted ops]
+//!   -> Step 4: Local Adjustments / Masks (apply_masks_stage, MaskView-weighted ops)
+//!        - Linear Gradient, Radial Gradient, Brush, Luminance Range (Add / Subtract / Intersect)
+//!        - 14 local adjustments in working linear Rec.709/sRGB
 //!   -> Step 5: Output Effects (apply_effects_stage, preset ⊕ user)
 //!        - 5a. Sharpening & Edge Masking
 //!        - 5b. Film Grain (deterministic)
@@ -31,6 +33,8 @@
 //! ```
 
 use std::sync::OnceLock;
+
+use uuid::Uuid;
 
 use crate::core::presets;
 use crate::core::sidecar::{
@@ -50,6 +54,7 @@ use crate::pipeline::effects::{apply_grain, apply_sharpening, apply_vignette};
 use crate::pipeline::grade::{apply_channel_mixer, apply_hsl, apply_split_toning};
 use crate::pipeline::image::LinearRgbImage;
 use crate::pipeline::lens::{apply_lens_correction, ResolvedLensProfile};
+use crate::pipeline::mask_eval::apply_masks_stage;
 use crate::pipeline::parallel::for_each_row_band_mut;
 use crate::pipeline::tone::{apply_exposure_compensation, apply_global_tone_fused};
 
@@ -113,6 +118,73 @@ pub fn apply_normalization_into(
     working
 }
 
+/// Runs Step 3 (Color Grading) from a cached post-Step-2 working-linear image
+/// into a caller-owned reusable `dst` buffer so Step 4 mask interactions can
+/// skip Steps 1, 2, and 3 completely.
+pub fn apply_color_grading_into(
+    post_step2: &LinearRgbImage,
+    dst: &mut Vec<f32>,
+    preset_color: Option<&ColorGradingState>,
+    user_color: &ColorGradingState,
+) -> LinearRgbImage {
+    dst.clear();
+    dst.extend_from_slice(&post_step2.data);
+
+    let mut working = LinearRgbImage {
+        width: post_step2.width,
+        height: post_step2.height,
+        data: std::mem::take(dst),
+    };
+    let effective_color = presets::compose_color_grading(preset_color, user_color);
+    apply_color_grading_stage(
+        &mut working,
+        &effective_color,
+        preset_color.map(|p| &p.curves),
+        &user_color.curves,
+    );
+    working
+}
+
+/// Runs Steps 4–5 + 8-bit sRGB display encoding from a cached post-Step-3
+/// working-linear image, reusing worker-owned `scratch`, `mask_buf`, and
+/// `comp_buf` allocations. Optionally returns packed `u8` alpha bytes for
+/// `overlay_mask_id`.
+pub fn render_post_step3_into(
+    post_step3: &LinearRgbImage,
+    scratch: &mut Vec<f32>,
+    mask_buf: &mut Vec<f32>,
+    comp_buf: &mut Vec<f32>,
+    adjustments: &AdjustmentState,
+    overlay_mask_id: Option<Uuid>,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    scratch.clear();
+    scratch.extend_from_slice(&post_step3.data);
+
+    let mut working = LinearRgbImage {
+        width: post_step3.width,
+        height: post_step3.height,
+        data: std::mem::take(scratch),
+    };
+
+    // Step 4: Local Adjustments / Masks.
+    let overlay_alpha = apply_masks_stage(
+        &mut working,
+        &adjustments.masks,
+        mask_buf,
+        comp_buf,
+        overlay_mask_id,
+    );
+
+    // Step 5: Output Effects (preset ⊕ user).
+    let preset_effects = adjustments.preset.as_ref().map(|p| &p.effects);
+    let effective_effects = presets::compose_effects(preset_effects, &adjustments.effects);
+    apply_effects_stage(&mut working, &effective_effects);
+
+    let rgb8 = encode_srgb_preview(&working);
+    *scratch = working.data;
+    (rgb8, overlay_alpha)
+}
+
 /// Runs Steps 3–5 + 8-bit sRGB display encoding from a cached post-Step-2
 /// working-linear Rec.709/sRGB image into a caller-owned reusable `scratch` buffer.
 pub fn render_post_step2_into(
@@ -129,7 +201,7 @@ pub fn render_post_step2_into(
         data: std::mem::take(scratch),
     };
 
-    apply_steps_3_and_5(&mut working, adjustments);
+    apply_steps_3_4_and_5(&mut working, adjustments);
 
     // Final display conversion (working linear Rec.709/sRGB -> 8-bit sRGB).
     let rgb8 = encode_srgb_preview(&working);
@@ -165,7 +237,7 @@ pub fn render_post_step1_into(
         &adjustments.normalization,
     );
 
-    apply_steps_3_and_5(&mut working, adjustments);
+    apply_steps_3_4_and_5(&mut working, adjustments);
 
     // Final display conversion (working linear Rec.709/sRGB -> 8-bit sRGB).
     let rgb8 = encode_srgb_preview(&working);
@@ -175,7 +247,7 @@ pub fn render_post_step1_into(
     rgb8
 }
 
-fn apply_steps_3_and_5(working: &mut LinearRgbImage, adjustments: &AdjustmentState) {
+fn apply_steps_3_4_and_5(working: &mut LinearRgbImage, adjustments: &AdjustmentState) {
     // Resolve layered preset ⊕ user look for Steps 3 & 5.
     // Curves compose directly as exact layered LUTs (`f_user(f_preset(x))`),
     // avoiding any control-point resampling error during live rendering.
@@ -191,6 +263,13 @@ fn apply_steps_3_and_5(working: &mut LinearRgbImage, adjustments: &AdjustmentSta
         preset_color.map(|p| &p.curves),
         &adjustments.color.curves,
     );
+
+    // Step 4: Local Adjustments / Masks (working linear Rec.709/sRGB).
+    if !adjustments.masks.is_neutral() {
+        let mut mask_buf = Vec::new();
+        let mut comp_buf = Vec::new();
+        apply_masks_stage(working, &adjustments.masks, &mut mask_buf, &mut comp_buf, None);
+    }
 
     // Step 5: Output Effects (working linear Rec.709/sRGB).
     apply_effects_stage(working, &effective_effects);
@@ -307,6 +386,7 @@ pub(crate) fn apply_normalization_stage(
         normalization.shadows,
         normalization.highlights,
         normalization.contrast,
+        None,
     );
 
     // Spatial presence / detail shaping (clarity, texture).

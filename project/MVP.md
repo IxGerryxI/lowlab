@@ -26,7 +26,7 @@ The user selects one or more folders (or imports files from mounted drives), bro
 - **Step 1 (Technical):** Linked Exposure aid (shared with Step 2 for spotting dust/blemishes), pure-Rust Lensfun XML lens corrections, Crop & Straighten, and sensor dust/blemish removal.
 - **Step 2 (Exposure & WB):** White Balance (Temperature, Tint, camera-linear 5×5 WB Pipette, plus collapsible Full-Spectrum & Profile controls: Camera Default vs Raw Sensor Identity matrix, Standard/Wide WB range, direct R/G/B gains), Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze.
 - **Step 3 (Color Grading):** Presets dialog button (top of sidebar), Vibrance, Saturation, Channel Mixer (with 1-click `R ↔ B` / `R ↔ G` / `G ↔ B` swaps), 8-band HSL / Color Mixer, 3-way Split Toning (with 2D tint wheel), and Master + R/G/B monotone cubic Tone Curves.
-- **Step 4 (Masks):** Upcoming local gradient/brush/luminance masks.
+- **Step 4 (Masks):** Multi-component (`Add` / `Subtract` / `Intersect`) Linear Gradients, aspect-correct rotatable Radial Gradients, Paint/Erase Brush strokes, and perceptual Luminance Range masks driving 14 local adjustments (`Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, `Blacks`, `Temp`, `Tint`, `Texture`, `Clarity`, `Dehaze`, `Vibrance`, `Saturation`, `Sharpening`) with a toggleable ruby-lith overlay (`O` + Auto).
 - **Step 5 (Effects):** Sharpening & Edge Masking, deterministic Film Grain, and Creative Vignette.
 
 ### 4. Presets

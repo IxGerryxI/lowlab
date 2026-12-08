@@ -137,6 +137,7 @@ pub fn apply_global_tone_fused(
     shadows: f32,
     highlights: f32,
     contrast: f32,
+    mask: Option<MaskView<'_>>,
 ) {
     let b = if blacks.is_finite() {
         blacks.clamp(-100.0, 100.0) / 100.0
@@ -215,10 +216,14 @@ pub fn apply_global_tone_fused(
         None
     };
 
-    for_each_pixel_chunk_mut(&mut image.data, None, |pixels, _| {
+    let valid_mask = mask
+        .filter(|m| m.matches_dimensions(image.width, image.height))
+        .map(MaskView::weights);
+
+    for_each_pixel_chunk_mut(&mut image.data, valid_mask, |pixels, mask_chunk| {
         let gain_table = wshc_gain_lut.as_deref();
-        for pixel in pixels {
-            let mut rgb = *pixel;
+        let eval_pixel = |orig: [f32; 3]| -> [f32; 3] {
+            let mut rgb = orig;
             let mut y = linear_luminance(rgb[0], rgb[1], rgb[2]).max(0.0);
 
             if let Some(b_lut) = blacks_lut {
@@ -253,7 +258,25 @@ pub fn apply_global_tone_fused(
                 }
             }
 
-            *pixel = rgb;
+            rgb
+        };
+
+        match mask_chunk {
+            None => {
+                for pixel in pixels {
+                    *pixel = eval_pixel(*pixel);
+                }
+            }
+            Some(weights) => {
+                for (pixel, &w) in pixels.iter_mut().zip(weights) {
+                    if !w.is_finite() || w <= 0.0 {
+                        continue;
+                    }
+                    let orig = *pixel;
+                    let modified = eval_pixel(orig);
+                    *pixel = blend_rgb(orig, modified, w);
+                }
+            }
         }
     });
 }
@@ -455,7 +478,7 @@ mod tests {
             apply_highlights(&mut seq, highlights, None);
             apply_contrast(&mut seq, contrast, None);
 
-            apply_global_tone_fused(&mut fused, blacks, whites, shadows, highlights, contrast);
+            apply_global_tone_fused(&mut fused, blacks, whites, shadows, highlights, contrast, None);
 
             for (i, (a, b)) in seq.data.iter().zip(fused.data.iter()).enumerate() {
                 assert!(
@@ -463,6 +486,40 @@ mod tests {
                     "mismatch at idx {i} for ({blacks},{whites},{shadows},{highlights},{contrast}): seq={a} fused={b}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fused_global_tone_respects_mask_weights() {
+        let orig = LinearRgbImage::new(
+            3,
+            1,
+            vec![0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4],
+        )
+        .unwrap();
+        let mut full = orig.clone();
+        apply_global_tone_fused(&mut full, 20.0, 15.0, 30.0, -25.0, 25.0, None);
+
+        let mut masked = orig.clone();
+        let weights = [0.0, 0.5, 1.0];
+        apply_global_tone_fused(
+            &mut masked,
+            20.0,
+            15.0,
+            30.0,
+            -25.0,
+            25.0,
+            MaskView::new(3, 1, &weights),
+        );
+
+        // Pixel 0 (weight 0.0) untouched.
+        assert_eq!(&masked.data[0..3], &orig.data[0..3]);
+        // Pixel 2 (weight 1.0) matches unmasked.
+        assert_eq!(&masked.data[6..9], &full.data[6..9]);
+        // Pixel 1 (weight 0.5) is midpoint of orig and full.
+        for c in 0..3 {
+            let expected = 0.5 * (orig.data[3 + c] + full.data[3 + c]);
+            assert!((masked.data[3 + c] - expected).abs() < 1e-6);
         }
     }
 }

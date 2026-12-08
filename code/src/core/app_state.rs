@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use uuid::Uuid;
+
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader::LoadedContent;
 use crate::core::sidecar::{AdjustmentState, TechnicalState};
 use crate::core::worker::{
-    PresetThumbJob, RenderMode, WorkerHandle, WorkerRequest, WorkerResponse,
+    MaskOverlayData, PresetThumbJob, RenderMode, WorkerHandle, WorkerRequest, WorkerResponse,
 };
 use crate::pipeline::Histogram;
 
@@ -136,6 +138,11 @@ pub struct AppState {
     /// Bumped whenever `current` or its preview bytes change; the UI compares
     /// this with its last texture upload to avoid redundant uploads.
     content_generation: u64,
+    /// Latest worker-evaluated Step 4 mask overlay alpha map (when requested).
+    mask_overlay: Option<MaskOverlayData>,
+    /// Bumped whenever `mask_overlay` changes so the UI uploads its overlay
+    /// texture only when content changes.
+    mask_overlay_generation: u64,
     status: LoadStatus,
     /// True while a `RenderAdjustments` request is in flight.
     rendering: bool,
@@ -162,6 +169,8 @@ impl AppState {
                 preset_thumbs_remaining: 0,
                 pending_preset_thumbs: Vec::new(),
                 content_generation: 0,
+                mask_overlay: None,
+                mask_overlay_generation: 0,
                 status: LoadStatus::Idle,
                 rendering: false,
                 current: None,
@@ -178,6 +187,8 @@ impl AppState {
                 preset_thumbs_remaining: 0,
                 pending_preset_thumbs: Vec::new(),
                 content_generation: 0,
+                mask_overlay: None,
+                mask_overlay_generation: 0,
                 status: LoadStatus::Idle,
                 rendering: false,
                 current: None,
@@ -218,6 +229,21 @@ impl AppState {
         self.content_generation
     }
 
+    pub fn mask_overlay(&self) -> Option<&MaskOverlayData> {
+        self.mask_overlay.as_ref()
+    }
+
+    pub fn mask_overlay_generation(&self) -> u64 {
+        self.mask_overlay_generation
+    }
+
+    /// Drops any retained mask overlay buffer immediately (e.g., when leaving Step 4).
+    pub fn clear_mask_overlay(&mut self) {
+        if self.mask_overlay.take().is_some() {
+            self.mask_overlay_generation = self.mask_overlay_generation.wrapping_add(1);
+        }
+    }
+
     pub fn requested_path(&self) -> Option<&Path> {
         self.last_request.as_ref().map(|(path, _, _)| path.as_path())
     }
@@ -247,6 +273,7 @@ impl AppState {
         self.generation = self.generation.wrapping_add(1);
         self.current = None;
         self.content_generation = self.content_generation.wrapping_add(1);
+        self.clear_mask_overlay();
         self.last_request = Some((path.clone(), adjustments.clone(), RenderMode::Final));
         self.rendering = false;
 
@@ -277,11 +304,25 @@ impl AppState {
 
     /// Dispatches a latest-wins preview re-render with an explicit [`RenderMode`]
     /// (`Final` or `CropPreview`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn render_adjustments_with_mode(
         &mut self,
         path: PathBuf,
         adjustments: AdjustmentState,
         mode: RenderMode,
+    ) {
+        self.render_adjustments_with_overlay(path, adjustments, mode, None);
+    }
+
+    /// Dispatches a latest-wins preview re-render with an explicit [`RenderMode`]
+    /// and optional Step 4 mask ID whose 8-bit overlay alpha map should be
+    /// returned alongside the rendered preview.
+    pub fn render_adjustments_with_overlay(
+        &mut self,
+        path: PathBuf,
+        adjustments: AdjustmentState,
+        mode: RenderMode,
+        overlay_mask_id: Option<Uuid>,
     ) {
         self.generation = self.generation.wrapping_add(1);
         self.last_request = Some((path.clone(), adjustments.clone(), mode));
@@ -302,6 +343,7 @@ impl AppState {
             path: path.clone(),
             adjustment_state: adjustments,
             mode,
+            overlay_mask_id,
         }) {
             self.status = LoadStatus::Failed { path, message };
             self.rendering = false;
@@ -452,7 +494,7 @@ impl AppState {
                     preview_size,
                     applied_lens_label,
                     histogram,
-                    ..
+                    mask_overlay,
                 } if generation == self.generation => {
                     if let Some(current) = self.current.as_mut() {
                         if let LoadedContent::Raw {
@@ -473,6 +515,11 @@ impl AppState {
                                 current.render_time = Some(render_time);
                                 current.edit_state = adjustment_state;
                                 self.content_generation = self.content_generation.wrapping_add(1);
+                                if self.mask_overlay != mask_overlay {
+                                    self.mask_overlay = mask_overlay;
+                                    self.mask_overlay_generation =
+                                        self.mask_overlay_generation.wrapping_add(1);
+                                }
                                 outcome = PollOutcome::PreviewUpdated { size_changed };
                             }
                         }

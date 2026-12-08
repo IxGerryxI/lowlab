@@ -662,4 +662,44 @@ Keeps the binary completely self-contained with zero new crates, delivers exact 
 - `ROADMAP.md`, `TASKS.md`, `MVP.md`, and `CHANGELOG.md` updated to record Phase 3 completion.
 - Next implementation milestones are Phase 5 (Step 4 Masks) and Phase 6 (Full-res JPEG Export & Packaging).
 
+---
+
+## Phase 5: Step 4 (Local Adjustments / Masks) — Pure-Rust Composable Masks, Post-Step-3 Cache & Worker Overlay
+
+**Date:** 2026-12-07
+**Status:** Accepted (user-approved plan, implemented)
+
+### Context
+
+Step 4 needed non-destructive local adjustments across the 5-step Develop workflow while honoring `AGENTS.md` (mask-centric without Photoshop layer stacks, pure Rust with zero new crates, mask evaluation strictly in `/src/pipeline/` with reused buffers, overlay presentation in `/src/ui/`, and strict separation from Step 3/5 Presets).
+
+### Decision
+
+1. **Multi-component flat mask model (`core/sidecar.rs`):**
+   - Attach `[edits.adjustments.masks]` (`MasksState { items: Vec<LocalMask> }`, omitted when empty) in `schema_version = 1`.
+   - Each `LocalMask` stores a flat list of `MaskComponent`s combined sequentially via `Add`, `Subtract`, or `Intersect` (with per-component `enabled`/`invert`, plus mask-level `enabled`/`invert`/`opacity`), keeping LowLab mask-centric without nested layer trees.
+   - Four pure-Rust parametric generators:
+     - **Linear Gradient** (`start_x/y`, `end_x/y` in post-crop normalized coords, smoothstep ramp in isotropic pixel space).
+     - **Radial Gradient** (`center_x/y`, `radius_x/y` normalized to `long_edge`, `angle_deg`, `feather` — aspect-correct rotatable ellipse).
+     - **Brush** (`Vec<BrushStroke>` with `erase`, `radius` normalized to `long_edge`, `feather`, `flow`, distance-decimated `[f32; 2]` polylines evaluated via exact point-to-segment distance + AABB culling).
+     - **Luminance Range** (`min`, `max`, `feather` over perceptual sRGB luminance `linear_to_srgb_fast`, preserving pure black at `min = 0` and HDR highlights `> 1.0` at `max = 1`).
+2. **Post-crop coordinate space & resolution independence:**
+   - Step 4 runs after Step 1 (Crop & Straighten), Step 2 (Normalization), and Step 3 (Color Grading) in working linear Rec.709/sRGB, so mask geometry lives in post-crop normalized `[0.0, 1.0]` coordinates with radii relative to `long_edge` (identical between `<=2048 px` previews and Phase 6 full-resolution exports).
+3. **14 Local Adjustments via `MaskView` (`pipeline/mask_eval.rs`, `pipeline/tone.rs`):**
+   - Extended `apply_global_tone_fused` to accept `Option<MaskView<'_>>` (skipping zero-weight pixels in a single parallel LUT pass).
+   - Each mask drives 14 local adjustments in deterministic order: White Balance (`Temperature`, `Tint` in working linear RGB), `Exposure`, `Dehaze`, fused Tone (`Blacks`, `Whites`, `Shadows`, `Highlights`, `Contrast`), `Clarity`, `Texture`, `Vibrance`, `Saturation`, and `Sharpening`.
+4. **Lazy `post_step3` worker cache & worker-evaluated overlay (`core/worker.rs`, `core/app_state.rs`, `ui/mask_overlay.rs`):**
+   - `CachedRaw` maintains a lazy `post_step3` cache (allocated only while masks or Step 4 overlay inspection are active, released immediately when unused) plus reusable `mask_buf` / `comp_buf` allocations so mask handle drags, brush painting, and local slider adjustments skip Steps 1–3 completely.
+   - When Step 4 overlay inspection is active (`Show Overlay (O)` or `Auto while editing`), the worker packs the selected mask's evaluated weights into compact `u8` alpha bytes (`MaskOverlayData`), which `ui::app` uploads to a dedicated translucent ruby-lith `TextureHandle` only when `mask_overlay_generation` advances.
+
+### Rationale
+
+Keeps the binary self-contained with zero new crates, delivers fluid interactive brush/gradient/luminance editing without recomputing Steps 1–3, evaluates luminance masks accurately on worker `f32` linear data rather than 8-bit previews, and keeps Step 4 strictly isolated from Step 3/5 Presets.
+
+### Consequences
+
+- All 5 workflow chevrons (`1. Technical → 2. Exposure & WB → 3. Color Grading → 4. Masks → 5. Effects`) are now enabled.
+- `ROADMAP.md`, `TASKS.md`, `MVP.md`, and `CHANGELOG.md` updated to record Phase 5 completion; Phase 6 (Full-res JPEG Export & Packaging) is next.
+
+
 

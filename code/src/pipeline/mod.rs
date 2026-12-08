@@ -17,6 +17,7 @@ mod histogram;
 mod image;
 mod lens;
 mod mask;
+mod mask_eval;
 mod parallel;
 mod preview;
 mod tone;
@@ -39,6 +40,6 @@ pub use lens::{
     VignettingModel,
 };
 pub use preview::{
-    apply_normalization_into, render_post_step2_into, render_preset_thumb_into,
-    render_preview_into, PRESET_THUMB_MAX_EDGE,
+    apply_color_grading_into, apply_normalization_into, render_post_step2_into,
+    render_post_step3_into, render_preset_thumb_into, render_preview_into, PRESET_THUMB_MAX_EDGE,
 };

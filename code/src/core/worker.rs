@@ -31,6 +31,8 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use uuid::Uuid;
+
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader::{self, LoadedContent, RawMetadata};
 use crate::core::sidecar::{
@@ -38,6 +40,15 @@ use crate::core::sidecar::{
     LensCorrectionState, NormalizationState, TechnicalState,
 };
 use crate::pipeline::{self, Histogram, LinearRgbImage};
+
+/// Compact 8-bit alpha map of the currently inspected Step 4 mask, evaluated
+/// off the UI thread so the viewport can render a translucent ruby-lith overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaskOverlayData {
+    pub mask_id: Uuid,
+    pub size: [usize; 2],
+    pub alpha: Vec<u8>,
+}
 
 /// One preset entry to render in the Step 3 Preset preview gallery.
 /// `preset_id == None` represents the `"None (No Preset)"` neutral baseline.
@@ -68,6 +79,7 @@ pub enum WorkerRequest {
         path: PathBuf,
         adjustment_state: AdjustmentState,
         mode: RenderMode,
+        overlay_mask_id: Option<Uuid>,
     },
     /// Samples a 5×5 camera-linear patch from `post_step1` for the WB Pipette.
     SampleWhiteBalance {
@@ -114,6 +126,7 @@ pub enum WorkerResponse {
         preview_size: [usize; 2],
         applied_lens_label: Option<String>,
         histogram: Box<Histogram>,
+        mask_overlay: Option<MaskOverlayData>,
     },
     WhiteBalanceSampled {
         generation: u64,
@@ -227,6 +240,20 @@ struct PostStep2Cache {
     image: LinearRgbImage,
 }
 
+/// Canonical cache key for the full Step 3 output (`post_step3`), allocated
+/// lazily only when Step 4 masks or mask overlay inspection are active.
+#[derive(Clone, Debug, PartialEq)]
+struct Step3CacheKey {
+    step2: Step2CacheKey,
+    color: ColorGradingState,
+    preset_color: Option<ColorGradingState>,
+}
+
+struct PostStep3Cache {
+    key: Step3CacheKey,
+    image: LinearRgbImage,
+}
+
 /// Worker-private cache of the currently active RAW image.
 struct CachedRaw {
     path: PathBuf,
@@ -241,8 +268,15 @@ struct CachedRaw {
     /// Post-Step-2 cache so Step 3/5 slider drags and Preset switches skip
     /// Steps 1 & 2 completely; reuses its `Vec<f32>` buffer on Step 2 misses.
     post_step2: Option<PostStep2Cache>,
+    /// Lazy post-Step-3 cache (kept only while Step 4 masks or overlay preview
+    /// are active) so mask drags, brush strokes, and local sliders skip Steps 1–3.
+    post_step3: Option<PostStep3Cache>,
     /// Reused across Steps 3–5 slider renders to avoid per-drag heap churn.
     scratch: Vec<f32>,
+    /// Reused per-mask spatial weight buffer (AGENTS.md mask memory efficiency).
+    mask_buf: Vec<f32>,
+    /// Reused per-component spatial weight buffer.
+    comp_buf: Vec<f32>,
 }
 
 impl CachedRaw {
@@ -424,6 +458,67 @@ impl CachedRaw {
             None => (&self.preview_base, label),
         }
     }
+
+    /// Ensures `self.post_step3` matches `(technical, normalization, color,
+    /// preset_color, mode)`, reusing its `Vec<f32>` buffer on miss.
+    fn ensure_post_step3(
+        &mut self,
+        lens_db: &LensDatabase,
+        adjustment_state: &AdjustmentState,
+        mode: RenderMode,
+    ) {
+        self.ensure_post_step2(
+            lens_db,
+            &adjustment_state.technical,
+            &adjustment_state.normalization,
+            mode,
+        );
+        let step2_key = match self.post_step2.as_ref() {
+            Some(c) => c.key.clone(),
+            None => Step2CacheKey {
+                step1: Step1CacheKey::from_technical(&adjustment_state.technical, mode),
+                normalization: adjustment_state.normalization.clone(),
+            },
+        };
+        let preset_color = adjustment_state.preset.as_ref().map(|p| p.color.clone());
+        let key = Step3CacheKey {
+            step2: step2_key,
+            color: adjustment_state.color.clone(),
+            preset_color,
+        };
+        if self
+            .post_step3
+            .as_ref()
+            .is_some_and(|cached| cached.key == key)
+        {
+            return;
+        }
+
+        let mut reuse = self
+            .post_step3
+            .take()
+            .map(|c| c.image.data)
+            .unwrap_or_default();
+        let (post_step2, _) = self.post_step2_image();
+        let image = pipeline::apply_color_grading_into(
+            post_step2,
+            &mut reuse,
+            adjustment_state.preset.as_ref().map(|p| &p.color),
+            &adjustment_state.color,
+        );
+        self.post_step3 = Some(PostStep3Cache { key, image });
+    }
+
+    fn post_step3_image(&self) -> (&LinearRgbImage, Option<String>) {
+        let label = self
+            .post_step1
+            .as_ref()
+            .and_then(|c| c.applied_lens_label.clone());
+        match self.post_step3.as_ref() {
+            Some(cache) => (&cache.image, label),
+            None => self.post_step2_image(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -438,6 +533,7 @@ enum PendingWork {
         path: PathBuf,
         adjustment_state: AdjustmentState,
         mode: RenderMode,
+        overlay_mask_id: Option<Uuid>,
     },
 }
 
@@ -589,6 +685,7 @@ fn worker_loop(
                 raw.post_lens = None;
                 raw.post_step1 = None;
                 raw.post_step2 = None;
+                raw.post_step3 = None;
             }
             let _ = responses.send(WorkerResponse::LensDbReady(Arc::clone(&lens_db)));
         }
@@ -614,6 +711,7 @@ fn worker_loop(
                 path,
                 adjustment_state,
                 mode,
+                overlay_mask_id,
             }) => {
                 process_render_adjustments(
                     &lens_db,
@@ -623,6 +721,7 @@ fn worker_loop(
                     &path,
                     adjustment_state,
                     mode,
+                    overlay_mask_id,
                 );
             }
             None => {}
@@ -693,11 +792,12 @@ fn absorb_request(request: WorkerRequest, batch: &mut DrainedBatch) -> bool {
             path,
             adjustment_state,
             mode,
+            overlay_mask_id,
         } => {
             // If an OpenFile for the same path is still queued and this is
-            // a Final render, fold the newer adjustment state directly into
-            // it to avoid a second pass.
-            if mode == RenderMode::Final {
+            // a Final render without an active mask overlay request, fold the
+            // newer adjustment state directly into it to avoid a second pass.
+            if mode == RenderMode::Final && overlay_mask_id.is_none() {
                 if let Some(PendingWork::Open {
                     path: ref open_path,
                     ..
@@ -718,6 +818,7 @@ fn absorb_request(request: WorkerRequest, batch: &mut DrainedBatch) -> bool {
                 path,
                 adjustment_state,
                 mode,
+                overlay_mask_id,
             });
         }
         WorkerRequest::SampleWhiteBalance {
@@ -859,11 +960,20 @@ fn process_open_file(
                 post_lens: None,
                 post_step1: None,
                 post_step2: None,
+                post_step3: None,
                 scratch,
+                mask_buf: Vec::new(),
+                comp_buf: Vec::new(),
             };
 
-            let (preview_rgb, preview_size, applied_lens_label) =
-                render_from_cached_raw(&mut raw_cache, lens_db, &adjustment_state, RenderMode::Final);
+            let (preview_rgb, preview_size, applied_lens_label, _mask_overlay) =
+                render_from_cached_raw(
+                    &mut raw_cache,
+                    lens_db,
+                    &adjustment_state,
+                    RenderMode::Final,
+                    None,
+                );
             let histogram = Histogram::from_srgb_rgb8(&preview_rgb);
 
             *cached_raw = Some(raw_cache);
@@ -904,6 +1014,7 @@ fn process_open_file(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_render_adjustments(
     lens_db: &LensDatabase,
     cached_raw: &mut Option<CachedRaw>,
@@ -912,11 +1023,12 @@ fn process_render_adjustments(
     path: &Path,
     adjustment_state: AdjustmentState,
     mode: RenderMode,
+    overlay_mask_id: Option<Uuid>,
 ) {
     if let Some(cached) = cached_raw.as_mut().filter(|raw| raw.path == path) {
         let started = Instant::now();
-        let (preview_rgb, preview_size, applied_lens_label) =
-            render_from_cached_raw(cached, lens_db, &adjustment_state, mode);
+        let (preview_rgb, preview_size, applied_lens_label, mask_overlay) =
+            render_from_cached_raw(cached, lens_db, &adjustment_state, mode, overlay_mask_id);
         let histogram = Box::new(Histogram::from_srgb_rgb8(&preview_rgb));
         let _ = responses.send(WorkerResponse::Rendered {
             generation,
@@ -927,6 +1039,7 @@ fn process_render_adjustments(
             preview_size,
             applied_lens_label,
             histogram,
+            mask_overlay,
         });
         return;
     }
@@ -942,21 +1055,54 @@ fn render_from_cached_raw(
     lens_db: &LensDatabase,
     adjustment_state: &AdjustmentState,
     mode: RenderMode,
-) -> (Vec<u8>, [usize; 2], Option<String>) {
+    overlay_mask_id: Option<Uuid>,
+) -> (Vec<u8>, [usize; 2], Option<String>, Option<MaskOverlayData>) {
     let mut scratch = std::mem::take(&mut cached.scratch);
+    let use_step3_cache = !adjustment_state.masks.is_neutral() || overlay_mask_id.is_some();
 
-    cached.ensure_post_step2(
-        lens_db,
-        &adjustment_state.technical,
-        &adjustment_state.normalization,
-        mode,
-    );
-    let (post_step2, applied_lens_label) = cached.post_step2_image();
-    let preview_size = [post_step2.width, post_step2.height];
-    let preview_rgb = pipeline::render_post_step2_into(post_step2, &mut scratch, adjustment_state);
+    let (preview_rgb, preview_size, applied_lens_label, mask_overlay) = if use_step3_cache {
+        cached.ensure_post_step3(lens_db, adjustment_state, mode);
+        let mut mask_buf = std::mem::take(&mut cached.mask_buf);
+        let mut comp_buf = std::mem::take(&mut cached.comp_buf);
+        let (post_step3, applied_lens_label) = cached.post_step3_image();
+        let preview_size = [post_step3.width, post_step3.height];
+        let (preview_rgb, overlay_alpha) = pipeline::render_post_step3_into(
+            post_step3,
+            &mut scratch,
+            &mut mask_buf,
+            &mut comp_buf,
+            adjustment_state,
+            overlay_mask_id,
+        );
+        cached.mask_buf = mask_buf;
+        cached.comp_buf = comp_buf;
+        let mask_overlay = match (overlay_mask_id, overlay_alpha) {
+            (Some(mask_id), Some(alpha)) => Some(MaskOverlayData {
+                mask_id,
+                size: preview_size,
+                alpha,
+            }),
+            _ => None,
+        };
+        (preview_rgb, preview_size, applied_lens_label, mask_overlay)
+    } else {
+        // Release lazy post_step3 buffer immediately when no masks or overlay are active.
+        cached.post_step3 = None;
+        cached.ensure_post_step2(
+            lens_db,
+            &adjustment_state.technical,
+            &adjustment_state.normalization,
+            mode,
+        );
+        let (post_step2, applied_lens_label) = cached.post_step2_image();
+        let preview_size = [post_step2.width, post_step2.height];
+        let preview_rgb =
+            pipeline::render_post_step2_into(post_step2, &mut scratch, adjustment_state);
+        (preview_rgb, preview_size, applied_lens_label, None)
+    };
 
     cached.scratch = scratch;
-    (preview_rgb, preview_size, applied_lens_label)
+    (preview_rgb, preview_size, applied_lens_label, mask_overlay)
 }
 
 #[cfg(test)]
@@ -1081,6 +1227,7 @@ mod tests {
             path: path.clone(),
             adjustment_state: edited.clone(),
             mode: RenderMode::Final,
+            overlay_mask_id: None,
         })
         .unwrap();
         let folded = drain_to_latest(
@@ -1108,6 +1255,7 @@ mod tests {
             path: path.clone(),
             adjustment_state: AdjustmentState::default(),
             mode: RenderMode::Final,
+            overlay_mask_id: None,
         };
         tx.send(WorkerRequest::RenderAdjustments {
             generation: 4,
@@ -1120,6 +1268,7 @@ mod tests {
                 ..AdjustmentState::default()
             },
             mode: RenderMode::Final,
+            overlay_mask_id: None,
         })
         .unwrap();
         let final_adj = AdjustmentState {
@@ -1139,6 +1288,7 @@ mod tests {
             path: path.clone(),
             adjustment_state: final_adj.clone(),
             mode: RenderMode::Final,
+            overlay_mask_id: None,
         })
         .unwrap();
         assert_eq!(
@@ -1155,6 +1305,7 @@ mod tests {
                     path,
                     adjustment_state: final_adj,
                     mode: RenderMode::Final,
+                    overlay_mask_id: None,
                 }),
                 ..DrainedBatch::default()
             })
@@ -1205,7 +1356,10 @@ mod tests {
             post_lens: None,
             post_step1: None,
             post_step2: None,
+            post_step3: None,
             scratch: Vec::new(),
+            mask_buf: Vec::new(),
+            comp_buf: Vec::new(),
         };
         let db = LensDatabase::default();
 
@@ -1219,7 +1373,8 @@ mod tests {
             ..CropState::default()
         };
 
-        let (_, size1, _) = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
+        let (_, size1, _, _) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, None);
         assert_eq!(size1, [16, 10]);
         let ptr_after_first = cached
             .post_step1
@@ -1231,7 +1386,8 @@ mod tests {
         // Changing Step 2 exposure & Step 3 vibrance MUST hit the exact cached buffer.
         adj.normalization.exposure_ev = 1.25;
         adj.color.vibrance = 40.0;
-        let (_, size2, _) = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
+        let (_, size2, _, _) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, None);
         assert_eq!(size2, [16, 10]);
         let ptr_after_step2 = cached
             .post_step1
@@ -1242,8 +1398,8 @@ mod tests {
         assert_eq!(ptr_after_first, ptr_after_step2);
 
         // Switching to CropPreview bypasses the crop rect (full 20x10 canvas).
-        let (_, size_preview, _) =
-            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::CropPreview);
+        let (_, size_preview, _, _) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::CropPreview, None);
         assert_eq!(size_preview, [20, 10]);
 
         // Adding a dust spot invalidates the cache.
@@ -1257,7 +1413,8 @@ mod tests {
             source_x: None,
             source_y: None,
         });
-        let (_, size_spot, _) = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
+        let (_, size_spot, _, _) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, None);
         assert_eq!(size_spot, [16, 10]);
         assert!(cached.post_step1.as_ref().unwrap().image.is_some());
     }
@@ -1286,7 +1443,10 @@ mod tests {
             post_lens: None,
             post_step1: None,
             post_step2: None,
+            post_step3: None,
             scratch: Vec::new(),
+            mask_buf: Vec::new(),
+            comp_buf: Vec::new(),
         });
         let db = LensDatabase::default();
         let jobs = vec![
@@ -1371,13 +1531,17 @@ mod tests {
             post_lens: None,
             post_step1: None,
             post_step2: None,
+            post_step3: None,
             scratch: Vec::new(),
+            mask_buf: Vec::new(),
+            comp_buf: Vec::new(),
         };
         let db = LensDatabase::default();
 
         let mut adj = AdjustmentState::default();
         adj.normalization.exposure_ev = 0.5;
-        let (rgb1, _, _) = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
+        let (rgb1, _, _, _) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, None);
         let ptr_after_first = cached.post_step2.as_ref().unwrap().image.data.as_ptr();
         let first_pixel_after_step2 = cached.post_step2.as_ref().unwrap().image.data[0];
 
@@ -1394,7 +1558,8 @@ mod tests {
             },
             effects: EffectsState::default(),
         });
-        let (rgb2, _, _) = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
+        let (rgb2, _, _, _) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, None);
         let ptr_after_step35 = cached.post_step2.as_ref().unwrap().image.data.as_ptr();
         assert_eq!(ptr_after_first, ptr_after_step35);
         assert_eq!(
@@ -1406,12 +1571,79 @@ mod tests {
         // Changing Step 2 exposure MUST recompute post_step2 (while reusing the Vec capacity).
         let cap_before = cached.post_step2.as_ref().unwrap().image.data.capacity();
         adj.normalization.exposure_ev = 1.5;
-        let _ = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final);
+        let _ = render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, None);
         let updated_pixel = cached.post_step2.as_ref().unwrap().image.data[0];
         assert!(updated_pixel > first_pixel_after_step2 * 1.5);
         assert_eq!(
             cached.post_step2.as_ref().unwrap().image.data.capacity(),
             cap_before
         );
+    }
+
+    #[test]
+    fn post_step3_cache_hits_on_mask_edits_and_emits_overlay() {
+        use crate::core::sidecar::{LinearGradientMask, LocalMask, MaskShape};
+
+        let preview_base = LinearRgbImage::new(20, 10, vec![0.3; 20 * 10 * 3]).unwrap();
+        let metadata = RawMetadata {
+            image: ImageMetadata::default(),
+            sensor_width: 20,
+            sensor_height: 10,
+            camera_wb: [1.0, 1.0, 1.0],
+            camera_to_srgb: ColorMatrix::IDENTITY,
+            iso_speed: 100,
+            shutter: 0.01,
+            aperture: 4.0,
+            focal_len: 35.0,
+            focal_len_35mm_equiv: None,
+            focus_distance: None,
+            gps: None,
+        };
+        let mut cached = CachedRaw {
+            path: PathBuf::from("test.NEF"),
+            metadata,
+            preview_base,
+            post_lens: None,
+            post_step1: None,
+            post_step2: None,
+            post_step3: None,
+            scratch: Vec::new(),
+            mask_buf: Vec::new(),
+            comp_buf: Vec::new(),
+        };
+        let db = LensDatabase::default();
+
+        let mut adj = AdjustmentState::default();
+        // Neutral masks -> lazy post_step3 stays None.
+        let (_, _, _, ov0) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, None);
+        assert!(cached.post_step3.is_none());
+        assert!(ov0.is_none());
+
+        // Add a Step 4 mask and request overlay.
+        let mut mask = LocalMask::new(
+            "Sky",
+            MaskShape::LinearGradient(LinearGradientMask::default()),
+        );
+        mask.adjustments.exposure_ev = -1.0;
+        let mask_id = mask.id;
+        adj.masks.items.push(mask);
+
+        let (rgb1, _, _, ov1) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, Some(mask_id));
+        assert!(cached.post_step3.is_some());
+        let ptr1 = cached.post_step3.as_ref().unwrap().image.data.as_ptr();
+        let ov_data = ov1.expect("expected mask overlay alpha");
+        assert_eq!(ov_data.mask_id, mask_id);
+        assert_eq!(ov_data.size, [20, 10]);
+        assert_eq!(ov_data.alpha.len(), 200);
+
+        // Editing the local slider hits post_step3 without recomputing Steps 1–3.
+        adj.masks.items[0].adjustments.exposure_ev = 1.0;
+        let (rgb2, _, _, _) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, Some(mask_id));
+        let ptr2 = cached.post_step3.as_ref().unwrap().image.data.as_ptr();
+        assert_eq!(ptr1, ptr2);
+        assert_ne!(rgb1, rgb2);
     }
 }

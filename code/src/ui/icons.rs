@@ -22,6 +22,15 @@ const ROTATE_CW: &[u8] = include_bytes!("../../assets/icons/rotate-cw.svg");
 const FLIP_HORIZONTAL: &[u8] = include_bytes!("../../assets/icons/flip-horizontal.svg");
 const FLIP_VERTICAL: &[u8] = include_bytes!("../../assets/icons/flip-vertical.svg");
 const PIPETTE: &[u8] = include_bytes!("../../assets/icons/pipette.svg");
+const MASK_LINEAR: &[u8] = include_bytes!("../../assets/icons/mask-linear.svg");
+const MASK_RADIAL: &[u8] = include_bytes!("../../assets/icons/mask-radial.svg");
+const MASK_BRUSH: &[u8] = include_bytes!("../../assets/icons/mask-brush.svg");
+const MASK_LUMA: &[u8] = include_bytes!("../../assets/icons/mask-luma.svg");
+const EYE: &[u8] = include_bytes!("../../assets/icons/eye.svg");
+const EYE_OFF: &[u8] = include_bytes!("../../assets/icons/eye-off.svg");
+const MASK_OP_ADD: &[u8] = include_bytes!("../../assets/icons/mask-op-add.svg");
+const MASK_OP_SUBTRACT: &[u8] = include_bytes!("../../assets/icons/mask-op-subtract.svg");
+const MASK_OP_INTERSECT: &[u8] = include_bytes!("../../assets/icons/mask-op-intersect.svg");
 
 fn svg_image(
     uri: &'static str,
@@ -178,7 +187,7 @@ pub fn add_folder_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
         .on_hover_text("Add folder")
 }
 
-/// Monochrome toolbar icons used in Step 1 (Crop & Straighten).
+/// Monochrome toolbar icons used in the Develop right sidebar.
 #[derive(Clone, Copy)]
 pub enum StepIcon {
     Crop,
@@ -190,6 +199,10 @@ pub enum StepIcon {
     FlipHorizontal,
     FlipVertical,
     Pipette,
+    MaskLinear,
+    MaskRadial,
+    MaskBrush,
+    MaskLuma,
 }
 
 impl StepIcon {
@@ -204,8 +217,44 @@ impl StepIcon {
             Self::FlipHorizontal => ("bytes://flip-horizontal.svg", FLIP_HORIZONTAL),
             Self::FlipVertical => ("bytes://flip-vertical.svg", FLIP_VERTICAL),
             Self::Pipette => ("bytes://pipette.svg", PIPETTE),
+            Self::MaskLinear => ("bytes://mask-linear.svg", MASK_LINEAR),
+            Self::MaskRadial => ("bytes://mask-radial.svg", MASK_RADIAL),
+            Self::MaskBrush => ("bytes://mask-brush.svg", MASK_BRUSH),
+            Self::MaskLuma => ("bytes://mask-luma.svg", MASK_LUMA),
         }
     }
+}
+
+/// Compact inline visibility (eye / eye-off) toggle button for Step 4 mask rows.
+pub fn eye_toggle_button(ui: &mut egui::Ui, visible: bool, tooltip: &str) -> egui::Response {
+    let (uri, bytes, tint) = if visible {
+        ("bytes://eye.svg", EYE, ui.visuals().text_color())
+    } else {
+        ("bytes://eye-off.svg", EYE_OFF, ui.visuals().weak_text_color())
+    };
+    let image = svg_image(uri, bytes, egui::vec2(14.0, 14.0), tint).sense(egui::Sense::click());
+    ui.add_sized(egui::vec2(20.0, 20.0), image)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+/// Monochrome SVG icon for a Step 4 boolean mask combine operation
+/// (`Add`, `Subtract`, `Intersect`).
+pub fn mask_op_icon(
+    op: crate::core::sidecar::MaskCombineOp,
+    size: f32,
+    tint: egui::Color32,
+) -> egui::Image<'static> {
+    let (uri, bytes) = match op {
+        crate::core::sidecar::MaskCombineOp::Add => ("bytes://mask-op-add.svg", MASK_OP_ADD),
+        crate::core::sidecar::MaskCombineOp::Subtract => {
+            ("bytes://mask-op-subtract.svg", MASK_OP_SUBTRACT)
+        }
+        crate::core::sidecar::MaskCombineOp::Intersect => {
+            ("bytes://mask-op-intersect.svg", MASK_OP_INTERSECT)
+        }
+    };
+    svg_image(uri, bytes, egui::vec2(size, size), tint)
 }
 
 /// Compact square icon toggle/action button (`30×28 px`, 18px SVG) for tool

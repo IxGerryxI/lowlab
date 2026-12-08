@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use uuid::Uuid;
 
 use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::preset_worker::{PresetUpdate, PresetWorker};
@@ -24,8 +25,8 @@ use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
 use crate::core::{AppState, LoadStatus, PollOutcome, PresetThumbJob, RenderMode};
 use crate::ui::crop_overlay::{self, CropOverlayState};
 use crate::ui::develop::{
-    self, ColorGradingUiState, DevelopUiResult, ExposureWbUiState, TechnicalContext, TechnicalTool,
-    TechnicalUiState,
+    self, ColorGradingUiState, DevelopUiResult, ExposureWbUiState, MasksUiState, TechnicalContext,
+    TechnicalTool, TechnicalUiState,
 };
 use crate::ui::file_info::{self, FileInfo};
 use crate::ui::filmstrip::{self, FilmstripState};
@@ -33,6 +34,7 @@ use crate::ui::header::{self, MainTab};
 use crate::ui::histogram;
 use crate::ui::import_dialog::{self, ImportDialogState};
 use crate::ui::library::{LibraryAction, LibraryState};
+use crate::ui::mask_overlay::{self, MaskOverlaySettings, MaskOverlayState};
 use crate::ui::preset_dialog::{self, PresetDialogState};
 use crate::ui::settings::{self, SettingsDialogState};
 use crate::ui::sidebar::{self, SidebarAction, SidebarState};
@@ -58,6 +60,10 @@ pub struct LowLabApp {
     texture: Option<egui::TextureHandle>,
     /// `content_generation` of the image currently uploaded to `texture`.
     uploaded_generation: u64,
+    /// Retained Step 4 translucent red mask overlay texture; replaced only on
+    /// `mask_overlay_generation` changes and dropped when leaving Step 4.
+    mask_overlay_texture: Option<(Uuid, egui::TextureHandle)>,
+    uploaded_mask_overlay_generation: u64,
     /// CLI file argument, dispatched exactly once on the first frame.
     initial_file: Option<PathBuf>,
     active_tab: MainTab,
@@ -65,8 +71,10 @@ pub struct LowLabApp {
     tech_ui: TechnicalUiState,
     wb_ui: ExposureWbUiState,
     color_ui: ColorGradingUiState,
+    masks_ui: MasksUiState,
     crop_overlay: CropOverlayState,
     spot_overlay: SpotOverlayState,
+    mask_overlay: MaskOverlayState,
     preset_worker: Option<PresetWorker>,
     presets: Vec<PresetDefinition>,
     preset_dialog: PresetDialogState,
@@ -155,14 +163,18 @@ impl LowLabApp {
             viewport: ViewportState::new(),
             texture: None,
             uploaded_generation: 0,
+            mask_overlay_texture: None,
+            uploaded_mask_overlay_generation: 0,
             initial_file,
             active_tab: MainTab::Library,
             develop_step: DevelopStep::DEFAULT_ACTIVE,
             tech_ui: TechnicalUiState::default(),
             wb_ui: ExposureWbUiState::default(),
             color_ui: ColorGradingUiState::default(),
+            masks_ui: MasksUiState::default(),
             crop_overlay: CropOverlayState::default(),
             spot_overlay: SpotOverlayState::default(),
+            mask_overlay: MaskOverlayState::default(),
             preset_worker,
             presets: presets::builtin_presets(),
             preset_dialog: PresetDialogState::default(),
@@ -231,6 +243,7 @@ impl eframe::App for LowLabApp {
             }
         }
         self.upload_texture_if_needed(ctx);
+        self.upload_mask_overlay_texture_if_needed(ctx);
         for thumb in self.state.drain_preset_thumbs() {
             if self.preset_dialog.image_path.as_deref() == Some(thumb.path.as_path()) {
                 self.preset_dialog.insert_thumb(
@@ -277,10 +290,12 @@ impl eframe::App for LowLabApp {
                 self.develop_step = DevelopStep::DEFAULT_ACTIVE;
                 self.exit_technical_tools(false);
                 self.wb_ui.wb_pipette_active = false;
+                self.exit_masks_overlay();
                 self.ensure_selected_file_opened();
             } else {
                 self.exit_technical_tools(true);
                 self.wb_ui.wb_pipette_active = false;
+                self.exit_masks_overlay();
                 self.cancel_presets_dialog_if_open();
             }
         }
@@ -360,13 +375,9 @@ impl eframe::App for LowLabApp {
                     }
                     if let Some(step) = step_nav_selected {
                         if step != self.develop_step {
+                            let previous = self.develop_step;
                             self.develop_step = step;
-                            if step != DevelopStep::Technical {
-                                self.exit_technical_tools(true);
-                            }
-                            if step != DevelopStep::ExposureWb {
-                                self.wb_ui.wb_pipette_active = false;
-                            }
+                            self.on_develop_step_changed(previous);
                         }
                     }
                 }
@@ -555,6 +566,8 @@ impl LowLabApp {
         self.exit_technical_tools(false);
         self.wb_ui.wb_pipette_active = false;
         self.wb_sample_in_flight = false;
+        self.masks_ui.reset_selection();
+        self.exit_masks_overlay();
         self.cancel_presets_dialog_if_open();
         self.file_info = FileInfo::from_path(&path);
         self.sidebar.select_file(path.clone());
@@ -701,6 +714,60 @@ impl LowLabApp {
         }
     }
 
+    fn exit_masks_overlay(&mut self) {
+        self.mask_overlay.reset();
+        self.masks_ui.sidebar_editing_active = false;
+        self.state.clear_mask_overlay();
+        self.mask_overlay_texture = None;
+        self.uploaded_mask_overlay_generation = self.state.mask_overlay_generation();
+    }
+
+    fn on_develop_step_changed(&mut self, previous: DevelopStep) {
+        if previous == self.develop_step {
+            return;
+        }
+        if self.develop_step != DevelopStep::Technical {
+            self.exit_technical_tools(true);
+        }
+        if self.develop_step != DevelopStep::ExposureWb {
+            self.wb_ui.wb_pipette_active = false;
+        }
+        if self.develop_step != DevelopStep::Masks {
+            self.exit_masks_overlay();
+        } else {
+            // Entering Step 4: ensure a mask is selected if any exist, and warm
+            // the red overlay texture when overlay display is enabled.
+            if self.masks_ui.selected_mask_id.is_none() {
+                if let Some(active) = self.active_sidecar.as_ref() {
+                    if let ActiveSidecarState::Ready { sidecar, .. } = &active.state {
+                        if let Some(first) = sidecar
+                            .active_edit()
+                            .and_then(|e| e.adjustments.masks.items.first())
+                        {
+                            self.masks_ui.selected_mask_id = Some(first.id);
+                            self.masks_ui.selected_component_id =
+                                first.components.first().map(|c| c.id);
+                        }
+                    }
+                }
+            }
+            if self.active_overlay_mask_id().is_some() {
+                self.dispatch_active_render(RenderMode::Final);
+            }
+        }
+    }
+
+    fn active_overlay_mask_id(&self) -> Option<Uuid> {
+        if self.active_tab == MainTab::Develop
+            && self.develop_step == DevelopStep::Masks
+            && (self.masks_ui.show_overlay || self.masks_ui.auto_show_overlay)
+        {
+            self.masks_ui.selected_mask_id
+        } else {
+            None
+        }
+    }
+
     fn dispatch_active_render(&mut self, mode: RenderMode) {
         let Some(active) = self.active_sidecar.as_ref() else {
             return;
@@ -716,7 +783,9 @@ impl LowLabApp {
             .active_edit()
             .map(|edit| edit.adjustments.clone())
             .unwrap_or_default();
-        self.state.render_adjustments_with_mode(path, adjustments, mode);
+        let overlay_mask_id = self.active_overlay_mask_id();
+        self.state
+            .render_adjustments_with_overlay(path, adjustments, mode, overlay_mask_id);
     }
 
     fn save_active_sidecar(&self) {
@@ -772,6 +841,7 @@ impl LowLabApp {
                 &mut self.tech_ui,
                 &mut self.wb_ui,
                 &mut self.color_ui,
+                &mut self.masks_ui,
                 &tech_ctx,
             );
         };
@@ -787,6 +857,7 @@ impl LowLabApp {
                 &mut self.tech_ui,
                 &mut self.wb_ui,
                 &mut self.color_ui,
+                &mut self.masks_ui,
                 &tech_ctx,
             );
         }
@@ -805,6 +876,7 @@ impl LowLabApp {
                 &mut self.tech_ui,
                 &mut self.wb_ui,
                 &mut self.color_ui,
+                &mut self.masks_ui,
                 &tech_ctx,
             );
         };
@@ -819,6 +891,7 @@ impl LowLabApp {
                 &mut self.tech_ui,
                 &mut self.wb_ui,
                 &mut self.color_ui,
+                &mut self.masks_ui,
                 &tech_ctx,
             ),
             ActiveSidecarState::Failed(error) => develop::show(
@@ -831,6 +904,7 @@ impl LowLabApp {
                 &mut self.tech_ui,
                 &mut self.wb_ui,
                 &mut self.color_ui,
+                &mut self.masks_ui,
                 &tech_ctx,
             ),
             ActiveSidecarState::Ready { sidecar, .. } => develop::show(
@@ -843,6 +917,7 @@ impl LowLabApp {
                 &mut self.tech_ui,
                 &mut self.wb_ui,
                 &mut self.color_ui,
+                &mut self.masks_ui,
                 &tech_ctx,
             ),
         }
@@ -1145,6 +1220,40 @@ impl LowLabApp {
         self.uploaded_generation = self.state.content_generation();
     }
 
+    fn upload_mask_overlay_texture_if_needed(&mut self, ctx: &egui::Context) {
+        if self.state.mask_overlay_generation() == self.uploaded_mask_overlay_generation {
+            return;
+        }
+        let Some(overlay) = self.state.mask_overlay() else {
+            self.mask_overlay_texture = None;
+            self.uploaded_mask_overlay_generation = self.state.mask_overlay_generation();
+            return;
+        };
+
+        // Ruby-lith translucent red tint (max alpha ~55% so underlying image detail stays readable).
+        let mut rgba = Vec::with_capacity(overlay.alpha.len() * 4);
+        for &a in &overlay.alpha {
+            let scaled_a = ((u16::from(a) * 140 + 127) / 255) as u8;
+            rgba.extend_from_slice(&[225, 45, 45, scaled_a]);
+        }
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(overlay.size, &rgba);
+        match self.mask_overlay_texture.as_mut() {
+            Some((id, handle)) => {
+                *id = overlay.mask_id;
+                handle.set(color_image, egui::TextureOptions::LINEAR);
+            }
+            None => {
+                let handle = ctx.load_texture(
+                    "lowlab-mask-overlay",
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.mask_overlay_texture = Some((overlay.mask_id, handle));
+            }
+        }
+        self.uploaded_mask_overlay_generation = self.state.mask_overlay_generation();
+    }
+
     /// Main content: Library grid in Library tab, viewport + filmstrip in Develop tab.
     fn main_area(&mut self, ui: &mut egui::Ui) -> Option<LibraryAction> {
         if self.active_tab == MainTab::Library {
@@ -1177,12 +1286,7 @@ impl LowLabApp {
         let previous_step = self.develop_step;
         workflow_bar::show(ui, &mut self.develop_step, active_adjustments, is_raw);
         if previous_step != self.develop_step {
-            if self.develop_step != DevelopStep::Technical {
-                self.exit_technical_tools(true);
-            }
-            if self.develop_step != DevelopStep::ExposureWb {
-                self.wb_ui.wb_pipette_active = false;
-            }
+            self.on_develop_step_changed(previous_step);
         }
         ui.separator();
 
@@ -1330,8 +1434,40 @@ impl LowLabApp {
                     && pre_crop_size.is_some()
                     && self.develop_step == DevelopStep::ExposureWb
                     && self.wb_ui.wb_pipette_active;
-                let overlay_active = overlay_tool != TechnicalTool::None || wb_pipette_overlay;
-                let suppress_scroll_zoom = overlay_tool == TechnicalTool::SpotRemoval
+                let masks_step_active = sidecar_ready
+                    && pre_crop_size.is_some()
+                    && self.develop_step == DevelopStep::Masks;
+                let (mask_pointer_active, mask_brush_active) = if masks_step_active {
+                    self.active_sidecar
+                        .as_ref()
+                        .filter(|active| active.path == current_path)
+                        .and_then(|active| match &active.state {
+                            ActiveSidecarState::Ready { sidecar, .. } => sidecar.active_edit(),
+                            _ => None,
+                        })
+                        .map(|edit| {
+                            (
+                                mask_overlay::component_uses_viewport_pointer(
+                                    &edit.adjustments.masks,
+                                    self.masks_ui.selected_mask_id,
+                                    self.masks_ui.selected_component_id,
+                                ),
+                                mask_overlay::is_brush_active(
+                                    &edit.adjustments.masks,
+                                    self.masks_ui.selected_mask_id,
+                                    self.masks_ui.selected_component_id,
+                                ),
+                            )
+                        })
+                        .unwrap_or((false, false))
+                } else {
+                    (false, false)
+                };
+                let overlay_active = overlay_tool != TechnicalTool::None
+                    || wb_pipette_overlay
+                    || mask_pointer_active;
+                let suppress_scroll_zoom = (overlay_tool == TechnicalTool::SpotRemoval
+                    || mask_brush_active)
                     && ui.input(|input| input.modifiers.shift);
 
                 let frame = self.viewport.show(
@@ -1341,6 +1477,51 @@ impl LowLabApp {
                     overlay_active,
                     suppress_scroll_zoom,
                 );
+
+                if masks_step_active {
+                    let overlay_tex = self
+                        .mask_overlay_texture
+                        .as_ref()
+                        .map(|(id, h)| (*id, h.id()));
+                    let mut settings = MaskOverlaySettings {
+                        selected_mask_id: self.masks_ui.selected_mask_id,
+                        selected_component_id: self.masks_ui.selected_component_id,
+                        show_overlay: self.masks_ui.show_overlay,
+                        auto_show_overlay: self.masks_ui.auto_show_overlay,
+                        sidebar_editing_active: self.masks_ui.sidebar_editing_active,
+                        brush_erase: self.masks_ui.brush_erase,
+                        brush_radius: self.masks_ui.brush_radius,
+                        brush_feather: self.masks_ui.brush_feather,
+                        brush_flow: self.masks_ui.brush_flow,
+                    };
+                    let mut mask_res = mask_overlay::MaskOverlayResult::default();
+                    if let Some(active) = self
+                        .active_sidecar
+                        .as_mut()
+                        .filter(|active| active.path == current_path)
+                    {
+                        if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                            if let Some(edit) = sidecar.active_edit_mut() {
+                                mask_res = mask_overlay::show(
+                                    ui,
+                                    &frame,
+                                    &mut edit.adjustments.masks,
+                                    &mut settings,
+                                    &mut self.mask_overlay,
+                                    overlay_tex,
+                                );
+                            }
+                        }
+                    }
+                    self.masks_ui.show_overlay = settings.show_overlay;
+                    self.masks_ui.brush_radius = settings.brush_radius;
+                    if mask_res.changed {
+                        self.dispatch_active_render(RenderMode::Final);
+                        self.save_active_sidecar();
+                    } else if mask_res.overlay_toggled && self.active_overlay_mask_id().is_some() {
+                        self.dispatch_active_render(RenderMode::Final);
+                    }
+                }
 
                 if wb_pipette_overlay {
                     let wb_res = wb_overlay::show(ui, &frame);

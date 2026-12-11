@@ -15,18 +15,22 @@ use eframe::egui;
 fn main() -> ExitCode {
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
 
-    let (settings_worker, preferences, settings_error) =
+    let (settings_worker, loaded_settings, settings_error) =
         match crate::core::settings::SettingsWorker::open() {
-            Ok((worker, preferences)) => (Some(worker), preferences, None),
+            Ok((worker, loaded)) => (Some(worker), loaded, None),
             Err(error) => {
                 eprintln!("[lowlab] settings database unavailable: {error}");
                 (
                     None,
-                    crate::core::settings::AppPreferences::default(),
+                    crate::core::settings::LoadedSettings::default(),
                     Some(error.to_string()),
                 )
             }
         };
+    let crate::core::settings::LoadedSettings {
+        preferences,
+        import_history,
+    } = loaded_settings;
 
     let state = crate::core::AppState::with_lensfun_dir(preferences.lensfun_dir.clone());
     if let Some(error) = state.startup_error() {
@@ -61,6 +65,7 @@ fn main() -> ExitCode {
                 ctx,
                 settings_worker,
                 preferences,
+                import_history,
                 settings_error,
             )))
         }),

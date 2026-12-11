@@ -3,8 +3,11 @@
 
 mod app_state;
 pub mod export;
+pub mod export_metadata;
+pub mod export_presets;
 pub mod fs_watch;
 pub mod import;
+pub mod import_history;
 pub mod lens_db;
 pub mod loader;
 pub mod pipeline_bridge;

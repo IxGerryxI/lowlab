@@ -20,14 +20,18 @@
 - **Phase 2.5 — Thin 5-Step Develop Workflow Structure** (2026-12-03): 5-chevron workflow bar above the Develop viewport (`Technical → Exposure & WB → Color Grading → Masks → Effects`), step-aware right sidebar, step-grouped sidecar v1 schema (`normalization` + `color`), and step-structured pipeline.
 - **Phase 4 — Step 1 (Technical Corrections)** (2026-12-04): Pure-Rust Lensfun XML loader & optical corrections (`poly3`/`poly5`/`ptlens`/`acm` distortion, `linear`/`poly3`/`acm` TCA, `pa` vignetting via `roxmltree`, zero C++/`glib-2.0` dep), Crop & Straighten (`RenderMode::CropPreview` 60 FPS overlay, horizon line leveling, 90°/flip, aspect lock, rotated-bounds clamping), Sensor Dust/Blemish Removal (seamless Poisson `Heal` + `Clone` with auto-donor & draggable donor pins), and a two-tier post-Step-1 worker cache so Steps 2–5 stay fast.
 - **Phase 3 — Steps 3 & 5 + Presets + WB Pipette & Full-Spectrum Support** (2026-12-07): Camera-linear 5×5 WB Pipette (`wb_custom_mul`), Full-Spectrum & Color Profile controls (`Raw Sensor Identity`, `Wide` WB range, direct R/G/B channel gains), Step 3 Color Grading (Channel Mixer + 1-click `R ↔ B` swap, 8-band HSL, 3-way Split Toning with tint wheel, Master + R/G/B monotone cubic Tone Curves), Step 5 Output Effects (Sharpening & Masking, deterministic Film Grain, Creative Vignette), Step 3 modal Presets gallery (layered neutral-slider model, frozen preset snapshots in sidecar v1, 9 built-in Color/B&W presets, user `.toml` presets in `$XDG_CONFIG_HOME/lowlab/presets/`), plus pipeline LUT/parallelism/`post_step2` cache optimizations.
+- **Phase 5 — Step 4 (Local Adjustments / Masks)** (2026-12-07; UI adjusted & GUI verified 2026-12-08): Pure-Rust composable masks (`Add` / `Subtract` / `Intersect`) supporting Linear Gradients, aspect-correct rotatable Radial Gradients, Paint/Erase Brush strokes, and perceptual Luminance Range masks; 14 local adjustments through `MaskView` (with masked fused tone LUT); lazy `post_step3` worker cache + reusable mask buffers; worker-evaluated translucent ruby-lith overlay (`O` + auto-show while editing); interactive viewport handles; all 5 Develop workflow chevrons enabled.
 
 ## Current
 
-- **Phase 5 — Step 4 (Local Adjustments / Masks) (implemented 2026-12-07; pending manual GUI smoke test):** Pure-Rust composable masks (`Add` / `Subtract` / `Intersect`) supporting Linear Gradients, aspect-correct rotatable Radial Gradients, Paint/Erase Brush strokes, and perceptual Luminance Range masks; 14 local adjustments through `MaskView` (with masked fused tone LUT); lazy `post_step3` worker cache + reusable mask buffers; worker-evaluated translucent ruby-lith overlay (`O` + auto-show while editing); interactive viewport handles; all 5 Develop workflow chevrons enabled.
+- **Phase 6 — Export, shell polish & packaging (In progress):**
+  - Done & GUI-verified (2026-12-08): full-res sRGB JPEG export (`load_full_raw`, `render_full_export_srgb`, background `ExportHandle`, quality slider, collision policies, settings v3 persistence, 3-column Export modal + sidebar inline progress bar).
+  - Done (2026-12-10): export presets (built-in `Web` & `Print` + user TOML presets via `PresetWorker`), optional long-edge resize & DPI, default EXIF preservation with **Remove metadata** & **Remove GPS** options (`export_metadata.rs`, zero new crates), **Same as original folder** destination (+ optional subfolder), and settings schema v5 persistence.
+  - Remaining: complete Settings dialog polish; move remaining synchronous culling flag/trash I/O off the UI thread; standalone binary / AppImage packaging; pre-release LibRaw license compliance review.
 
 ## Next — implementation phases (order = dependency order, detail in TASKS.md)
 
-- **Phase 6 — Export, shell polish & packaging:** Full-res sRGB JPEG export with quality slider; complete Settings dialog; move remaining synchronous culling flag/trash I/O off the UI thread; standalone binary / AppImage; pre-release LibRaw license compliance review.
+- Post-MVP items under `## Later` (to be prioritized once Phase 6 wraps up).
 
 ## Later
 

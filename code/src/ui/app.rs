@@ -19,7 +19,12 @@ use eframe::egui;
 use uuid::Uuid;
 
 use crate::core::export::{
-    plan_export, run_export, summarize_export, ExportContext, ExportHandle, ExportUpdate,
+    plan_export, run_export, summarize_export, ExportContext, ExportDestination,
+    ExportFinishedDestination, ExportHandle, ExportUpdate,
+};
+use crate::core::export_presets::{self, ExportPresetDefinition};
+use crate::core::import_history::{
+    current_unix_secs, prune_entries_in_memory, select_recent_imports, ImportHistoryEntry,
 };
 use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::preset_worker::{PresetUpdate, PresetWorker};
@@ -33,7 +38,9 @@ use crate::ui::develop::{
     self, ColorGradingUiState, DevelopUiResult, ExposureWbUiState, MasksUiState, TechnicalContext,
     TechnicalTool, TechnicalUiState,
 };
-use crate::ui::export_dialog::{self, ExportDialogAction, ExportDialogState, ExportStartRequest};
+use crate::ui::export_dialog::{
+    self, ExportDialogAction, ExportDialogState, ExportInitialSettings, ExportStartRequest,
+};
 use crate::ui::file_info::{self, FileInfo};
 use crate::ui::filmstrip::{self, FilmstripState};
 use crate::ui::header::{self, MainTab};
@@ -83,12 +90,16 @@ pub struct LowLabApp {
     mask_overlay: MaskOverlayState,
     preset_worker: Option<PresetWorker>,
     presets: Vec<PresetDefinition>,
+    export_presets: Vec<ExportPresetDefinition>,
     preset_dialog: PresetDialogState,
     wb_sample_in_flight: bool,
     settings_open: bool,
     settings_dialog: SettingsDialogState,
     settings_worker: Option<SettingsWorker>,
     preferences: AppPreferences,
+    import_history: Vec<ImportHistoryEntry>,
+    recent_import_files: Vec<PathBuf>,
+    recent_imports_next_expiry: Option<i64>,
     settings_error: Option<String>,
     sidecar_worker: Option<SidecarWorker>,
     sidecar_generation: u64,
@@ -142,6 +153,7 @@ impl LowLabApp {
         ctx: egui::Context,
         settings_worker: Option<SettingsWorker>,
         preferences: AppPreferences,
+        import_history: Vec<ImportHistoryEntry>,
         settings_error: Option<String>,
     ) -> Self {
         egui_extras::install_image_loaders(&ctx);
@@ -149,11 +161,13 @@ impl LowLabApp {
             style.spacing.button_padding = egui::vec2(16.0, 8.0);
             style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         });
-        let sidebar = SidebarState::new(
+        let initial_recent = select_recent_imports(&import_history, current_unix_secs());
+        let mut sidebar = SidebarState::new(
             ctx.clone(),
             preferences.library_roots.clone(),
             preferences.folders_only,
         );
+        sidebar.set_recent_imports(initial_recent.files.clone());
         let library = LibraryState::new(
             preferences.include_subfolders,
             preferences.separate_by_folder,
@@ -196,6 +210,7 @@ impl LowLabApp {
             mask_overlay: MaskOverlayState::default(),
             preset_worker,
             presets: presets::builtin_presets(),
+            export_presets: export_presets::builtin_export_presets(),
             preset_dialog: PresetDialogState::default(),
             wb_sample_in_flight: false,
             settings_open: false,
@@ -205,6 +220,9 @@ impl LowLabApp {
             filmstrip: FilmstripState::new(),
             settings_worker,
             preferences,
+            import_history,
+            recent_import_files: initial_recent.files,
+            recent_imports_next_expiry: initial_recent.next_expiry_at,
             sidecar_worker,
             sidecar_generation: 0,
             active_sidecar: None,
@@ -291,11 +309,15 @@ impl eframe::App for LowLabApp {
         // per frame without blocking; summaries land in the footer and
         // close the dialog.
         if let Some(dialog) = self.import.as_mut() {
-            if let Some(summary) = dialog.poll(ctx) {
+            if let Some(completion) = dialog.poll(ctx) {
                 self.import = None;
-                self.footer_message = Some(summary);
+                self.footer_message = Some(completion.summary);
+                if !completion.imported_paths.is_empty() {
+                    self.record_completed_import(completion.imported_paths, ctx);
+                }
             }
         }
+        self.expire_recent_imports_if_due(ctx);
 
         // Export dialog thumbnail/mount worker while open.
         if let Some(dialog) = self.export_dialog.as_mut() {
@@ -356,9 +378,22 @@ impl eframe::App for LowLabApp {
             Some(SidebarAction::OpenFile(path)) => {
                 self.open_file(path);
             }
+            Some(SidebarAction::OpenRecentFile(path)) => {
+                self.sidebar.select_recent_imports();
+                if !self.library.is_recent_imports() {
+                    self.library
+                        .request_recent_imports(self.recent_import_files.clone());
+                }
+                self.open_file(path);
+            }
             Some(SidebarAction::NavigateFolder(path)) => {
                 self.active_tab = MainTab::Library;
                 self.library.request_folder(path);
+            }
+            Some(SidebarAction::NavigateRecentImports) => {
+                self.active_tab = MainTab::Library;
+                self.library
+                    .request_recent_imports(self.recent_import_files.clone());
             }
             Some(SidebarAction::ShowInFileManager(path)) => {
                 open_in_file_manager(&path);
@@ -511,7 +546,7 @@ impl eframe::App for LowLabApp {
         }
 
         let export_action = match self.export_dialog.as_mut() {
-            Some(dialog) => export_dialog::show(root_ui.ctx(), dialog),
+            Some(dialog) => export_dialog::show(root_ui.ctx(), dialog, &self.export_presets),
             None => ExportDialogAction::None,
         };
         match export_action {
@@ -522,6 +557,24 @@ impl eframe::App for LowLabApp {
             ExportDialogAction::StartExport(request) => {
                 self.export_dialog = None;
                 self.start_export(request, root_ui.ctx());
+            }
+            ExportDialogAction::SavePreset {
+                name,
+                values,
+                existing,
+            } => {
+                if let Some(worker) = self.preset_worker.as_ref() {
+                    worker.save_export_preset(name, values, existing);
+                } else if let Some(dialog) = self.export_dialog.as_mut() {
+                    dialog.set_preset_error("Preset worker unavailable".to_string());
+                }
+            }
+            ExportDialogAction::DeletePreset { id, path } => {
+                if let Some(worker) = self.preset_worker.as_ref() {
+                    worker.delete_export_preset(id, path);
+                } else if let Some(dialog) = self.export_dialog.as_mut() {
+                    dialog.set_preset_error("Preset worker unavailable".to_string());
+                }
             }
         }
 
@@ -547,11 +600,74 @@ impl eframe::App for LowLabApp {
             root_ui
                 .ctx()
                 .request_repaint_after(Duration::from_millis(250));
+        } else if let Some(expiry) = self.recent_imports_next_expiry {
+            let remaining_secs = expiry.saturating_sub(current_unix_secs()).max(1) as u64;
+            root_ui
+                .ctx()
+                .request_repaint_after(Duration::from_secs(remaining_secs.min(3_600)));
         }
     }
 }
 
 impl LowLabApp {
+    fn record_completed_import(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let batch_id = Uuid::new_v4().to_string();
+        let imported_at = current_unix_secs();
+        if let Some(worker) = self.settings_worker.as_ref() {
+            worker.record_import(batch_id.clone(), imported_at, paths.clone());
+        }
+        for path in paths {
+            self.import_history.push(ImportHistoryEntry {
+                batch_id: batch_id.clone(),
+                path,
+                imported_at,
+            });
+        }
+        prune_entries_in_memory(&mut self.import_history, imported_at);
+        self.refresh_recent_imports(imported_at, true);
+        ctx.request_repaint();
+    }
+
+    fn expire_recent_imports_if_due(&mut self, ctx: &egui::Context) {
+        let Some(expiry) = self.recent_imports_next_expiry else {
+            return;
+        };
+        let now = current_unix_secs();
+        if now < expiry {
+            return;
+        }
+        prune_entries_in_memory(&mut self.import_history, now);
+        if let Some(worker) = self.settings_worker.as_ref() {
+            worker.prune_import_history(now);
+        }
+        self.refresh_recent_imports(now, true);
+        ctx.request_repaint();
+    }
+
+    fn remove_deleted_recent_imports(&mut self, deleted: Vec<PathBuf>) {
+        let before = self.import_history.len();
+        self.import_history
+            .retain(|entry| !deleted.contains(&entry.path));
+        if let Some(worker) = self.settings_worker.as_ref() {
+            worker.remove_imported_paths(deleted);
+        }
+        if self.import_history.len() != before {
+            self.refresh_recent_imports(current_unix_secs(), false);
+        }
+    }
+
+    fn refresh_recent_imports(&mut self, now_secs: i64, refresh_library_if_active: bool) {
+        let selection = select_recent_imports(&self.import_history, now_secs);
+        self.recent_import_files = selection.files;
+        self.recent_imports_next_expiry = selection.next_expiry_at;
+        self.sidebar
+            .set_recent_imports(self.recent_import_files.clone());
+        if refresh_library_if_active && self.library.is_recent_imports() {
+            self.library
+                .request_recent_imports(self.recent_import_files.clone());
+        }
+    }
+
     fn open_export_dialog(&mut self, ctx: &egui::Context) {
         let initial_folder = self
             .library
@@ -575,23 +691,47 @@ impl LowLabApp {
             self.sidebar.roots(),
             initial_folder,
             initial_selected,
-            self.preferences.export_dir.clone(),
-            self.preferences.export_quality,
-            self.preferences.export_collision,
+            ExportInitialSettings {
+                dest_dir: self.preferences.export_dir.clone(),
+                same_as_original: self.preferences.export_same_as_original,
+                jpeg_quality: self.preferences.export_quality,
+                max_long_edge: self.preferences.export_max_long_edge,
+                dpi: self.preferences.export_dpi,
+                remove_metadata: self.preferences.export_remove_metadata,
+                remove_gps: self.preferences.export_remove_gps,
+                collision: self.preferences.export_collision,
+            },
             ctx.clone(),
         ));
     }
 
     fn start_export(&mut self, request: ExportStartRequest, ctx: &egui::Context) {
-        let next_dir = Some(request.settings.dest_folder.clone());
+        let (next_dir, next_same_as_original) = match &request.settings.destination {
+            ExportDestination::Folder { path } => (Some(path.clone()), false),
+            ExportDestination::SameAsOriginal => (self.preferences.export_dir.clone(), true),
+        };
         let next_quality = request.settings.clamped_quality();
+        let next_max_long_edge = request.settings.clamped_max_long_edge();
+        let next_dpi = request.settings.clamped_dpi();
+        let next_remove_metadata = request.settings.remove_metadata;
+        let next_remove_gps = request.settings.remove_gps;
         let next_collision = request.settings.collision;
         if self.preferences.export_dir != next_dir
+            || self.preferences.export_same_as_original != next_same_as_original
             || self.preferences.export_quality != next_quality
+            || self.preferences.export_max_long_edge != next_max_long_edge
+            || self.preferences.export_dpi != next_dpi
+            || self.preferences.export_remove_metadata != next_remove_metadata
+            || self.preferences.export_remove_gps != next_remove_gps
             || self.preferences.export_collision != next_collision
         {
             self.preferences.export_dir = next_dir;
+            self.preferences.export_same_as_original = next_same_as_original;
             self.preferences.export_quality = next_quality;
+            self.preferences.export_max_long_edge = next_max_long_edge;
+            self.preferences.export_dpi = next_dpi;
+            self.preferences.export_remove_metadata = next_remove_metadata;
+            self.preferences.export_remove_gps = next_remove_gps;
             self.preferences.export_collision = next_collision;
             if let Some(worker) = self.settings_worker.as_ref() {
                 worker.save(self.preferences.clone());
@@ -601,11 +741,22 @@ impl LowLabApp {
         let plan = plan_export(&request.files, &request.settings);
         let total = plan.jobs.len();
         if total == 0 {
+            let summary_dest = match request.settings.single_destination_folder().ok().flatten() {
+                Some(path) => Some(ExportFinishedDestination::Single(path)),
+                None => Some(ExportFinishedDestination::OriginalFolders {
+                    subfolder: request
+                        .settings
+                        .validated_subfolder()
+                        .ok()
+                        .flatten()
+                        .map(str::to_string),
+                }),
+            };
             self.footer_message = Some(summarize_export(
                 0,
                 plan.skipped.len(),
                 0,
-                request.settings.destination_folder().ok().as_deref(),
+                summary_dest.as_ref(),
             ));
             return;
         }
@@ -669,7 +820,7 @@ impl LowLabApp {
                         exported,
                         skipped,
                         failed,
-                        destination.as_deref(),
+                        destination.as_ref(),
                     ));
                 }
             }
@@ -698,7 +849,12 @@ impl LowLabApp {
             library_sort,
             lensfun_dir: self.preferences.lensfun_dir.clone(),
             export_dir: self.preferences.export_dir.clone(),
+            export_same_as_original: self.preferences.export_same_as_original,
             export_quality: self.preferences.export_quality,
+            export_max_long_edge: self.preferences.export_max_long_edge,
+            export_dpi: self.preferences.export_dpi,
+            export_remove_metadata: self.preferences.export_remove_metadata,
+            export_remove_gps: self.preferences.export_remove_gps,
             export_collision: self.preferences.export_collision,
         };
         if preferences != self.preferences {
@@ -1228,6 +1384,57 @@ impl LowLabApp {
                     }
                     ctx.request_repaint();
                 }
+                PresetUpdate::ExportPresetsLoaded { presets, warning } => {
+                    self.export_presets = presets;
+                    if let Some(msg) = warning {
+                        self.footer_message = Some(format!("Export presets: {msg}"));
+                    }
+                    ctx.request_repaint();
+                }
+                PresetUpdate::ExportPresetSaved(Ok(def)) => {
+                    let def = *def;
+                    let id = def.id.clone();
+                    let name = def.name.clone();
+                    self.export_presets.retain(|p| p.id != id);
+                    self.export_presets.push(def);
+                    self.export_presets.sort_by(|a, b| {
+                        b.builtin
+                            .cmp(&a.builtin)
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    if let Some(dialog) = self.export_dialog.as_mut() {
+                        dialog.on_preset_saved(id);
+                    }
+                    self.footer_message = Some(format!("Saved export preset '{name}'"));
+                    ctx.request_repaint();
+                }
+                PresetUpdate::ExportPresetSaved(Err(error)) => {
+                    if let Some(dialog) = self.export_dialog.as_mut() {
+                        dialog.set_preset_error(error.clone());
+                    }
+                    self.footer_message = Some(format!("Could not save export preset: {error}"));
+                    ctx.request_repaint();
+                }
+                PresetUpdate::ExportPresetDeleted { id, result } => {
+                    match result {
+                        Ok(()) => {
+                            self.export_presets.retain(|p| p.id != id);
+                            if let Some(dialog) = self.export_dialog.as_mut() {
+                                dialog.on_preset_deleted(&id);
+                            }
+                            self.footer_message = Some("Deleted export preset".to_string());
+                        }
+                        Err(error) => {
+                            if let Some(dialog) = self.export_dialog.as_mut() {
+                                dialog.set_preset_error(error.clone());
+                            }
+                            self.footer_message =
+                                Some(format!("Could not delete export preset: {error}"));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -1460,7 +1667,10 @@ impl LowLabApp {
             let action = self
                 .library
                 .show(ui, self.sidebar.selected_file().map(PathBuf::as_path));
-            self.library.show_cull_dialog(ui.ctx());
+            let deleted = self.library.show_cull_dialog(ui.ctx());
+            if !deleted.is_empty() {
+                self.remove_deleted_recent_imports(deleted);
+            }
             return action;
         }
         self.info_line(ui);

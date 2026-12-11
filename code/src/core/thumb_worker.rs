@@ -33,10 +33,16 @@ pub struct ThumbImage {
     pub size: [usize; 2],
 }
 
-/// A folder requested from the grid.
+/// Source of files requested from the grid.
+enum RequestSource {
+    Folder(PathBuf),
+    Files(Vec<PathBuf>),
+}
+
+/// A folder or explicit file list requested from the grid.
 struct Request {
     generation: u64,
-    folder: PathBuf,
+    source: RequestSource,
     options: ListingOptions,
 }
 
@@ -59,11 +65,12 @@ impl ListingOptions {
 
 /// Messages from the worker to the UI.
 pub enum ThumbResponse {
-    /// The full importable-file list of the requested folder. Sent once
-    /// per request, before any thumbs; the UI resets its grid to it.
+    /// The full file list of the requested folder (`Some(folder)`) or explicit
+    /// file set (`None`). Sent once per request, before any thumbs; the UI
+    /// resets its grid to it.
     Listing {
         generation: u64,
-        folder: PathBuf,
+        folder: Option<PathBuf>,
         files: Vec<PathBuf>,
         error: Option<String>,
     },
@@ -118,11 +125,23 @@ impl ThumbWorker {
 
     pub fn request_with_options(&self, folder: PathBuf, generation: u64, options: ListingOptions) {
         if let Err(error) = self.requests.send(Request {
-            folder,
+            source: RequestSource::Folder(folder),
             generation,
             options,
         }) {
             eprintln!("[lowlab] thumbnail worker failed to accept request: {error}");
+        }
+    }
+
+    /// Asks for thumbnails and optional metadata for an explicit list of files
+    /// (filtering out missing paths on the worker thread).
+    pub fn request_files(&self, files: Vec<PathBuf>, generation: u64, options: ListingOptions) {
+        if let Err(error) = self.requests.send(Request {
+            source: RequestSource::Files(files),
+            generation,
+            options,
+        }) {
+            eprintln!("[lowlab] thumbnail worker failed to accept file-list request: {error}");
         }
     }
 
@@ -140,14 +159,27 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
     while let Ok(first) = requests.recv() {
         let mut pending = Some(first);
         while let Some(request) = pending.take() {
-            let (files, error) = match list_files(&request.folder, request.options) {
-                Ok(files) => (files, None),
-                Err(error) => (Vec::new(), Some(error)),
+            let (folder, files, error) = match request.source {
+                RequestSource::Folder(folder) => match list_files(&folder, request.options) {
+                    Ok(files) => (Some(folder), files, None),
+                    Err(error) => (Some(folder), Vec::new(), Some(error)),
+                },
+                RequestSource::Files(paths) => {
+                    let files = paths
+                        .into_iter()
+                        .filter(|path| {
+                            path.is_file()
+                                && (!request.options.images_only
+                                    || loader::is_importable_image(path))
+                        })
+                        .collect();
+                    (None, files, None)
+                }
             };
             if responses
                 .send(ThumbResponse::Listing {
                     generation: request.generation,
-                    folder: request.folder.clone(),
+                    folder,
                     files: files.clone(),
                     error,
                 })
@@ -535,7 +567,7 @@ mod tests {
                         error,
                     } => {
                         assert_eq!(generation, 1);
-                        assert_eq!(folder, dir);
+                        assert_eq!(folder, Some(dir.clone()));
                         assert_eq!(files, vec![png.clone()]);
                         assert_eq!(error, None);
                         saw_listing = true;
@@ -629,6 +661,86 @@ mod tests {
             vec!["thumb", "metadata"],
             "the thumbnail must be emitted before its metadata"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_handles_explicit_file_lists_filtering_missing_and_non_images() {
+        let dir = fresh_dir("worker-files");
+        let png = dir.join("pic.png");
+        let txt = dir.join("note.txt");
+        let missing = dir.join("missing.png");
+        image::RgbImage::from_pixel(16, 12, image::Rgb([10u8, 20, 30]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(&txt, b"notes").unwrap();
+
+        let worker = ThumbWorker::spawn().unwrap();
+        worker.request_files(
+            vec![png.clone(), txt.clone(), missing],
+            3,
+            ListingOptions {
+                include_subfolders: false,
+                images_only: true,
+                include_metadata: true,
+            },
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_listing = false;
+        let mut saw_thumb = false;
+        let mut saw_metadata = false;
+        let mut saw_complete = false;
+        while !saw_complete {
+            for response in worker.drain_responses() {
+                match response {
+                    ThumbResponse::Listing {
+                        generation,
+                        folder,
+                        files,
+                        error,
+                    } => {
+                        assert_eq!(generation, 3);
+                        assert_eq!(folder, None);
+                        assert_eq!(files, vec![png.clone()]);
+                        assert_eq!(error, None);
+                        saw_listing = true;
+                    }
+                    ThumbResponse::Thumb {
+                        generation,
+                        path,
+                        image,
+                    } => {
+                        assert_eq!(generation, 3);
+                        assert_eq!(path, png);
+                        assert!(image.is_some());
+                        saw_thumb = true;
+                    }
+                    ThumbResponse::Metadata {
+                        generation,
+                        path,
+                        metadata,
+                        ..
+                    } => {
+                        assert_eq!(generation, 3);
+                        assert_eq!(path, png);
+                        assert!(metadata.is_some());
+                        saw_metadata = true;
+                    }
+                    ThumbResponse::Complete { generation } => {
+                        assert_eq!(generation, 3);
+                        saw_complete = true;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not respond in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert!(saw_listing && saw_thumb && saw_metadata);
         let _ = fs::remove_dir_all(&dir);
     }
 

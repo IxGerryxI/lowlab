@@ -58,6 +58,12 @@ fn full_uv() -> egui::Rect {
     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
 }
 
+/// Completed import result returned once when the import finishes.
+pub struct ImportCompletion {
+    pub summary: String,
+    pub imported_paths: Vec<PathBuf>,
+}
+
 /// Modal-local import progress.
 struct RunningImport {
     done: usize,
@@ -154,9 +160,9 @@ impl ImportDialogState {
     }
 
     /// Drains the thumbnail and import workers (called from the shell's
-    /// logic phase, once per frame, never blocking). Returns a summary for
-    /// the app's status footer when the import finished.
-    pub fn poll(&mut self, ctx: &egui::Context) -> Option<String> {
+    /// logic phase, once per frame, never blocking). Returns a completion
+    /// summary plus successfully imported destination paths when done.
+    pub fn poll(&mut self, ctx: &egui::Context) -> Option<ImportCompletion> {
         let now = Instant::now();
         let notified = self
             .mount_watcher
@@ -194,18 +200,25 @@ impl ImportDialogState {
                         skipped,
                         failed,
                         destination,
+                        imported_paths,
                     } => {
-                        finished = Some(summarize(imported, skipped, failed, destination));
+                        finished = Some(ImportCompletion {
+                            summary: summarize(imported, skipped, failed, destination),
+                            imported_paths,
+                        });
                     }
                 }
             }
-            if let Some(summary) = finished {
-                return Some(summary);
+            if let Some(completion) = finished {
+                return Some(completion);
             }
             // Exited thread without a Finished update in the channel: it
             // died unexpectedly. Give up instead of spinning forever.
             if running.handle.is_finished() {
-                return Some("import stopped unexpectedly".to_string());
+                return Some(ImportCompletion {
+                    summary: "import stopped unexpectedly".to_string(),
+                    imported_paths: Vec::new(),
+                });
             }
             ctx.request_repaint();
         }
@@ -224,7 +237,7 @@ impl ImportDialogState {
                 error,
             } => {
                 if generation == self.listing_generation
-                    && self.current_folder.as_deref() == Some(folder.as_path())
+                    && self.current_folder.as_deref() == folder.as_deref()
                 {
                     self.files = files;
                     self.listing_state = match error {
@@ -451,23 +464,28 @@ pub fn show(ctx: &egui::Context, dialog: &mut ImportDialogState) -> bool {
 fn sources(ui: &mut egui::Ui, dialog: &mut ImportDialogState) {
     let mut navigated = None;
     let drives = dialog.drives.clone();
-    for drive in &drives {
-        if let Some(FolderTreeAction::Navigate(path)) = folder_tree::folder_node(
-            ui,
-            &mut dialog.tree,
-            &drive.mount_point,
-            0,
-            TreeKind::Navigate,
-            egui::Id::new(("import-source", &drive.mount_point)),
-            TreeSelection {
-                folder: dialog.current_folder.as_deref(),
-                file: None,
-                show_files: false,
-            },
-        ) {
-            navigated = Some(path);
-        }
-    }
+    egui::ScrollArea::vertical()
+        .id_salt("lowlab-import-source-tree")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for drive in &drives {
+                if let Some(FolderTreeAction::Navigate(path)) = folder_tree::folder_node(
+                    ui,
+                    &mut dialog.tree,
+                    &drive.mount_point,
+                    0,
+                    TreeKind::Navigate,
+                    egui::Id::new(("import-source", &drive.mount_point)),
+                    TreeSelection {
+                        folder: dialog.current_folder.as_deref(),
+                        file: None,
+                        show_files: false,
+                    },
+                ) {
+                    navigated = Some(path);
+                }
+            }
+        });
     if let Some(path) = navigated {
         dialog.request_folder(path);
     }
@@ -511,6 +529,7 @@ fn file_grid(ui: &mut egui::Ui, dialog: &mut ImportDialogState) {
     }
 
     egui::ScrollArea::vertical()
+        .id_salt("lowlab-import-grid")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let files = dialog.files.clone();
@@ -622,80 +641,89 @@ fn grid_cell(
 /// The destination panel: Move/Copy, Library root, existing child folders,
 /// and an optional new child folder.
 fn destination(ui: &mut egui::Ui, dialog: &mut ImportDialogState) {
-    ui.label(egui::RichText::new("Import mode").small().strong());
-    ui.radio_value(&mut dialog.mode, ImportMode::Move, "Move files");
-    ui.radio_value(&mut dialog.mode, ImportMode::Copy, "Copy files");
-    ui.add_space(4.0);
-
-    if dialog.roots.is_empty() {
-        ui.separator();
-        ui.label(egui::RichText::new("Import to").small().strong());
-        ui.label(
-            egui::RichText::new(
-                "No root folders configured.\nAdd one in the Library sidebar first.",
-            )
-            .weak(),
-        );
-        return;
-    }
-
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new("Destination folder").small().strong());
     egui::ScrollArea::vertical()
-        .max_height(360.0)
+        .id_salt("lowlab-import-destination-scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            let mut selected = None;
-            for root in dialog.roots.clone() {
-                if let Some(FolderTreeAction::SelectDestination(path)) = folder_tree::folder_node(
-                    ui,
-                    &mut dialog.destination_tree,
-                    &root,
-                    0,
-                    TreeKind::Destination,
-                    egui::Id::new(("import-destination", &root)),
-                    TreeSelection {
-                        folder: dialog.dest_folder.as_deref(),
-                        file: None,
-                        show_files: false,
-                    },
-                ) {
-                    selected = Some(path);
+            ui.label(egui::RichText::new("Import mode").small().strong());
+            ui.radio_value(&mut dialog.mode, ImportMode::Move, "Move files");
+            ui.radio_value(&mut dialog.mode, ImportMode::Copy, "Copy files");
+            ui.add_space(4.0);
+
+            if dialog.roots.is_empty() {
+                ui.separator();
+                ui.label(egui::RichText::new("Import to").small().strong());
+                ui.label(
+                    egui::RichText::new(
+                        "No root folders configured.\nAdd one in the Library sidebar first.",
+                    )
+                    .weak(),
+                );
+                return;
+            }
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Destination folder").small().strong());
+            egui::ScrollArea::vertical()
+                .id_salt("lowlab-import-dest-tree")
+                .max_height(360.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut selected = None;
+                    for root in dialog.roots.clone() {
+                        if let Some(FolderTreeAction::SelectDestination(path)) =
+                            folder_tree::folder_node(
+                                ui,
+                                &mut dialog.destination_tree,
+                                &root,
+                                0,
+                                TreeKind::Destination,
+                                egui::Id::new(("import-destination", &root)),
+                                TreeSelection {
+                                    folder: dialog.dest_folder.as_deref(),
+                                    file: None,
+                                    show_files: false,
+                                },
+                            )
+                        {
+                            selected = Some(path);
+                        }
+                    }
+                    if let Some(path) = selected {
+                        dialog.select_destination_folder(path);
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("New subfolder").small().strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.subfolder)
+                    .hint_text("optional")
+                    .margin(egui::Margin::symmetric(16, 8))
+                    .desired_width((ui.available_width() - 32.0).max(0.0)),
+            );
+            if !dialog.subfolder.trim().is_empty()
+                && !crate::core::import::is_safe_subfolder(dialog.subfolder.trim())
+            {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "Use one folder name without /, \\, . or ..",
+                );
+            }
+
+            // Where the files will land with the current settings.
+            if let Some(settings) = dialog.settings() {
+                ui.add_space(8.0);
+                ui.separator();
+                if let Ok(target) = settings.destination_folder() {
+                    ui.label(
+                        egui::RichText::new(target.display().to_string())
+                            .small()
+                            .weak(),
+                    );
                 }
             }
-            if let Some(path) = selected {
-                dialog.select_destination_folder(path);
-            }
         });
-
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new("New subfolder").small().strong());
-    ui.add(
-        egui::TextEdit::singleline(&mut dialog.subfolder)
-            .hint_text("optional")
-            .margin(egui::Margin::symmetric(16, 8))
-            .desired_width((ui.available_width() - 32.0).max(0.0)),
-    );
-    if !dialog.subfolder.trim().is_empty()
-        && !crate::core::import::is_safe_subfolder(dialog.subfolder.trim())
-    {
-        ui.colored_label(
-            egui::Color32::LIGHT_RED,
-            "Use one folder name without /, \\, . or ..",
-        );
-    }
-
-    // Where the files will land with the current settings.
-    if let Some(settings) = dialog.settings() {
-        ui.add_space(8.0);
-        ui.separator();
-        if let Ok(target) = settings.destination_folder() {
-            ui.label(
-                egui::RichText::new(target.display().to_string())
-                    .small()
-                    .weak(),
-            );
-        }
-    }
 }
 
 /// Footer: selection count/progress on the left, Cancel + Import on the

@@ -158,6 +158,9 @@ pub enum ImportUpdate {
         failed: usize,
         /// The folder the files landed in (for the summary line).
         destination: Option<PathBuf>,
+        /// Destination paths of files transferred successfully (excludes
+        /// skipped, failed, and paired `.lowlab` sidecar files).
+        imported_paths: Vec<PathBuf>,
     },
 }
 
@@ -208,7 +211,11 @@ pub fn run_import(plan: ImportPlan, settings: ImportSettings) -> Result<ImportHa
 
 fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sender<ImportUpdate>) {
     let total = plan.jobs.len();
-    let finish = |imported: usize, skipped: usize, failed: usize, destination: Option<PathBuf>| {
+    let finish = |imported: usize,
+                  skipped: usize,
+                  failed: usize,
+                  destination: Option<PathBuf>,
+                  imported_paths: Vec<PathBuf>| {
         // Send failure means the UI stopped listening (dialog/app closed);
         // the remaining work is still useful, so keep going.
         let _ = updates.send(ImportUpdate::Finished {
@@ -216,6 +223,7 @@ fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sen
             skipped,
             failed,
             destination,
+            imported_paths,
         });
     };
 
@@ -224,7 +232,7 @@ fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sen
         Ok(folder) => folder,
         Err(error) => {
             eprintln!("[lowlab] invalid import destination: {error}");
-            return finish(0, plan.skipped.len(), plan.jobs.len(), None);
+            return finish(0, plan.skipped.len(), plan.jobs.len(), None, Vec::new());
         }
     };
     if let Err(error) = fs::create_dir_all(&destination_folder) {
@@ -232,12 +240,13 @@ fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sen
             "[lowlab] import destination {} unusable: {error}",
             destination_folder.display()
         );
-        return finish(0, plan.skipped.len(), total, None);
+        return finish(0, plan.skipped.len(), total, None, Vec::new());
     }
 
     let mut imported = 0usize;
     let mut skipped = plan.skipped.len();
     let mut failed = 0usize;
+    let mut imported_paths = Vec::with_capacity(total);
 
     for (index, job) in plan.jobs.into_iter().enumerate() {
         // Re-check the collision window between planning and execution.
@@ -248,7 +257,10 @@ fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sen
         }
         let result = transfer_job(&job, settings.mode);
         match result {
-            Ok(()) => imported += 1,
+            Ok(()) => {
+                imported += 1;
+                imported_paths.push(job.target);
+            }
             Err(error) => {
                 failed += 1;
                 eprintln!(
@@ -260,7 +272,13 @@ fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sen
         send_progress(&updates, index, total, &job.source);
     }
 
-    finish(imported, skipped, failed, Some(destination_folder));
+    finish(
+        imported,
+        skipped,
+        failed,
+        Some(destination_folder),
+        imported_paths,
+    );
 }
 
 fn transfer_job(job: &ImportJob, mode: ImportMode) -> io::Result<()> {
@@ -585,9 +603,17 @@ mod tests {
                 skipped,
                 failed,
                 destination,
+                imported_paths,
             }) => {
                 assert_eq!((imported, skipped, failed), (2, 0, 0));
                 assert_eq!(destination, Some(dest_root.join("new-sub")));
+                assert_eq!(
+                    imported_paths,
+                    vec![
+                        dest_root.join("new-sub/a.nef"),
+                        dest_root.join("new-sub/b.jpg"),
+                    ]
+                );
             }
             _ => unreachable!("checked Some above"),
         }
@@ -759,5 +785,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(source_dir);
         let _ = fs::remove_dir_all(destination);
+    }
+
+    #[test]
+    fn imported_paths_record_only_succeeded_images_not_skipped_or_sidecars() {
+        let source_dir = temp_dir("paths-src");
+        let dest_root = temp_dir("paths-dst");
+        let ok_file = source_dir.join("ok.nef");
+        let skipped_file = source_dir.join("exists.jpg");
+        let missing_file = source_dir.join("missing.nef");
+        touch(&ok_file);
+        touch(&sidecar::sidecar_path(&ok_file));
+        touch(&skipped_file);
+        touch(&dest_root.join("exists.jpg"));
+
+        let settings = ImportSettings {
+            library_root: dest_root.clone(),
+            dest_root: dest_root.clone(),
+            subfolder: None,
+            mode: ImportMode::Copy,
+        };
+        let plan = plan_import(&[ok_file, skipped_file, missing_file], &settings);
+        let handle = run_import(plan, settings).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut finished = None;
+        while finished.is_none() {
+            for update in handle.drain_updates() {
+                if let ImportUpdate::Finished { .. } = update {
+                    finished = Some(update);
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "import did not finish in time"
+            );
+        }
+        match finished {
+            Some(ImportUpdate::Finished {
+                imported,
+                skipped,
+                failed,
+                imported_paths,
+                ..
+            }) => {
+                assert_eq!((imported, skipped, failed), (1, 2, 0));
+                assert_eq!(imported_paths, vec![dest_root.join("ok.nef")]);
+            }
+            _ => unreachable!("checked Some above"),
+        }
+        assert!(sidecar::sidecar_path(&dest_root.join("ok.nef")).exists());
+
+        let _ = fs::remove_dir_all(&source_dir);
+        let _ = fs::remove_dir_all(&dest_root);
     }
 }

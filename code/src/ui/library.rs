@@ -33,6 +33,14 @@ enum SortBy {
     Rating,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum LibrarySource {
+    #[default]
+    None,
+    Folder(PathBuf),
+    RecentImports(Vec<PathBuf>),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum LibraryAction {
     SelectFile(PathBuf),
@@ -41,7 +49,7 @@ pub enum LibraryAction {
 
 pub struct LibraryState {
     worker: Option<ThumbWorker>,
-    folder: Option<PathBuf>,
+    source: LibrarySource,
     generation: u64,
     status: ListingState,
     metadata_complete: bool,
@@ -81,7 +89,7 @@ impl LibraryState {
         };
         Self {
             worker,
-            folder: None,
+            source: LibrarySource::None,
             generation: 0,
             status: ListingState::NoFolder,
             metadata_complete: true,
@@ -110,34 +118,49 @@ impl LibraryState {
     }
 
     pub fn request_folder(&mut self, folder: PathBuf) {
-        self.folder = Some(folder.clone());
-        self.files.clear();
-        self.metadata.clear();
-        self.sidecar_rating_overrides.clear();
-        self.sidecar_cull_overrides.clear();
-        self.sidecar_errors.clear();
+        self.source = LibrarySource::Folder(folder);
         self.cull_dialog = None;
-        self.request_listing(folder);
+        self.request_listing();
+    }
+
+    pub fn request_recent_imports(&mut self, files: Vec<PathBuf>) {
+        self.source = LibrarySource::RecentImports(files);
+        self.cull_dialog = None;
+        self.request_listing();
+    }
+
+    pub fn is_recent_imports(&self) -> bool {
+        matches!(self.source, LibrarySource::RecentImports(_))
     }
 
     pub fn folder(&self) -> Option<&Path> {
-        self.folder.as_deref()
+        match &self.source {
+            LibrarySource::Folder(folder) => Some(folder.as_path()),
+            LibrarySource::None | LibrarySource::RecentImports(_) => None,
+        }
     }
 
-    /// Ensures the Library folder listing covers `file` (e.g. when opening a
-    /// photo via CLI or directly from the folder tree without first clicking
-    /// its folder), so the Develop filmstrip always shows its folder siblings.
+    /// Ensures the Library listing covers `file` (e.g. when opening a photo
+    /// via CLI or directly from the folder tree without first clicking its
+    /// folder), so the Develop filmstrip always shows its siblings.
     pub fn ensure_folder_for_file(&mut self, file: &Path) {
         let Some(parent) = file.parent() else {
             return;
         };
-        let covered = self.folder.as_deref().is_some_and(|folder| {
-            if self.include_subfolders {
-                file.starts_with(folder)
-            } else {
-                parent == folder
+        let covered = match &self.source {
+            LibrarySource::None => false,
+            LibrarySource::Folder(folder) => {
+                if self.include_subfolders {
+                    file.starts_with(folder)
+                } else {
+                    parent == folder
+                }
             }
-        });
+            LibrarySource::RecentImports(requested) => {
+                requested.iter().any(|path| path == file)
+                    || self.files.iter().any(|path| path == file)
+            }
+        };
         if !covered {
             self.request_folder(parent.to_path_buf());
         }
@@ -215,8 +238,7 @@ impl LibraryState {
                     folder,
                     files,
                     error,
-                } if generation == self.generation
-                    && self.folder.as_deref() == Some(folder.as_path()) =>
+                } if generation == self.generation && self.matches_listing_folder(folder.as_deref()) =>
                 {
                     self.files = files;
                     self.files_dirty = true;
@@ -293,10 +315,17 @@ impl LibraryState {
         ui: &mut egui::Ui,
         selected_file: Option<&Path>,
     ) -> Option<LibraryAction> {
-        if let Some(folder) = self.folder.as_ref() {
-            ui.heading(folder.display().to_string());
+        match &self.source {
+            LibrarySource::Folder(folder) => {
+                ui.heading(folder.display().to_string());
+            }
+            LibrarySource::RecentImports(_) => {
+                ui.heading("Recently Imported");
+            }
+            LibrarySource::None => {}
         }
-        let old_listing_options = (self.include_subfolders, self.show_only_images);
+        let old_include_subfolders = self.include_subfolders;
+        let old_show_only_images = self.show_only_images;
         let old_filters = (
             self.sort_by,
             self.camera_filter.clone(),
@@ -314,10 +343,16 @@ impl LibraryState {
         {
             self.files_dirty = true;
         }
-        if old_listing_options != (self.include_subfolders, self.show_only_images) {
-            if let Some(folder) = self.folder.clone() {
-                self.request_listing(folder);
+        let needs_relist = match &self.source {
+            LibrarySource::Folder(_) => {
+                old_include_subfolders != self.include_subfolders
+                    || old_show_only_images != self.show_only_images
             }
+            LibrarySource::RecentImports(_) => old_show_only_images != self.show_only_images,
+            LibrarySource::None => false,
+        };
+        if needs_relist {
+            self.request_listing();
         }
         ui.separator();
 
@@ -329,7 +364,12 @@ impl LibraryState {
             ListingState::Loading => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Scanning folder…");
+                    let message = if self.is_recent_imports() {
+                        "Loading recently imported files…"
+                    } else {
+                        "Scanning folder…"
+                    };
+                    ui.label(message);
                 });
                 return None;
             }
@@ -352,7 +392,12 @@ impl LibraryState {
             return None;
         }
         if self.visible_files.is_empty() {
-            empty_hint(ui, "No files match these filters.");
+            let hint = if self.is_recent_imports() && self.files.is_empty() {
+                "No files imported in the last 24 hours."
+            } else {
+                "No files match these filters."
+            };
+            empty_hint(ui, hint);
             return None;
         }
         if !self.metadata_complete {
@@ -379,23 +424,43 @@ impl LibraryState {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.separate_by_folder {
-                    let folder = self.folder.as_deref().unwrap_or_else(|| Path::new(""));
-                    let (direct, groups) = group_files(folder, &self.visible_files);
-                    action = self.show_file_group(ui, direct.iter().copied(), selected_file);
-                    for (path, group) in groups {
-                        ui.add_space(10.0);
-                        ui.heading(
-                            path.strip_prefix(folder)
-                                .map(|relative| relative.display().to_string())
-                                .unwrap_or_else(|_| path.display().to_string()),
-                        );
-                        if let Some(group_action) =
-                            self.show_file_group(ui, group.iter().copied(), selected_file)
-                        {
-                            if action.is_none() {
-                                action = Some(group_action);
+                    match &self.source {
+                        LibrarySource::Folder(folder) => {
+                            let (direct, groups) = group_files(folder, &self.visible_files);
+                            action = self.show_file_group(ui, direct.iter().copied(), selected_file);
+                            for (path, group) in groups {
+                                ui.add_space(10.0);
+                                ui.heading(
+                                    path.strip_prefix(folder)
+                                        .map(|relative| relative.display().to_string())
+                                        .unwrap_or_else(|_| path.display().to_string()),
+                                );
+                                if let Some(group_action) =
+                                    self.show_file_group(ui, group.iter().copied(), selected_file)
+                                {
+                                    if action.is_none() {
+                                        action = Some(group_action);
+                                    }
+                                }
                             }
                         }
+                        LibrarySource::RecentImports(_) => {
+                            let groups = group_files_by_parent(&self.visible_files);
+                            for (index, (parent, group)) in groups.into_iter().enumerate() {
+                                if index > 0 {
+                                    ui.add_space(10.0);
+                                }
+                                ui.heading(parent.display().to_string());
+                                if let Some(group_action) =
+                                    self.show_file_group(ui, group.iter().copied(), selected_file)
+                                {
+                                    if action.is_none() {
+                                        action = Some(group_action);
+                                    }
+                                }
+                            }
+                        }
+                        LibrarySource::None => {}
                     }
                 } else {
                     action = self.show_file_group(ui, self.visible_files.iter(), selected_file);
@@ -474,7 +539,7 @@ impl LibraryState {
         self.cull_dialog = Some(CullDialog::new(self.visible_files.clone(), flags));
     }
 
-    pub fn show_cull_dialog(&mut self, ctx: &egui::Context) {
+    pub fn show_cull_dialog(&mut self, ctx: &egui::Context) -> Vec<PathBuf> {
         let mut finished = false;
         let mut flagged: Vec<(PathBuf, CullFlag)> = Vec::new();
         let mut deleted: Vec<PathBuf> = Vec::new();
@@ -497,14 +562,19 @@ impl LibraryState {
         for (path, flag) in flagged {
             self.sidecar_cull_overrides.insert(path, flag);
         }
-        for path in deleted {
-            self.files.retain(|file| file != &path);
-            self.visible_files.retain(|file| file != &path);
-            self.thumbs.remove(&path);
-            self.metadata.remove(&path);
-            self.sidecar_rating_overrides.remove(&path);
-            self.sidecar_cull_overrides.remove(&path);
-            self.sidecar_errors.remove(&path);
+        for path in &deleted {
+            self.files.retain(|file| file != path);
+            self.visible_files.retain(|file| file != path);
+            self.thumbs.remove(path);
+            self.metadata.remove(path);
+            self.sidecar_rating_overrides.remove(path);
+            self.sidecar_cull_overrides.remove(path);
+            self.sidecar_errors.remove(path);
+        }
+        if !deleted.is_empty() {
+            if let LibrarySource::RecentImports(requested) = &mut self.source {
+                requested.retain(|file| !deleted.contains(file));
+            }
         }
         if let Some(error) = delete_error {
             eprintln!("[lowlab] cull delete failed: {error}");
@@ -512,6 +582,7 @@ impl LibraryState {
         if finished {
             self.cull_dialog = None;
         }
+        deleted
     }
 
     fn filtered_sorted_files(&self) -> Vec<PathBuf> {
@@ -686,30 +757,58 @@ impl LibraryState {
         .inner
     }
 
-    fn request_listing(&mut self, folder: PathBuf) {
+    fn matches_listing_folder(&self, response_folder: Option<&Path>) -> bool {
+        match (&self.source, response_folder) {
+            (LibrarySource::Folder(folder), Some(response)) => folder.as_path() == response,
+            (LibrarySource::RecentImports(_), None) => true,
+            _ => false,
+        }
+    }
+
+    fn request_listing(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.status = ListingState::Loading;
-        self.metadata_complete = false;
         self.files.clear();
         self.metadata.clear();
         self.sidecar_rating_overrides.clear();
+        self.sidecar_cull_overrides.clear();
         self.sidecar_errors.clear();
         self.visible_files.clear();
         self.files_dirty = false;
         self.camera_choices.clear();
         self.lens_choices.clear();
-        if let Some(worker) = self.worker.as_ref() {
-            worker.request_with_options(
-                folder,
-                self.generation,
-                ListingOptions {
-                    include_subfolders: self.include_subfolders,
-                    images_only: self.show_only_images,
-                    include_metadata: true,
-                },
-            );
-        } else {
-            self.status = ListingState::Failed("Library worker unavailable".to_string());
+
+        let options = ListingOptions {
+            include_subfolders: self.include_subfolders,
+            images_only: self.show_only_images,
+            include_metadata: true,
+        };
+        match &self.source {
+            LibrarySource::None => {
+                self.status = ListingState::NoFolder;
+                self.metadata_complete = true;
+            }
+            LibrarySource::RecentImports(files) if files.is_empty() => {
+                self.status = ListingState::Ready;
+                self.metadata_complete = true;
+            }
+            LibrarySource::Folder(folder) => {
+                self.status = ListingState::Loading;
+                self.metadata_complete = false;
+                if let Some(worker) = self.worker.as_ref() {
+                    worker.request_with_options(folder.clone(), self.generation, options);
+                } else {
+                    self.status = ListingState::Failed("Library worker unavailable".to_string());
+                }
+            }
+            LibrarySource::RecentImports(files) => {
+                self.status = ListingState::Loading;
+                self.metadata_complete = false;
+                if let Some(worker) = self.worker.as_ref() {
+                    worker.request_files(files.clone(), self.generation, options);
+                } else {
+                    self.status = ListingState::Failed("Library worker unavailable".to_string());
+                }
+            }
         }
     }
 
@@ -780,6 +879,18 @@ fn group_files<'a>(
         }
     }
     (direct, groups)
+}
+
+fn group_files_by_parent(files: &[PathBuf]) -> BTreeMap<PathBuf, Vec<&PathBuf>> {
+    let mut groups: BTreeMap<PathBuf, Vec<&PathBuf>> = BTreeMap::new();
+    for path in files {
+        let parent = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        groups.entry(parent).or_default().push(path);
+    }
+    groups
 }
 
 fn matches_metadata_filters(
@@ -969,5 +1080,31 @@ mod tests {
 
         drop(library);
         let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn recent_imports_preserves_filmstrip_source_and_groups_by_parent() {
+        let file_a = PathBuf::from("/photos/shoot1/a.nef");
+        let file_b = PathBuf::from("/photos/shoot2/b.nef");
+        let mut library = LibraryState::new(true, true, true, LibrarySort::CaptureDate);
+        library.request_recent_imports(vec![file_a.clone(), file_b.clone()]);
+        assert!(library.is_recent_imports());
+        assert_eq!(library.folder(), None);
+
+        // Opening one of the recently imported files must keep RecentImports active.
+        library.ensure_folder_for_file(&file_a);
+        assert!(library.is_recent_imports());
+
+        // Opening an unrelated file switches back to that file's parent folder.
+        let other = PathBuf::from("/photos/archive/c.nef");
+        library.ensure_folder_for_file(&other);
+        assert!(!library.is_recent_imports());
+        assert_eq!(library.folder(), Some(Path::new("/photos/archive")));
+
+        let files = [file_a.clone(), file_b.clone()];
+        let groups = group_files_by_parent(&files);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[&PathBuf::from("/photos/shoot1")], vec![&file_a]);
+        assert_eq!(groups[&PathBuf::from("/photos/shoot2")], vec![&file_b]);
     }
 }

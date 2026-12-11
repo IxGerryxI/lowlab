@@ -10,12 +10,22 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::core::export::{
-    ExportCollisionPolicy, DEFAULT_JPEG_QUALITY, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY,
+    ExportCollisionPolicy, DEFAULT_JPEG_QUALITY, MAX_EXPORT_DPI, MAX_JPEG_QUALITY,
+    MAX_MAX_LONG_EDGE, MIN_EXPORT_DPI, MIN_JPEG_QUALITY, MIN_MAX_LONG_EDGE,
 };
 use crate::core::import::ImportMode;
+use crate::core::import_history::{current_unix_secs, ImportHistoryEntry, RECENT_WINDOW_SECS};
 
-const DATABASE_SCHEMA_VERSION: i64 = 3;
+const DATABASE_SCHEMA_VERSION: i64 = 5;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+const IMPORT_HISTORY_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS import_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT NOT NULL,
+        path BLOB NOT NULL,
+        imported_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_import_history_imported_at
+        ON import_history (imported_at DESC);";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LibrarySort {
@@ -56,8 +66,18 @@ pub struct AppPreferences {
     pub lensfun_dir: Option<PathBuf>,
     /// Last directory used in the Export dialog.
     pub export_dir: Option<PathBuf>,
+    /// Whether the Export dialog targets each image's original folder.
+    pub export_same_as_original: bool,
     /// Last JPEG quality (`1..=100`) used in the Export dialog.
     pub export_quality: u8,
+    /// Last optional resize cap (max long edge in pixels) used in Export.
+    pub export_max_long_edge: Option<u32>,
+    /// Last optional DPI written on Export.
+    pub export_dpi: Option<u16>,
+    /// Whether Export strips all EXIF metadata.
+    pub export_remove_metadata: bool,
+    /// Whether Export strips GPS EXIF metadata.
+    pub export_remove_gps: bool,
     /// Last filename collision policy used in the Export dialog.
     pub export_collision: ExportCollisionPolicy,
 }
@@ -74,14 +94,34 @@ impl Default for AppPreferences {
             library_sort: LibrarySort::CaptureDate,
             lensfun_dir: None,
             export_dir: None,
+            export_same_as_original: false,
             export_quality: DEFAULT_JPEG_QUALITY,
+            export_max_long_edge: None,
+            export_dpi: None,
+            export_remove_metadata: false,
+            export_remove_gps: false,
             export_collision: ExportCollisionPolicy::default(),
         }
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadedSettings {
+    pub preferences: AppPreferences,
+    pub import_history: Vec<ImportHistoryEntry>,
+}
+
 enum Request {
     Save(AppPreferences),
+    RecordImport {
+        batch_id: String,
+        imported_at: i64,
+        paths: Vec<PathBuf>,
+    },
+    RemoveImportedPaths(Vec<PathBuf>),
+    PruneImportHistory {
+        now_secs: i64,
+    },
     Shutdown,
 }
 
@@ -90,8 +130,9 @@ pub enum SettingsUpdate {
     SaveFailed(String),
 }
 
-/// A SQLite connection owned by a background thread. UI mutations enqueue
-/// complete preference snapshots; the worker coalesces them before writing.
+/// A SQLite connection owned by a background thread. UI preference mutations
+/// enqueue complete snapshots that coalesce before writing; import-history
+/// writes, deletions, and prunes commit immediately in their own transactions.
 pub struct SettingsWorker {
     requests: mpsc::Sender<Request>,
     updates: mpsc::Receiver<SettingsUpdate>,
@@ -99,11 +140,19 @@ pub struct SettingsWorker {
 }
 
 impl SettingsWorker {
-    pub fn open() -> Result<(Self, AppPreferences), SettingsError> {
-        Self::open_at(&database_path()?)
+    pub fn open() -> Result<(Self, LoadedSettings), SettingsError> {
+        Self::open_at_with_time(&database_path()?, current_unix_secs())
     }
 
-    fn open_at(path: &Path) -> Result<(Self, AppPreferences), SettingsError> {
+    #[cfg(test)]
+    fn open_at(path: &Path) -> Result<(Self, LoadedSettings), SettingsError> {
+        Self::open_at_with_time(path, current_unix_secs())
+    }
+
+    fn open_at_with_time(
+        path: &Path,
+        now_secs: i64,
+    ) -> Result<(Self, LoadedSettings), SettingsError> {
         let parent = path
             .parent()
             .ok_or_else(|| SettingsError::Invalid("database path has no parent".to_string()))?;
@@ -111,7 +160,9 @@ impl SettingsWorker {
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(2))?;
         initialize_schema(&connection)?;
+        prune_expired_import_history(&connection, now_secs)?;
         let preferences = load_preferences(&connection)?;
+        let import_history = load_import_history(&connection, now_secs)?;
         let (requests, request_rx) = mpsc::channel();
         let (update_tx, updates) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -123,12 +174,39 @@ impl SettingsWorker {
                 updates,
                 thread: Some(thread),
             },
-            preferences,
+            LoadedSettings {
+                preferences,
+                import_history,
+            },
         ))
     }
 
     pub fn save(&self, preferences: AppPreferences) {
         let _ = self.requests.send(Request::Save(preferences));
+    }
+
+    pub fn record_import(&self, batch_id: String, imported_at: i64, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let _ = self.requests.send(Request::RecordImport {
+            batch_id,
+            imported_at,
+            paths,
+        });
+    }
+
+    pub fn remove_imported_paths(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let _ = self.requests.send(Request::RemoveImportedPaths(paths));
+    }
+
+    pub fn prune_import_history(&self, now_secs: i64) {
+        let _ = self
+            .requests
+            .send(Request::PruneImportHistory { now_secs });
     }
 
     pub fn drain_updates(&self) -> Vec<SettingsUpdate> {
@@ -212,72 +290,181 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
                 library_sort TEXT NOT NULL,
                 lensfun_dir BLOB,
                 export_dir BLOB,
+                export_same_as_original INTEGER NOT NULL DEFAULT 0,
                 export_quality INTEGER NOT NULL DEFAULT 90,
+                export_max_long_edge INTEGER,
+                export_dpi INTEGER,
+                export_remove_metadata INTEGER NOT NULL DEFAULT 0,
+                export_remove_gps INTEGER NOT NULL DEFAULT 0,
                 export_collision TEXT NOT NULL DEFAULT 'auto_rename'
             );
             CREATE TABLE IF NOT EXISTS library_roots (
                 position INTEGER PRIMARY KEY,
                 path BLOB NOT NULL UNIQUE
-            );
-            PRAGMA user_version = 3;",
+            );",
         )?;
-    } else if version == 1 {
-        transaction.execute_batch(
-            "ALTER TABLE app_preferences ADD COLUMN lensfun_dir BLOB;
-            ALTER TABLE app_preferences ADD COLUMN export_dir BLOB;
-            ALTER TABLE app_preferences ADD COLUMN export_quality INTEGER NOT NULL DEFAULT 90;
-            ALTER TABLE app_preferences ADD COLUMN export_collision TEXT NOT NULL DEFAULT 'auto_rename';
-            PRAGMA user_version = 3;",
+        transaction.execute_batch(IMPORT_HISTORY_SCHEMA_SQL)?;
+        transaction.execute_batch("PRAGMA user_version = 5;")?;
+    } else {
+        if version < 2 {
+            transaction.execute_batch("ALTER TABLE app_preferences ADD COLUMN lensfun_dir BLOB;")?;
+        }
+        if version < 3 {
+            transaction.execute_batch(
+                "ALTER TABLE app_preferences ADD COLUMN export_dir BLOB;
+                ALTER TABLE app_preferences ADD COLUMN export_quality INTEGER NOT NULL DEFAULT 90;
+                ALTER TABLE app_preferences ADD COLUMN export_collision TEXT NOT NULL DEFAULT 'auto_rename';",
+            )?;
+        }
+        if version < 4 {
+            transaction.execute_batch(IMPORT_HISTORY_SCHEMA_SQL)?;
+        }
+        if version < 5 {
+            transaction.execute_batch(
+                "ALTER TABLE app_preferences ADD COLUMN export_same_as_original INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE app_preferences ADD COLUMN export_max_long_edge INTEGER;
+                ALTER TABLE app_preferences ADD COLUMN export_dpi INTEGER;
+                ALTER TABLE app_preferences ADD COLUMN export_remove_metadata INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE app_preferences ADD COLUMN export_remove_gps INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        transaction.execute_batch("PRAGMA user_version = 5;")?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn load_import_history(
+    connection: &Connection,
+    now_secs: i64,
+) -> Result<Vec<ImportHistoryEntry>, SettingsError> {
+    let cutoff = now_secs.saturating_sub(RECENT_WINDOW_SECS);
+    let mut statement = connection.prepare(
+        "SELECT batch_id, path, imported_at
+         FROM import_history
+         WHERE imported_at >= ?1
+         ORDER BY imported_at DESC, id ASC",
+    )?;
+    let rows = statement
+        .query_map(params![cutoff], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .map(|entry| {
+            entry.map(|(batch_id, path_bytes, imported_at)| ImportHistoryEntry {
+                batch_id,
+                path: path_from_bytes(path_bytes),
+                imported_at,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn prune_expired_import_history(
+    connection: &Connection,
+    now_secs: i64,
+) -> Result<(), SettingsError> {
+    let cutoff = now_secs.saturating_sub(RECENT_WINDOW_SECS);
+    connection.execute(
+        "DELETE FROM import_history WHERE imported_at < ?1",
+        params![cutoff],
+    )?;
+    Ok(())
+}
+
+fn record_import_batch(
+    connection: &mut Connection,
+    batch_id: &str,
+    imported_at: i64,
+    paths: &[PathBuf],
+) -> Result<(), SettingsError> {
+    let cutoff = imported_at.saturating_sub(RECENT_WINDOW_SECS);
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "DELETE FROM import_history WHERE imported_at < ?1",
+        params![cutoff],
+    )?;
+    {
+        let mut insert = transaction.prepare(
+            "INSERT INTO import_history (batch_id, path, imported_at) VALUES (?1, ?2, ?3)",
         )?;
-    } else if version == 2 {
-        transaction.execute_batch(
-            "ALTER TABLE app_preferences ADD COLUMN export_dir BLOB;
-            ALTER TABLE app_preferences ADD COLUMN export_quality INTEGER NOT NULL DEFAULT 90;
-            ALTER TABLE app_preferences ADD COLUMN export_collision TEXT NOT NULL DEFAULT 'auto_rename';
-            PRAGMA user_version = 3;",
-        )?;
+        for path in paths {
+            insert.execute(params![batch_id, path_to_bytes(path), imported_at])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn remove_import_history_paths(
+    connection: &mut Connection,
+    paths: &[PathBuf],
+) -> Result<(), SettingsError> {
+    let transaction = connection.transaction()?;
+    {
+        let mut delete = transaction.prepare("DELETE FROM import_history WHERE path = ?1")?;
+        for path in paths {
+            delete.execute(params![path_to_bytes(path)])?;
+        }
     }
     transaction.commit()?;
     Ok(())
 }
 
 fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsError> {
+    struct StoredRow {
+        folders_only: bool,
+        include_subfolders: bool,
+        separate_by_folder: bool,
+        show_only_images: bool,
+        mode: String,
+        sort: String,
+        lensfun_dir_bytes: Option<Vec<u8>>,
+        export_dir_bytes: Option<Vec<u8>>,
+        export_same_as_original: bool,
+        export_quality_raw: i64,
+        export_max_long_edge_raw: Option<i64>,
+        export_dpi_raw: Option<i64>,
+        export_remove_metadata: bool,
+        export_remove_gps: bool,
+        export_collision_raw: String,
+    }
+
     let stored = connection
         .query_row(
             "SELECT folders_only, include_subfolders, separate_by_folder,
                     show_only_images, import_mode, library_sort, lensfun_dir,
-                    export_dir, export_quality, export_collision
+                    export_dir, export_same_as_original, export_quality,
+                    export_max_long_edge, export_dpi, export_remove_metadata,
+                    export_remove_gps, export_collision
              FROM app_preferences WHERE singleton = 1",
             [],
             |row| {
-                Ok((
-                    row.get::<_, bool>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, bool>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<Vec<u8>>>(6)?,
-                    row.get::<_, Option<Vec<u8>>>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, String>(9)?,
-                ))
+                Ok(StoredRow {
+                    folders_only: row.get(0)?,
+                    include_subfolders: row.get(1)?,
+                    separate_by_folder: row.get(2)?,
+                    show_only_images: row.get(3)?,
+                    mode: row.get(4)?,
+                    sort: row.get(5)?,
+                    lensfun_dir_bytes: row.get(6)?,
+                    export_dir_bytes: row.get(7)?,
+                    export_same_as_original: row.get(8)?,
+                    export_quality_raw: row.get(9)?,
+                    export_max_long_edge_raw: row.get(10)?,
+                    export_dpi_raw: row.get(11)?,
+                    export_remove_metadata: row.get(12)?,
+                    export_remove_gps: row.get(13)?,
+                    export_collision_raw: row.get(14)?,
+                })
             },
         )
         .optional()?;
-    let Some((
-        folders_only,
-        include_subfolders,
-        separate_by_folder,
-        show_only_images,
-        mode,
-        sort,
-        lensfun_dir_bytes,
-        export_dir_bytes,
-        export_quality_raw,
-        export_collision_raw,
-    )) = stored
-    else {
+    let Some(stored) = stored else {
         return Ok(AppPreferences::default());
     };
 
@@ -286,33 +473,49 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         .query_map([], |row| row.get::<_, Vec<u8>>(0))?
         .map(|path| path.map(path_from_bytes))
         .collect::<Result<Vec<_>, _>>()?;
-    let import_mode = match mode.as_str() {
+    let import_mode = match stored.mode.as_str() {
         "move" => ImportMode::Move,
         "copy" => ImportMode::Copy,
         _ => {
             return Err(SettingsError::Invalid(format!(
-                "unknown import mode {mode:?}"
+                "unknown import mode {:?}",
+                stored.mode
             )))
         }
     };
-    let export_collision = ExportCollisionPolicy::parse_db_value(&export_collision_raw)
+    let export_collision = ExportCollisionPolicy::parse_db_value(&stored.export_collision_raw)
         .ok_or_else(|| {
-            SettingsError::Invalid(format!("unknown export collision {export_collision_raw:?}"))
+            SettingsError::Invalid(format!(
+                "unknown export collision {:?}",
+                stored.export_collision_raw
+            ))
         })?;
-    let export_quality = export_quality_raw
+    let export_quality = stored
+        .export_quality_raw
         .clamp(i64::from(MIN_JPEG_QUALITY), i64::from(MAX_JPEG_QUALITY))
         as u8;
+    let export_max_long_edge = stored.export_max_long_edge_raw.map(|raw| {
+        raw.clamp(i64::from(MIN_MAX_LONG_EDGE), i64::from(MAX_MAX_LONG_EDGE)) as u32
+    });
+    let export_dpi = stored
+        .export_dpi_raw
+        .map(|raw| raw.clamp(i64::from(MIN_EXPORT_DPI), i64::from(MAX_EXPORT_DPI)) as u16);
     Ok(AppPreferences {
         library_roots: roots,
-        folders_only,
-        include_subfolders,
-        separate_by_folder,
-        show_only_images,
+        folders_only: stored.folders_only,
+        include_subfolders: stored.include_subfolders,
+        separate_by_folder: stored.separate_by_folder,
+        show_only_images: stored.show_only_images,
         import_mode,
-        library_sort: LibrarySort::parse(&sort)?,
-        lensfun_dir: lensfun_dir_bytes.map(path_from_bytes),
-        export_dir: export_dir_bytes.map(path_from_bytes),
+        library_sort: LibrarySort::parse(&stored.sort)?,
+        lensfun_dir: stored.lensfun_dir_bytes.map(path_from_bytes),
+        export_dir: stored.export_dir_bytes.map(path_from_bytes),
+        export_same_as_original: stored.export_same_as_original,
         export_quality,
+        export_max_long_edge,
+        export_dpi,
+        export_remove_metadata: stored.export_remove_metadata,
+        export_remove_gps: stored.export_remove_gps,
         export_collision,
     })
 }
@@ -338,12 +541,20 @@ fn write_preferences_transaction(
             .export_quality
             .clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
     );
+    let export_max_long_edge = preferences
+        .export_max_long_edge
+        .map(|px| i64::from(px.clamp(MIN_MAX_LONG_EDGE, MAX_MAX_LONG_EDGE)));
+    let export_dpi = preferences
+        .export_dpi
+        .map(|d| i64::from(d.clamp(MIN_EXPORT_DPI, MAX_EXPORT_DPI)));
     transaction.execute(
         "INSERT INTO app_preferences
             (singleton, folders_only, include_subfolders, separate_by_folder,
              show_only_images, import_mode, library_sort, lensfun_dir,
-             export_dir, export_quality, export_collision)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             export_dir, export_same_as_original, export_quality,
+             export_max_long_edge, export_dpi, export_remove_metadata,
+             export_remove_gps, export_collision)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(singleton) DO UPDATE SET
             folders_only=excluded.folders_only,
             include_subfolders=excluded.include_subfolders,
@@ -353,7 +564,12 @@ fn write_preferences_transaction(
             library_sort=excluded.library_sort,
             lensfun_dir=excluded.lensfun_dir,
             export_dir=excluded.export_dir,
+            export_same_as_original=excluded.export_same_as_original,
             export_quality=excluded.export_quality,
+            export_max_long_edge=excluded.export_max_long_edge,
+            export_dpi=excluded.export_dpi,
+            export_remove_metadata=excluded.export_remove_metadata,
+            export_remove_gps=excluded.export_remove_gps,
             export_collision=excluded.export_collision",
         params![
             preferences.folders_only,
@@ -367,7 +583,12 @@ fn write_preferences_transaction(
             preferences.library_sort.as_db_value(),
             lensfun_dir_bytes,
             export_dir_bytes,
+            preferences.export_same_as_original,
             export_quality,
+            export_max_long_edge,
+            export_dpi,
+            preferences.export_remove_metadata,
+            preferences.export_remove_gps,
             preferences.export_collision.as_db_value(),
         ],
     )?;
@@ -415,6 +636,25 @@ fn settings_worker(
             Request::Save(preferences) => {
                 pending = Some(preferences);
                 deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+            }
+            Request::RecordImport {
+                batch_id,
+                imported_at,
+                paths,
+            } => {
+                report_write(
+                    record_import_batch(&mut connection, &batch_id, imported_at, &paths),
+                    &updates,
+                );
+            }
+            Request::RemoveImportedPaths(paths) => {
+                report_write(
+                    remove_import_history_paths(&mut connection, &paths),
+                    &updates,
+                );
+            }
+            Request::PruneImportHistory { now_secs } => {
+                report_write(prune_expired_import_history(&connection, now_secs), &updates);
             }
             Request::Shutdown => {
                 flush(&mut connection, pending.take(), &updates);
@@ -465,14 +705,17 @@ fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temporary_database() -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let directory = env::temp_dir().join(format!("lowlab-settings-{suffix}"));
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let directory = env::temp_dir().join(format!("lowlab-settings-{suffix}-{seq}"));
         fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("test setup failed: {error}"));
         directory.join("settings.sqlite3")
     }
@@ -481,7 +724,8 @@ mod tests {
     fn persists_preferences_and_root_order_between_opens() {
         let path = temporary_database();
         let (worker, defaults) = SettingsWorker::open_at(&path).unwrap();
-        assert_eq!(defaults, AppPreferences::default());
+        assert_eq!(defaults.preferences, AppPreferences::default());
+        assert!(defaults.import_history.is_empty());
         let preferences = AppPreferences {
             library_roots: vec![PathBuf::from("/photos/z"), PathBuf::from("/photos/a")],
             folders_only: true,
@@ -492,20 +736,25 @@ mod tests {
             library_sort: LibrarySort::Rating,
             lensfun_dir: Some(PathBuf::from("/custom/lensfun")),
             export_dir: Some(PathBuf::from("/exports/web")),
+            export_same_as_original: true,
             export_quality: 82,
+            export_max_long_edge: Some(2048),
+            export_dpi: Some(72),
+            export_remove_metadata: false,
+            export_remove_gps: true,
             export_collision: ExportCollisionPolicy::Overwrite,
         };
         worker.save(preferences.clone());
         drop(worker); // shutdown flushes the latest snapshot
 
         let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
-        assert_eq!(loaded, preferences);
+        assert_eq!(loaded.preferences, preferences);
         drop(worker);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
-    fn migrates_v1_database_to_v3_preserving_preferences() {
+    fn migrates_v1_database_to_v4_preserving_preferences() {
         let path = temporary_database();
         {
             let connection = Connection::open(&path).unwrap();
@@ -530,20 +779,24 @@ mod tests {
                 .unwrap();
         }
         let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
-        assert!(loaded.folders_only);
-        assert!(!loaded.include_subfolders);
-        assert_eq!(loaded.import_mode, ImportMode::Copy);
-        assert_eq!(loaded.library_sort, LibrarySort::Rating);
-        assert_eq!(loaded.lensfun_dir, None);
-        assert_eq!(loaded.export_dir, None);
-        assert_eq!(loaded.export_quality, DEFAULT_JPEG_QUALITY);
-        assert_eq!(loaded.export_collision, ExportCollisionPolicy::AutoRename);
+        assert!(loaded.preferences.folders_only);
+        assert!(!loaded.preferences.include_subfolders);
+        assert_eq!(loaded.preferences.import_mode, ImportMode::Copy);
+        assert_eq!(loaded.preferences.library_sort, LibrarySort::Rating);
+        assert_eq!(loaded.preferences.lensfun_dir, None);
+        assert_eq!(loaded.preferences.export_dir, None);
+        assert_eq!(loaded.preferences.export_quality, DEFAULT_JPEG_QUALITY);
+        assert_eq!(
+            loaded.preferences.export_collision,
+            ExportCollisionPolicy::AutoRename
+        );
+        assert!(loaded.import_history.is_empty());
         drop(worker);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
-    fn migrates_v2_database_to_v3_preserving_preferences() {
+    fn migrates_v2_database_to_v4_preserving_preferences() {
         let path = temporary_database();
         {
             let connection = Connection::open(&path).unwrap();
@@ -569,10 +822,192 @@ mod tests {
                 .unwrap();
         }
         let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
-        assert_eq!(loaded.lensfun_dir, Some(PathBuf::from("/lens")));
-        assert_eq!(loaded.export_dir, None);
-        assert_eq!(loaded.export_quality, DEFAULT_JPEG_QUALITY);
-        assert_eq!(loaded.export_collision, ExportCollisionPolicy::AutoRename);
+        assert_eq!(loaded.preferences.lensfun_dir, Some(PathBuf::from("/lens")));
+        assert_eq!(loaded.preferences.export_dir, None);
+        assert_eq!(loaded.preferences.export_quality, DEFAULT_JPEG_QUALITY);
+        assert_eq!(
+            loaded.preferences.export_collision,
+            ExportCollisionPolicy::AutoRename
+        );
+        assert!(loaded.import_history.is_empty());
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_preserving_preferences_and_creating_import_history() {
+        let path = temporary_database();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        library_sort TEXT NOT NULL,
+                        lensfun_dir BLOB,
+                        export_dir BLOB,
+                        export_quality INTEGER NOT NULL DEFAULT 90,
+                        export_collision TEXT NOT NULL DEFAULT 'auto_rename'
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    INSERT INTO app_preferences VALUES (1, 0, 1, 1, 1, 'copy', 'rating', NULL, X'2F6F7574', 85, 'skip');
+                    INSERT INTO library_roots VALUES (0, X'2F70686F746F73');
+                    PRAGMA user_version = 3;",
+                )
+                .unwrap();
+        }
+        let now = 2_000_000;
+        let (worker, loaded) = SettingsWorker::open_at_with_time(&path, now).unwrap();
+        assert_eq!(loaded.preferences.export_dir, Some(PathBuf::from("/out")));
+        assert_eq!(loaded.preferences.export_quality, 85);
+        assert_eq!(
+            loaded.preferences.export_collision,
+            ExportCollisionPolicy::Skip
+        );
+        assert_eq!(
+            loaded.preferences.library_roots,
+            vec![PathBuf::from("/photos")]
+        );
+        assert!(loaded.import_history.is_empty());
+
+        worker.record_import(
+            "batch-1".to_string(),
+            now,
+            vec![PathBuf::from("/photos/a.nef")],
+        );
+        drop(worker);
+
+        let (worker, reloaded) = SettingsWorker::open_at_with_time(&path, now + 60).unwrap();
+        assert_eq!(
+            reloaded.import_history,
+            vec![ImportHistoryEntry {
+                batch_id: "batch-1".to_string(),
+                path: PathBuf::from("/photos/a.nef"),
+                imported_at: now,
+            }]
+        );
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn persists_prunes_and_removes_import_history_rows() {
+        let path = temporary_database();
+        let t0 = 5_000_000;
+        let (worker, _) = SettingsWorker::open_at_with_time(&path, t0).unwrap();
+        worker.record_import(
+            "batch-old".to_string(),
+            t0,
+            vec![PathBuf::from("/photos/old.nef")],
+        );
+        worker.record_import(
+            "batch-new".to_string(),
+            t0 + 2 * 3_600,
+            vec![
+                PathBuf::from("/photos/keep.nef"),
+                PathBuf::from("/photos/delete_me.nef"),
+            ],
+        );
+        worker.remove_imported_paths(vec![PathBuf::from("/photos/delete_me.nef")]);
+        drop(worker);
+
+        // Within 24h of both: deleted path is gone, old + keep remain.
+        let (worker, loaded) = SettingsWorker::open_at_with_time(&path, t0 + 3 * 3_600).unwrap();
+        assert_eq!(loaded.import_history.len(), 2);
+        assert!(loaded
+            .import_history
+            .iter()
+            .any(|entry| entry.path == Path::new("/photos/keep.nef")));
+        assert!(loaded
+            .import_history
+            .iter()
+            .any(|entry| entry.path == Path::new("/photos/old.nef")));
+        drop(worker);
+
+        // Past 24h for batch-old, still within 24h for batch-new: batch-old is pruned from DB.
+        let prune_time = t0 + RECENT_WINDOW_SECS + 1;
+        let (worker, loaded) = SettingsWorker::open_at_with_time(&path, prune_time).unwrap();
+        assert_eq!(
+            loaded.import_history,
+            vec![ImportHistoryEntry {
+                batch_id: "batch-new".to_string(),
+                path: PathBuf::from("/photos/keep.nef"),
+                imported_at: t0 + 2 * 3_600,
+            }]
+        );
+        worker.prune_import_history(t0 + 2 * 3_600 + RECENT_WINDOW_SECS + 1);
+        drop(worker);
+
+        // Verify the DB table itself was pruned to zero rows.
+        let connection = Connection::open(&path).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM import_history", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(connection);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_v4_database_to_v5_preserving_preferences_and_import_history() {
+        let path = temporary_database();
+        let now = 3_000_000;
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        library_sort TEXT NOT NULL,
+                        lensfun_dir BLOB,
+                        export_dir BLOB,
+                        export_quality INTEGER NOT NULL DEFAULT 90,
+                        export_collision TEXT NOT NULL DEFAULT 'auto_rename'
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    INSERT INTO app_preferences VALUES (1, 0, 1, 1, 1, 'move', 'capture_date', NULL, X'2F657870', 88, 'overwrite');",
+                )
+                .unwrap();
+            connection.execute_batch(IMPORT_HISTORY_SCHEMA_SQL).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO import_history (batch_id, path, imported_at) VALUES (?1, ?2, ?3)",
+                    params!["b4", path_to_bytes(Path::new("/photos/shot.nef")), now],
+                )
+                .unwrap();
+            connection
+                .execute_batch("PRAGMA user_version = 4;")
+                .unwrap();
+        }
+        let (worker, loaded) = SettingsWorker::open_at_with_time(&path, now + 60).unwrap();
+        assert_eq!(loaded.preferences.export_dir, Some(PathBuf::from("/exp")));
+        assert_eq!(loaded.preferences.export_quality, 88);
+        assert_eq!(
+            loaded.preferences.export_collision,
+            ExportCollisionPolicy::Overwrite
+        );
+        assert!(!loaded.preferences.export_same_as_original);
+        assert_eq!(loaded.preferences.export_max_long_edge, None);
+        assert_eq!(loaded.preferences.export_dpi, None);
+        assert!(!loaded.preferences.export_remove_metadata);
+        assert!(!loaded.preferences.export_remove_gps);
+        assert_eq!(loaded.import_history.len(), 1);
         drop(worker);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

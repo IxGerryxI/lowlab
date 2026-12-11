@@ -701,5 +701,33 @@ Keeps the binary self-contained with zero new crates, delivers fluid interactive
 - All 5 workflow chevrons (`1. Technical → 2. Exposure & WB → 3. Color Grading → 4. Masks → 5. Effects`) are now enabled.
 - `ROADMAP.md`, `TASKS.md`, `MVP.md`, and `CHANGELOG.md` updated to record Phase 5 completion; Phase 6 (Full-res JPEG Export & Packaging) is next.
 
+---
+
+## Export Presets, EXIF Preservation / Stripping & Same-as-Original Destination
+
+**Date:** 2026-12-10
+**Status:** Accepted (user-approved plan, implemented)
+
+### Context
+
+Users needed reusable export presets (including built-in `"Web"` and `"Print"` profiles), privacy controls to remove GPS or all metadata on export, and the ability to export directly into each image's original folder (with an optional subfolder). Previously `core/export.rs` encoded pixel-only JPEGs with no EXIF segment and supported only fixed-folder full-resolution export.
+
+### Decision
+
+1. **Export resize & DPI:** Add optional `max_long_edge` (`100..=20000 px`, never upscales; parallelized linear-light area downscale for RAWs, Lanczos3 for display images) and optional `dpi` (`1..=9999`, written to JFIF `PixelDensity` and EXIF resolution tags).
+2. **Built-in & user export presets (`core/export_presets.rs`, `core/preset_worker.rs`):**
+   - Ship read-only built-in **`Web`** (`2048 px`, `72 DPI`, Q82, Remove GPS, destination unchanged) and **`Print`** (Full res, `300 DPI`, Q95, Keep EXIF, destination unchanged).
+   - Persist user export presets (including destination mode & subfolder) as atomic `schema_version = 1` TOML files in `$XDG_CONFIG_HOME/lowlab/export-presets/` via the existing background `PresetWorker` thread.
+3. **EXIF preservation & stripping (`core/export_metadata.rs`):**
+   - Preserve EXIF by default using existing `kamadak-exif 0.6.1` `Writer` + `image::ImageEncoder::set_exif_metadata` (zero new crates): copy allowlisted primary-IFD photographic TIFF/EXIF/GPS tags (excluding RAW structural tags, thumbnail IFDs, and `MakerNote` blocks that risk broken offsets or 64 KiB APP1 overflow), supplement missing camera/lens/exposure/GPS fields from LibRaw `RawMetadata` (for CR3 and similar formats), and always normalize `Orientation = 1`, exported dimensions, `ColorSpace = sRGB`, `Software = "LowLab"`, and DPI tags.
+   - **Remove GPS** omits all `Context::Gps` tags and skips LibRaw GPS fallback; **Remove all metadata** omits the EXIF APP1 block entirely.
+4. **Same-as-original destination & Settings v5:**
+   - Replace `dest_folder: PathBuf` with `ExportDestination::{Folder { path }, SameAsOriginal}` so each selected file resolves its own parent directory (with optional relative `subfolder` applied beneath it), preserving `paths_refer_to_same_file` overwrite protection.
+   - Persist new export defaults in `settings.sqlite3` schema v5 (`export_same_as_original`, `export_max_long_edge`, `export_dpi`, `export_remove_metadata`, `export_remove_gps`) while preserving v4 `import_history` and retaining `export_dir` when toggling `SameAsOriginal`.
+
+### Rationale
+
+Zero new crates, zero UI-thread disk I/O, safe handling of rotated/cropped exports and multi-folder batches, and practical distinction between Web and Print export workflows.
+
 
 

@@ -37,7 +37,9 @@ pub struct ExportButtonProgress<'a> {
 /// A command routed out of the sidebar to the application shell.
 pub enum SidebarAction {
     OpenFile(PathBuf),
+    OpenRecentFile(PathBuf),
     NavigateFolder(PathBuf),
+    NavigateRecentImports,
     ShowInFileManager(PathBuf),
     /// Open the import dialog.
     OpenImport,
@@ -67,6 +69,9 @@ pub struct SidebarState {
     selected_folder: Option<PathBuf>,
     folders_only: bool,
     folders_open: bool,
+    recent_imports: Vec<PathBuf>,
+    recent_imports_open: bool,
+    recent_imports_selected: bool,
     collections_open: bool,
 }
 
@@ -98,8 +103,20 @@ impl SidebarState {
             selected_folder: None,
             folders_only,
             folders_open: true,
+            recent_imports: Vec::new(),
+            recent_imports_open: true,
+            recent_imports_selected: false,
             collections_open: true,
         }
+    }
+
+    pub fn set_recent_imports(&mut self, files: Vec<PathBuf>) {
+        self.recent_imports = files;
+    }
+
+    pub fn select_recent_imports(&mut self) {
+        self.selected_folder = None;
+        self.recent_imports_selected = true;
     }
 
     /// Root folders, for the import dialog's destination list.
@@ -179,6 +196,19 @@ pub fn show(
             if state.folders_open {
                 let body = ui.indent(egui::Id::new("sidebar-folders-body"), |ui| {
                     folders_body(ui, state)
+                });
+                scrolled_action = scrolled_action.or(body.inner);
+            }
+
+            ui.separator();
+
+            if recent_imports_header(ui, state) {
+                state.select_recent_imports();
+                scrolled_action = scrolled_action.or(Some(SidebarAction::NavigateRecentImports));
+            }
+            if state.recent_imports_open {
+                let body = ui.indent(egui::Id::new("sidebar-recent-imports-body"), |ui| {
+                    recent_imports_body(ui, state)
                 });
                 scrolled_action = scrolled_action.or(body.inner);
             }
@@ -278,6 +308,67 @@ fn folders_header(ui: &mut egui::Ui, state: &mut SidebarState) -> bool {
     plus_clicked
 }
 
+fn recent_imports_header(ui: &mut egui::Ui, state: &mut SidebarState) -> bool {
+    let mut header_clicked = false;
+    ui.horizontal(|ui| {
+        if folder_tree::chevron(ui, state.recent_imports_open).clicked() {
+            state.recent_imports_open = !state.recent_imports_open;
+        }
+        let title = ui
+            .add(
+                egui::Button::selectable(
+                    state.recent_imports_selected,
+                    egui::RichText::new("Recently Imported").strong(),
+                )
+                .truncate(),
+            )
+            .on_hover_text("View files imported in the last 24 hours in Library");
+        if title.clicked() {
+            header_clicked = true;
+        }
+        if !state.recent_imports.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(state.recent_imports.len().to_string())
+                        .weak()
+                        .small(),
+                );
+            });
+        }
+    });
+    header_clicked
+}
+
+fn recent_imports_body(ui: &mut egui::Ui, state: &SidebarState) -> Option<SidebarAction> {
+    if state.recent_imports.is_empty() {
+        ui.label(egui::RichText::new("No recent imports.").weak());
+        return None;
+    }
+
+    let mut action = None;
+    for path in &state.recent_imports {
+        let name = folder_tree::display_name(path);
+        let is_selected = state.selected.as_deref() == Some(path.as_path());
+        ui.push_id(("recent-import", path), |ui| {
+            let row = ui
+                .add(egui::Button::selectable(is_selected, &name).truncate())
+                .on_hover_text(path.display().to_string());
+            if row.clicked() && action.is_none() {
+                action = Some(SidebarAction::OpenRecentFile(path.clone()));
+            }
+            row.context_menu(|ui| {
+                if ui.button("Show in explorer").clicked() {
+                    if action.is_none() {
+                        action = Some(SidebarAction::ShowInFileManager(path.clone()));
+                    }
+                    ui.close();
+                }
+            });
+        });
+    }
+    action
+}
+
 fn panel_header(ui: &mut egui::Ui, title: &str, open: &mut bool, plus_enabled: bool) -> bool {
     let mut plus_clicked = false;
     ui.horizontal(|ui| {
@@ -330,6 +421,7 @@ fn apply_tree_action(state: &mut SidebarState, action: FolderTreeAction) -> Opti
         FolderTreeAction::ShowInFileManager(path) => Some(SidebarAction::ShowInFileManager(path)),
         FolderTreeAction::Navigate(path) => {
             state.selected_folder = Some(path.clone());
+            state.recent_imports_selected = false;
             Some(SidebarAction::NavigateFolder(path))
         }
         FolderTreeAction::SelectDestination(_) => None, // only used by Import

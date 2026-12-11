@@ -297,9 +297,9 @@ pub fn render_preview_into(
 }
 
 /// Renders a full-resolution camera-linear RAW buffer through all 5 pipeline
-/// stages (`1 -> 2 -> 3 -> 4 -> 5 -> sRGB`) for export, taking ownership of
-/// `image` so intermediate buffers are dropped immediately and peak RAM stays
-/// minimal on 45–60 MP sensors.
+/// stages (`1 -> 2 -> 3 -> 4 -> 5 -> optional linear downscale -> sRGB`) for
+/// export, taking ownership of `image` so intermediate buffers are dropped
+/// immediately and peak RAM stays minimal on 45–60 MP sensors.
 ///
 /// Explicit color-space transitions:
 /// `camera-linear RGB (f32)`
@@ -309,6 +309,7 @@ pub fn render_preview_into(
 ///   -> Step 3 (`Color Grading`: preset ⊕ user in working linear Rec.709/sRGB)
 ///   -> Step 4 (`Masks`: local adjustments in working linear Rec.709/sRGB)
 ///   -> Step 5 (`Effects`: preset ⊕ user in working linear Rec.709/sRGB)
+///   -> Optional linear-light downscale (`max_long_edge`, never upscales)
 ///   -> 8-bit sRGB output (`Vec<u8>`, `[width, height]`).
 pub fn render_full_export_srgb(
     mut image: LinearRgbImage,
@@ -316,6 +317,7 @@ pub fn render_full_export_srgb(
     color_matrix: &ColorMatrix,
     lens_profile: Option<&ResolvedLensProfile>,
     adjustments: &AdjustmentState,
+    max_long_edge: Option<u32>,
 ) -> (Vec<u8>, [usize; 2]) {
     if let Some(corrected) =
         apply_lens_correction(&image, &adjustments.technical.lens, lens_profile)
@@ -338,6 +340,13 @@ pub fn render_full_export_srgb(
         &adjustments.normalization,
     );
     apply_steps_3_4_and_5(&mut image, adjustments);
+
+    if let Some(cap) = max_long_edge {
+        let cap = (cap as usize).max(1);
+        if image.width.max(image.height) > cap {
+            image = downscale_linear_to_max_edge(&image, cap);
+        }
+    }
 
     let size = [image.width, image.height];
     let rgb8 = encode_srgb_preview(&image);
@@ -766,15 +775,38 @@ mod tests {
             &adjustments,
         );
         let (export_rgb, export_size) = render_full_export_srgb(
-            source,
+            source.clone(),
             [1.6, 1.0, 1.3],
             &ColorMatrix::IDENTITY,
             None,
             &adjustments,
+            None,
         );
 
         assert_eq!(export_size, [12, 9]);
         assert_eq!(export_rgb.len(), export_size[0] * export_size[1] * 3);
         assert_eq!(export_rgb, preview_rgb);
+
+        // Downscaling cap reduces long edge proportionally; larger cap does not upscale.
+        let (resized_rgb, resized_size) = render_full_export_srgb(
+            source.clone(),
+            [1.6, 1.0, 1.3],
+            &ColorMatrix::IDENTITY,
+            None,
+            &adjustments,
+            Some(8),
+        );
+        assert_eq!(resized_size, [8, 6]);
+        assert_eq!(resized_rgb.len(), 8 * 6 * 3);
+
+        let (_no_upscale_rgb, no_upscale_size) = render_full_export_srgb(
+            source,
+            [1.6, 1.0, 1.3],
+            &ColorMatrix::IDENTITY,
+            None,
+            &adjustments,
+            Some(100),
+        );
+        assert_eq!(no_upscale_size, [12, 9]);
     }
 }

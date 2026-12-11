@@ -4,6 +4,7 @@
 //! averaging preserves physical light energy without gamma distortion.
 
 use crate::pipeline::image::LinearRgbImage;
+use crate::pipeline::parallel::for_each_row_band_mut;
 
 /// Maximum long-edge dimension for the interactive preview buffer.
 /// 2048 px on a 3:2 frame is ~2.8 MP (~33 MB f32), keeping 9-stage slider
@@ -45,54 +46,59 @@ fn downscale_area(
     let x_scale = src_w as f32 / target_width as f32;
     let y_scale = src_h as f32 / target_height as f32;
 
-    let mut data = vec![0.0f32; target_width * target_height * 3];
+    let row_stride = target_width * 3;
+    let mut data = vec![0.0f32; target_height * row_stride];
+    let src = &source.data;
 
-    for dst_y in 0..target_height {
-        let y0 = dst_y as f32 * y_scale;
-        let y1 = (dst_y + 1) as f32 * y_scale;
-        let sy_start = (y0.floor() as usize).min(src_h - 1);
-        let sy_end = (y1.ceil() as usize).min(src_h);
+    for_each_row_band_mut(&mut data, target_height, row_stride, |start_row, band| {
+        for (local_y, dst_row) in band.chunks_exact_mut(row_stride).enumerate() {
+            let dst_y = start_row + local_y;
+            let y0 = dst_y as f32 * y_scale;
+            let y1 = (dst_y + 1) as f32 * y_scale;
+            let sy_start = (y0.floor() as usize).min(src_h - 1);
+            let sy_end = (y1.ceil() as usize).min(src_h);
 
-        for dst_x in 0..target_width {
-            let x0 = dst_x as f32 * x_scale;
-            let x1 = (dst_x + 1) as f32 * x_scale;
-            let sx_start = (x0.floor() as usize).min(src_w - 1);
-            let sx_end = (x1.ceil() as usize).min(src_w);
+            for dst_x in 0..target_width {
+                let x0 = dst_x as f32 * x_scale;
+                let x1 = (dst_x + 1) as f32 * x_scale;
+                let sx_start = (x0.floor() as usize).min(src_w - 1);
+                let sx_end = (x1.ceil() as usize).min(src_w);
 
-            let mut acc_r = 0.0f32;
-            let mut acc_g = 0.0f32;
-            let mut acc_b = 0.0f32;
-            let mut total_weight = 0.0f32;
+                let mut acc_r = 0.0f32;
+                let mut acc_g = 0.0f32;
+                let mut acc_b = 0.0f32;
+                let mut total_weight = 0.0f32;
 
-            for sy in sy_start..sy_end {
-                let wy = (y1.min((sy + 1) as f32) - y0.max(sy as f32)).max(0.0);
-                if wy == 0.0 {
-                    continue;
-                }
-                let row_offset = sy * src_w;
-                for sx in sx_start..sx_end {
-                    let wx = (x1.min((sx + 1) as f32) - x0.max(sx as f32)).max(0.0);
-                    let weight = wx * wy;
-                    if weight == 0.0 {
+                for sy in sy_start..sy_end {
+                    let wy = (y1.min((sy + 1) as f32) - y0.max(sy as f32)).max(0.0);
+                    if wy == 0.0 {
                         continue;
                     }
-                    let idx = (row_offset + sx) * 3;
-                    acc_r += source.data[idx] * weight;
-                    acc_g += source.data[idx + 1] * weight;
-                    acc_b += source.data[idx + 2] * weight;
-                    total_weight += weight;
+                    let row_offset = sy * src_w;
+                    for sx in sx_start..sx_end {
+                        let wx = (x1.min((sx + 1) as f32) - x0.max(sx as f32)).max(0.0);
+                        let weight = wx * wy;
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let idx = (row_offset + sx) * 3;
+                        acc_r += src[idx] * weight;
+                        acc_g += src[idx + 1] * weight;
+                        acc_b += src[idx + 2] * weight;
+                        total_weight += weight;
+                    }
+                }
+
+                let dst_idx = dst_x * 3;
+                if total_weight > 0.0 {
+                    let inv = 1.0 / total_weight;
+                    dst_row[dst_idx] = acc_r * inv;
+                    dst_row[dst_idx + 1] = acc_g * inv;
+                    dst_row[dst_idx + 2] = acc_b * inv;
                 }
             }
-
-            let dst_idx = (dst_y * target_width + dst_x) * 3;
-            if total_weight > 0.0 {
-                let inv = 1.0 / total_weight;
-                data[dst_idx] = acc_r * inv;
-                data[dst_idx + 1] = acc_g * inv;
-                data[dst_idx + 2] = acc_b * inv;
-            }
         }
-    }
+    });
 
     LinearRgbImage {
         width: target_width,

@@ -1,4 +1,5 @@
-//! Background worker for user preset TOML I/O (`$XDG_CONFIG_HOME/lowlab/presets/`).
+//! Background worker for user Develop & Export preset TOML I/O
+//! (`$XDG_CONFIG_HOME/lowlab/presets/` and `$XDG_CONFIG_HOME/lowlab/export-presets/`).
 //!
 //! Keeps disk scanning, atomic saves, and file deletion strictly off the egui
 //! UI thread (AGENTS.md Concurrency & State).
@@ -7,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 
+use crate::core::export_presets::{self, ExportPresetDefinition, ExportPresetValues};
 use crate::core::presets::{self, PresetDefinition};
 use crate::core::sidecar::{ColorGradingState, EffectsState};
 
@@ -21,6 +23,16 @@ enum Request {
         id: String,
         path: PathBuf,
     },
+    LoadExportPresets,
+    SaveExportPreset {
+        name: String,
+        values: ExportPresetValues,
+        existing: Option<(String, PathBuf)>,
+    },
+    DeleteExportPreset {
+        id: String,
+        path: PathBuf,
+    },
     Shutdown,
 }
 
@@ -32,6 +44,15 @@ pub enum PresetUpdate {
     },
     Saved(Result<Box<PresetDefinition>, String>),
     Deleted {
+        id: String,
+        result: Result<(), String>,
+    },
+    ExportPresetsLoaded {
+        presets: Vec<ExportPresetDefinition>,
+        warning: Option<String>,
+    },
+    ExportPresetSaved(Result<Box<ExportPresetDefinition>, String>),
+    ExportPresetDeleted {
         id: String,
         result: Result<(), String>,
     },
@@ -51,6 +72,7 @@ impl PresetWorker {
             .name("lowlab-presets".to_string())
             .spawn(move || worker_loop(request_rx, update_tx))?;
         let _ = request_tx.send(Request::LoadAll);
+        let _ = request_tx.send(Request::LoadExportPresets);
         Ok(Self {
             requests: request_tx,
             updates: update_rx,
@@ -68,6 +90,25 @@ impl PresetWorker {
 
     pub fn delete(&self, id: String, path: PathBuf) {
         let _ = self.requests.send(Request::Delete { id, path });
+    }
+
+    pub fn save_export_preset(
+        &self,
+        name: String,
+        values: ExportPresetValues,
+        existing: Option<(String, PathBuf)>,
+    ) {
+        let _ = self.requests.send(Request::SaveExportPreset {
+            name,
+            values,
+            existing,
+        });
+    }
+
+    pub fn delete_export_preset(&self, id: String, path: PathBuf) {
+        let _ = self
+            .requests
+            .send(Request::DeleteExportPreset { id, path });
     }
 
     pub fn drain_updates(&self) -> Vec<PresetUpdate> {
@@ -117,6 +158,42 @@ fn worker_loop(requests: mpsc::Receiver<Request>, updates: mpsc::Sender<PresetUp
             Request::Delete { id, path } => {
                 let result = presets::delete_user_preset(&path).map_err(|e| e.to_string());
                 let _ = updates.send(PresetUpdate::Deleted { id, result });
+            }
+            Request::LoadExportPresets => {
+                let mut all = export_presets::builtin_export_presets();
+                let warning = match export_presets::user_export_presets_dir() {
+                    Ok(dir) => {
+                        let (user, warnings) = export_presets::load_user_export_presets_from(&dir);
+                        all.extend(user);
+                        (!warnings.is_empty()).then(|| warnings.join("; "))
+                    }
+                    Err(error) => Some(error.to_string()),
+                };
+                let _ = updates.send(PresetUpdate::ExportPresetsLoaded {
+                    presets: all,
+                    warning,
+                });
+            }
+            Request::SaveExportPreset {
+                name,
+                values,
+                existing,
+            } => {
+                let result = export_presets::user_export_presets_dir()
+                    .and_then(|dir| {
+                        let existing_ref = existing
+                            .as_ref()
+                            .map(|(id, path)| (id.as_str(), path.as_path()));
+                        export_presets::save_user_export_preset_in(&dir, &name, values, existing_ref)
+                    })
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let _ = updates.send(PresetUpdate::ExportPresetSaved(result));
+            }
+            Request::DeleteExportPreset { id, path } => {
+                let result =
+                    export_presets::delete_user_export_preset(&path).map_err(|e| e.to_string());
+                let _ = updates.send(PresetUpdate::ExportPresetDeleted { id, result });
             }
         }
     }

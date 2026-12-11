@@ -144,6 +144,12 @@ impl SidebarState {
         }
         self.selected = Some(path);
     }
+
+    pub fn clear_selected_file_if(&mut self, path: &Path) {
+        if self.selected.as_deref() == Some(path) {
+            self.selected = None;
+        }
+    }
 }
 
 /// Renders the sidebar; returns a command if the user interacted with a

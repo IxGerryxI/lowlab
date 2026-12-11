@@ -11,7 +11,7 @@ use eframe::egui;
 
 use crate::core::loader::{self};
 use crate::core::pipeline_bridge::render_cull_preview;
-use crate::core::sidecar::{self, CullFlag};
+use crate::core::sidecar::CullFlag;
 use crate::ui::icons;
 
 const CULL_WINDOW_ID: &str = "lowlab-cull-dialog";
@@ -53,6 +53,7 @@ pub struct CullDialog {
     index: usize,
     flags: HashMap<PathBuf, CullFlag>,
     selected: HashSet<PathBuf>,
+    pending_deletes: HashSet<PathBuf>,
     summary: bool,
     zoom: f32,
     offset: egui::Vec2,
@@ -66,18 +67,28 @@ pub struct CullDialog {
 }
 
 impl CullDialog {
-    pub fn new(files: Vec<PathBuf>, flags: HashMap<PathBuf, CullFlag>) -> Self {
+    pub fn new(
+        files: Vec<PathBuf>,
+        flags: HashMap<PathBuf, CullFlag>,
+        pending_deletes: HashSet<PathBuf>,
+    ) -> Self {
         let (requests_tx, requests_rx) = mpsc::channel();
         let (results_tx, results_rx) = mpsc::channel();
         thread::Builder::new()
             .name("lowlab-cull-preview".to_string())
             .spawn(move || cull_preview_loop(requests_rx, results_tx))
             .ok();
+        let file_set: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let pending_deletes = pending_deletes
+            .into_iter()
+            .filter(|path| file_set.contains(path.as_path()))
+            .collect();
         Self {
             files,
             index: 0,
             flags,
             selected: HashSet::new(),
+            pending_deletes,
             summary: false,
             zoom: MIN_ZOOM,
             offset: egui::Vec2::ZERO,
@@ -96,14 +107,20 @@ impl CullDialog {
         self.flags.insert(path.to_path_buf(), flag);
     }
 
+    pub fn on_trash_result(&mut self, path: &Path, result: &Result<(), String>) {
+        self.pending_deletes.remove(path);
+        if result.is_ok() {
+            self.apply_deleted_paths(&[path.to_path_buf()]);
+        }
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
-    ) -> CullDialogAction {
+    ) -> CullDialogOutcome {
         self.drain_previews(ctx);
-        let mut action = CullDialogAction::Open;
-        let mut close = false;
+        let mut outcome = CullDialogOutcome::default();
         let mut request_path = None;
         if let Some(path) = self.current_path() {
             let path = path.clone();
@@ -132,30 +149,23 @@ impl CullDialog {
                     ui.heading("Cull images");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::close_button(ui).clicked() {
-                            close = true;
+                            outcome.closed = true;
                         }
                     });
                 });
                 ui.separator();
 
                 if self.summary {
-                    action = self.show_summary(ctx, ui, thumbs);
+                    self.show_summary(ctx, ui, thumbs, &mut outcome);
                 } else {
                     let was_summary = self.summary;
-                    action = self.show_review(ctx, ui, thumbs);
+                    self.show_review(ctx, ui, thumbs, &mut outcome);
                     if self.summary && !was_summary {
                         ctx.request_repaint();
                     }
                 }
-                if action == CullDialogAction::Close {
-                    close = true;
-                }
             });
-        if close {
-            CullDialogAction::Close
-        } else {
-            action
-        }
+        outcome
     }
 
     fn current_path(&self) -> Option<&PathBuf> {
@@ -201,8 +211,10 @@ impl CullDialog {
 
     fn set_current_flag(&mut self, flag: CullFlag) -> Option<(PathBuf, CullFlag)> {
         let path = self.current_path()?.clone();
+        if self.pending_deletes.contains(&path) {
+            return None;
+        }
         self.flags.insert(path.clone(), flag);
-        persist_flag(&path, flag);
         if flag != CullFlag::None {
             if self.index + 1 >= self.files.len() {
                 self.summary = true;
@@ -278,16 +290,16 @@ impl CullDialog {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
-    ) -> CullDialogAction {
-        let mut action = CullDialogAction::Open;
+        outcome: &mut CullDialogOutcome,
+    ) {
         if self.files.is_empty() {
             ui.label("No images to review.");
             if !ctx.egui_wants_keyboard_input()
                 && ctx.input(|input| input.key_pressed(egui::Key::Escape))
             {
-                return CullDialogAction::Close;
+                outcome.closed = true;
             }
-            return action;
+            return;
         }
         let title = self
             .current_path()
@@ -313,7 +325,7 @@ impl CullDialog {
             });
         });
 
-        self.handle_review_keys(ctx, &mut action);
+        self.handle_review_keys(ctx, outcome);
 
         // `ui.horizontal` only offers one line of height, so the image area
         // gets an explicit size derived from the space left in the dialog.
@@ -333,24 +345,23 @@ impl CullDialog {
                 self.navigate(1);
             }
             if let Some((path, flag)) = image_action.flag {
-                action = CullDialogAction::Flagged(path, flag);
+                outcome.flagged.push((path, flag));
             }
         });
 
         ui.separator();
-        self.show_flags(ui, &mut action);
+        self.show_flags(ui, outcome);
         ui.separator();
         self.show_filmstrip(ui, thumbs);
-        action
     }
 
-    fn handle_review_keys(&mut self, ctx: &egui::Context, action: &mut CullDialogAction) {
+    fn handle_review_keys(&mut self, ctx: &egui::Context, outcome: &mut CullDialogOutcome) {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
         ctx.input(|input| {
             if input.key_pressed(egui::Key::Escape) {
-                *action = CullDialogAction::Close;
+                outcome.closed = true;
             }
             if input.key_pressed(egui::Key::ArrowLeft) {
                 self.navigate(-1);
@@ -366,7 +377,7 @@ impl CullDialog {
             ] {
                 if input.key_pressed(key) {
                     if let Some((path, flag)) = self.set_current_flag(flag) {
-                        *action = CullDialogAction::Flagged(path, flag);
+                        outcome.flagged.push((path, flag));
                     }
                 }
             }
@@ -457,7 +468,7 @@ impl CullDialog {
         result
     }
 
-    fn show_flags(&mut self, ui: &mut egui::Ui, action: &mut CullDialogAction) {
+    fn show_flags(&mut self, ui: &mut egui::Ui, outcome: &mut CullDialogOutcome) {
         ui.horizontal(|ui| {
             ui.label("Flag:");
             for (label, flag) in [
@@ -477,7 +488,7 @@ impl CullDialog {
                 };
                 if ui.selectable_label(selected, text).clicked() {
                     if let Some((path, flag)) = self.set_current_flag(flag) {
-                        *action = CullDialogAction::Flagged(path, flag);
+                        outcome.flagged.push((path, flag));
                     }
                 }
             }
@@ -580,8 +591,20 @@ impl CullDialog {
     }
 
     fn toggle_selected(&mut self, path: &Path) {
+        if self.pending_deletes.contains(path) {
+            return;
+        }
         if !self.selected.remove(path) {
             self.selected.insert(path.to_path_buf());
+        }
+    }
+
+    fn queue_deletes(&mut self, targets: Vec<PathBuf>, outcome: &mut CullDialogOutcome) {
+        for path in targets {
+            if self.pending_deletes.insert(path.clone()) {
+                self.selected.remove(&path);
+                outcome.trash_requested.push(path);
+            }
         }
     }
 
@@ -589,17 +612,27 @@ impl CullDialog {
         if deleted.is_empty() {
             return;
         }
+        let current_before = self.files.get(self.index).cloned();
         let deleted_set: HashSet<&Path> = deleted.iter().map(PathBuf::as_path).collect();
         self.files
             .retain(|file| !deleted_set.contains(file.as_path()));
         for path in deleted {
             self.flags.remove(path);
             self.selected.remove(path);
+            self.pending_deletes.remove(path);
         }
-        if self.index >= self.files.len() {
-            self.index = self.files.len().saturating_sub(1);
+        if let Some(previous) = current_before {
+            if let Some(pos) = self.files.iter().position(|file| file == &previous) {
+                self.index = pos;
+            } else if self.index >= self.files.len() {
+                self.index = self.files.len().saturating_sub(1);
+            }
+        } else {
+            self.index = 0;
         }
-        self.reset_view();
+        if self.current_path() != self.preview_path.as_ref() {
+            self.reset_view();
+        }
     }
 
     fn show_summary(
@@ -607,12 +640,12 @@ impl CullDialog {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
-    ) -> CullDialogAction {
-        let mut action = CullDialogAction::Open;
+        outcome: &mut CullDialogOutcome,
+    ) {
         if !ctx.egui_wants_keyboard_input()
             && ctx.input(|input| input.key_pressed(egui::Key::Escape))
         {
-            action = CullDialogAction::Close;
+            outcome.closed = true;
         }
         let mut delete_targets: Vec<PathBuf> = Vec::new();
         ui.horizontal(|ui| {
@@ -620,8 +653,23 @@ impl CullDialog {
                 self.summary = false;
                 ctx.request_repaint();
             }
+            if !self.pending_deletes.is_empty() {
+                ui.add_space(12.0);
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Moving {} to trash…",
+                        self.pending_deletes.len()
+                    ))
+                    .weak(),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let selected_count = self.selected.len();
+                let selected_count = self
+                    .selected
+                    .iter()
+                    .filter(|path| !self.pending_deletes.contains(*path))
+                    .count();
                 let label = if selected_count > 0 {
                     format!("Delete selected ({selected_count})")
                 } else {
@@ -634,7 +682,10 @@ impl CullDialog {
                     delete_targets.extend(
                         self.files
                             .iter()
-                            .filter(|path| self.selected.contains(*path))
+                            .filter(|path| {
+                                self.selected.contains(*path)
+                                    && !self.pending_deletes.contains(*path)
+                            })
                             .cloned(),
                     );
                 }
@@ -673,6 +724,11 @@ impl CullDialog {
                         })
                         .cloned()
                         .collect();
+                    let deletable_in_group: Vec<PathBuf> = paths
+                        .iter()
+                        .filter(|path| !self.pending_deletes.contains(*path))
+                        .cloned()
+                        .collect();
                     let header = match flag {
                         CullFlag::Red => format!("Red ({})", paths.len()),
                         CullFlag::Yellow => format!("Yellow ({})", paths.len()),
@@ -696,12 +752,12 @@ impl CullDialog {
                                     |ui| {
                                         if ui
                                             .add_enabled(
-                                                !paths.is_empty(),
+                                                !deletable_in_group.is_empty(),
                                                 egui::Button::new("Delete all"),
                                             )
                                             .clicked()
                                         {
-                                            delete_targets.extend(paths.iter().cloned());
+                                            delete_targets.extend(deletable_in_group.iter().cloned());
                                         }
                                     },
                                 );
@@ -730,22 +786,32 @@ impl CullDialog {
                                                 egui::vec2(SUMMARY_THUMB_EDGE, card_height),
                                                 egui::Layout::top_down(egui::Align::Center),
                                                 |ui| {
+                                                    let is_deleting =
+                                                        self.pending_deletes.contains(path);
+                                                    let sense = if is_deleting {
+                                                        egui::Sense::hover()
+                                                    } else {
+                                                        egui::Sense::click_and_drag()
+                                                    };
                                                     let (rect, response) = ui.allocate_exact_size(
                                                         egui::vec2(
                                                             SUMMARY_THUMB_EDGE,
                                                             SUMMARY_THUMB_EDGE,
                                                         ),
-                                                        egui::Sense::click_and_drag(),
+                                                        sense,
                                                     );
-                                                    let response = if active_drag.is_none() {
+                                                    let response = if is_deleting {
+                                                        response.on_hover_text("Moving to trash…")
+                                                    } else if active_drag.is_none() {
                                                         response.on_hover_cursor(
                                                             egui::CursorIcon::PointingHand,
                                                         )
                                                     } else {
                                                         response
                                                     };
-                                                    let alpha = if active_drag.as_deref()
-                                                        == Some(path.as_path())
+                                                    let alpha = if is_deleting
+                                                        || active_drag.as_deref()
+                                                            == Some(path.as_path())
                                                     {
                                                         0.35
                                                     } else {
@@ -759,7 +825,8 @@ impl CullDialog {
                                                         weak_text,
                                                         alpha,
                                                     );
-                                                    let is_selected = self.selected.contains(path);
+                                                    let is_selected =
+                                                        !is_deleting && self.selected.contains(path);
                                                     if is_selected {
                                                         ui.painter().rect_stroke(
                                                             rect,
@@ -767,7 +834,8 @@ impl CullDialog {
                                                             selection_stroke,
                                                             egui::StrokeKind::Middle,
                                                         );
-                                                    } else if response.hovered()
+                                                    } else if !is_deleting
+                                                        && response.hovered()
                                                         && active_drag.is_none()
                                                     {
                                                         ui.painter().rect_stroke(
@@ -778,43 +846,46 @@ impl CullDialog {
                                                         );
                                                     }
 
-                                                    let trash_rect = egui::Rect::from_min_size(
-                                                        egui::pos2(
-                                                            rect.right()
-                                                                - TRASH_BUTTON_SIZE
-                                                                - TRASH_BUTTON_INSET,
-                                                            rect.top() + TRASH_BUTTON_INSET,
-                                                        ),
-                                                        egui::vec2(
-                                                            TRASH_BUTTON_SIZE,
-                                                            TRASH_BUTTON_SIZE,
-                                                        ),
-                                                    );
-                                                    let trash_response =
-                                                        icons::trash_overlay_button(
-                                                            ui,
-                                                            trash_rect,
-                                                            ui.make_persistent_id((
-                                                                "cull-summary-trash",
-                                                                path,
-                                                            )),
-                                                            "Move to trash",
+                                                    if !is_deleting {
+                                                        let trash_rect = egui::Rect::from_min_size(
+                                                            egui::pos2(
+                                                                rect.right()
+                                                                    - TRASH_BUTTON_SIZE
+                                                                    - TRASH_BUTTON_INSET,
+                                                                rect.top() + TRASH_BUTTON_INSET,
+                                                            ),
+                                                            egui::vec2(
+                                                                TRASH_BUTTON_SIZE,
+                                                                TRASH_BUTTON_SIZE,
+                                                            ),
                                                         );
-
-                                                    if trash_response.clicked() {
-                                                        delete_targets.push(path.clone());
-                                                    } else if !trash_response.hovered() {
-                                                        if response.drag_started() {
-                                                            egui::DragAndDrop::set_payload(
-                                                                ctx,
-                                                                path.clone(),
+                                                        let trash_response =
+                                                            icons::trash_overlay_button(
+                                                                ui,
+                                                                trash_rect,
+                                                                ui.make_persistent_id((
+                                                                    "cull-summary-trash",
+                                                                    path,
+                                                                )),
+                                                                "Move to trash",
                                                             );
-                                                        }
-                                                        if response.clicked() {
-                                                            toggle_targets.push(path.clone());
-                                                        }
-                                                        if response.double_clicked() {
-                                                            open_review_target = Some(path.clone());
+
+                                                        if trash_response.clicked() {
+                                                            delete_targets.push(path.clone());
+                                                        } else if !trash_response.hovered() {
+                                                            if response.drag_started() {
+                                                                egui::DragAndDrop::set_payload(
+                                                                    ctx,
+                                                                    path.clone(),
+                                                                );
+                                                            }
+                                                            if response.clicked() {
+                                                                toggle_targets.push(path.clone());
+                                                            }
+                                                            if response.double_clicked() {
+                                                                open_review_target =
+                                                                    Some(path.clone());
+                                                            }
                                                         }
                                                     }
 
@@ -915,66 +986,28 @@ impl CullDialog {
             egui::DragAndDrop::clear_payload(ctx);
         }
         if let Some((path, flag)) = drop_target {
-            self.flags.insert(path.clone(), flag);
-            persist_flag(&path, flag);
             egui::DragAndDrop::clear_payload(ctx);
-            action = CullDialogAction::Flagged(path, flag);
+            if !self.pending_deletes.contains(&path) {
+                self.flags.insert(path.clone(), flag);
+                outcome.flagged.push((path, flag));
+            }
         }
         if !delete_targets.is_empty() {
-            let mut deleted = Vec::new();
-            let mut errors = Vec::new();
-            let mut seen = HashSet::new();
-            for path in delete_targets {
-                if !seen.insert(path.clone()) {
-                    continue;
-                }
-                match delete_image_with_sidecar(&path, trash_path) {
-                    Ok(()) => deleted.push(path),
-                    Err(error) => errors.push(error),
-                }
-            }
-            for error in &errors {
-                eprintln!("[lowlab] cull delete failed: {error}");
-            }
-            if !deleted.is_empty() {
-                self.apply_deleted_paths(&deleted);
-                action = CullDialogAction::Deleted(deleted);
-            } else if let Some(error) = errors.into_iter().next() {
-                action = CullDialogAction::DeleteFailed(error);
-            }
+            self.queue_deletes(delete_targets, outcome);
         }
-        action
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum CullDialogAction {
-    Open,
-    Flagged(PathBuf, CullFlag),
-    Deleted(Vec<PathBuf>),
-    DeleteFailed(String),
-    Close,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CullDialogOutcome {
+    pub closed: bool,
+    pub flagged: Vec<(PathBuf, CullFlag)>,
+    pub trash_requested: Vec<PathBuf>,
 }
 
 #[derive(Default)]
 struct ImageAction {
     flag: Option<(PathBuf, CullFlag)>,
-}
-
-fn trash_path(path: &Path) -> Result<(), String> {
-    trash::delete(path).map_err(|error| error.to_string())
-}
-
-fn delete_image_with_sidecar<F>(path: &Path, mut delete_file: F) -> Result<(), String>
-where
-    F: FnMut(&Path) -> Result<(), String>,
-{
-    delete_file(path)?;
-    let sidecar = sidecar::sidecar_path(path);
-    if std::fs::symlink_metadata(&sidecar).is_ok() {
-        delete_file(&sidecar)?;
-    }
-    Ok(())
 }
 
 fn paint_thumbnail(
@@ -1017,18 +1050,6 @@ fn flag_color(flag: CullFlag) -> egui::Color32 {
         CullFlag::Yellow => egui::Color32::from_rgb(220, 180, 40),
         CullFlag::Green => egui::Color32::from_rgb(70, 170, 80),
         CullFlag::None => egui::Color32::GRAY,
-    }
-}
-
-fn persist_flag(path: &Path, flag: CullFlag) {
-    let (mut sidecar, _) =
-        sidecar::read_for_image(path).unwrap_or((sidecar::ImageSidecar::new(), false));
-    sidecar.set_cull_flag(flag);
-    if let Err(error) = sidecar::write_sidecar(&sidecar::sidecar_path(path), &sidecar) {
-        eprintln!(
-            "[lowlab] cull flag not saved for {}: {error}",
-            path.display()
-        );
     }
 }
 
@@ -1082,21 +1103,16 @@ fn load_cull_preview(path: &Path) -> Option<PreviewImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn setting_a_flag_advances_but_clearing_stays_on_the_image() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let folder = std::env::temp_dir().join(format!("lowlab-cull-advance-{suffix}"));
-        if let Err(error) = std::fs::create_dir_all(&folder) {
-            panic!("test setup failed: {error}");
-        }
-        let first = folder.join("first.jpg");
-        let second = folder.join("second.jpg");
-        let mut dialog = CullDialog::new(vec![first.clone(), second.clone()], HashMap::new());
+        let first = PathBuf::from("first.jpg");
+        let second = PathBuf::from("second.jpg");
+        let mut dialog = CullDialog::new(
+            vec![first.clone(), second.clone()],
+            HashMap::new(),
+            HashSet::new(),
+        );
 
         assert_eq!(
             dialog.set_current_flag(CullFlag::Red),
@@ -1110,26 +1126,17 @@ mod tests {
         );
         assert!(!dialog.summary);
         assert_eq!(dialog.current_path(), Some(&second));
-
-        drop(dialog);
-        if let Err(error) = std::fs::remove_dir_all(&folder) {
-            panic!("test cleanup failed: {error}");
-        }
     }
 
     #[test]
     fn rating_last_image_switches_to_summary() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let folder = std::env::temp_dir().join(format!("lowlab-cull-last-{suffix}"));
-        if let Err(error) = std::fs::create_dir_all(&folder) {
-            panic!("test setup failed: {error}");
-        }
-        let first = folder.join("first.jpg");
-        let second = folder.join("second.jpg");
-        let mut dialog = CullDialog::new(vec![first.clone(), second.clone()], HashMap::new());
+        let first = PathBuf::from("first.jpg");
+        let second = PathBuf::from("second.jpg");
+        let mut dialog = CullDialog::new(
+            vec![first.clone(), second.clone()],
+            HashMap::new(),
+            HashSet::new(),
+        );
 
         assert_eq!(
             dialog.set_current_flag(CullFlag::Green),
@@ -1144,18 +1151,12 @@ mod tests {
         );
         assert!(dialog.summary);
 
-        let mut single = CullDialog::new(vec![first.clone()], HashMap::new());
+        let mut single = CullDialog::new(vec![first.clone()], HashMap::new(), HashSet::new());
         assert_eq!(
             single.set_current_flag(CullFlag::Red),
             Some((first, CullFlag::Red))
         );
         assert!(single.summary);
-
-        drop(dialog);
-        drop(single);
-        if let Err(error) = std::fs::remove_dir_all(&folder) {
-            panic!("test cleanup failed: {error}");
-        }
     }
 
     #[test]
@@ -1166,6 +1167,7 @@ mod tests {
         let mut dialog = CullDialog::new(
             vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")],
             HashMap::new(),
+            HashSet::new(),
         );
 
         let window_id = egui::Id::new(CULL_WINDOW_ID);
@@ -1214,64 +1216,13 @@ mod tests {
         let resized_rect = run_and_measure(&mut dialog, resized);
         assert_ninety_percent(resized_rect, resized, "resized summary");
 
-        let mut empty = CullDialog::new(Vec::new(), HashMap::new());
+        let mut empty = CullDialog::new(Vec::new(), HashMap::new(), HashSet::new());
         let empty_rect = run_and_measure(&mut empty, viewport);
         assert_ninety_percent(empty_rect, viewport, "empty");
     }
 
     #[test]
-    fn delete_image_with_sidecar_deletes_paired_sidecar_when_present() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let folder = std::env::temp_dir().join(format!("lowlab-cull-sidecar-del-{suffix}"));
-        if let Err(error) = std::fs::create_dir_all(&folder) {
-            panic!("test setup failed: {error}");
-        }
-        let with_sidecar = folder.join("shot_a.nef");
-        let sidecar_file = sidecar::sidecar_path(&with_sidecar);
-        let without_sidecar = folder.join("shot_b.nef");
-        std::fs::write(&with_sidecar, b"raw").unwrap();
-        std::fs::write(&sidecar_file, b"schema_version = 1\n").unwrap();
-        std::fs::write(&without_sidecar, b"raw").unwrap();
-
-        let mut deleted = Vec::new();
-        assert_eq!(
-            delete_image_with_sidecar(&with_sidecar, |path| {
-                deleted.push(path.to_path_buf());
-                Ok(())
-            }),
-            Ok(())
-        );
-        assert_eq!(deleted, vec![with_sidecar.clone(), sidecar_file.clone()]);
-
-        deleted.clear();
-        assert_eq!(
-            delete_image_with_sidecar(&without_sidecar, |path| {
-                deleted.push(path.to_path_buf());
-                Ok(())
-            }),
-            Ok(())
-        );
-        assert_eq!(deleted, vec![without_sidecar]);
-
-        // If deleting the image fails, the sidecar must not be touched.
-        deleted.clear();
-        let failed = delete_image_with_sidecar(&with_sidecar, |path| {
-            deleted.push(path.to_path_buf());
-            Err("permission denied".to_string())
-        });
-        assert!(failed.is_err());
-        assert_eq!(deleted, vec![with_sidecar]);
-
-        if let Err(error) = std::fs::remove_dir_all(&folder) {
-            panic!("test cleanup failed: {error}");
-        }
-    }
-
-    #[test]
-    fn toggle_selection_and_batch_delete_cleans_up_state() {
+    fn queue_deletes_deduplicates_and_handles_ok_and_error_results() {
         let a = PathBuf::from("a.jpg");
         let b = PathBuf::from("b.jpg");
         let c = PathBuf::from("c.jpg");
@@ -1280,7 +1231,11 @@ mod tests {
         flags.insert(b.clone(), CullFlag::Red);
         flags.insert(c.clone(), CullFlag::Green);
 
-        let mut dialog = CullDialog::new(vec![a.clone(), b.clone(), c.clone()], flags);
+        let mut dialog = CullDialog::new(
+            vec![a.clone(), b.clone(), c.clone()],
+            flags,
+            HashSet::new(),
+        );
         dialog.index = 2;
 
         dialog.toggle_selected(&a);
@@ -1288,16 +1243,34 @@ mod tests {
         assert!(dialog.selected.contains(&a));
         assert!(dialog.selected.contains(&b));
 
-        dialog.toggle_selected(&a);
-        assert!(!dialog.selected.contains(&a));
-        assert!(dialog.selected.contains(&b));
+        // Queueing b twice and c once only dispatches each unique path once
+        // and clears b from selection while leaving a selected.
+        let mut outcome = CullDialogOutcome::default();
+        dialog.queue_deletes(vec![b.clone(), b.clone(), c.clone()], &mut outcome);
+        assert_eq!(outcome.trash_requested, vec![b.clone(), c.clone()]);
+        assert!(dialog.pending_deletes.contains(&b));
+        assert!(dialog.pending_deletes.contains(&c));
+        assert!(!dialog.selected.contains(&b));
+        assert!(dialog.selected.contains(&a));
 
-        dialog.apply_deleted_paths(&[b.clone(), c.clone()]);
-        assert_eq!(dialog.files, vec![a.clone()]);
-        assert!(dialog.selected.is_empty());
+        // Trying to queue b again while still pending is a no-op.
+        let mut second = CullDialogOutcome::default();
+        dialog.queue_deletes(vec![b.clone()], &mut second);
+        assert!(second.trash_requested.is_empty());
+
+        // Successful trash removes b from files/flags/pending_deletes.
+        dialog.on_trash_result(&b, &Ok(()));
+        assert!(!dialog.pending_deletes.contains(&b));
+        assert_eq!(dialog.files, vec![a.clone(), c.clone()]);
         assert!(!dialog.flags.contains_key(&b));
-        assert!(!dialog.flags.contains_key(&c));
+        assert_eq!(dialog.index, 1);
+
+        // Failed trash leaves c in files/flags and clears pending_deletes so it
+        // becomes interactive again.
+        dialog.on_trash_result(&c, &Err("permission denied".to_string()));
+        assert!(!dialog.pending_deletes.contains(&c));
+        assert_eq!(dialog.files, vec![a.clone(), c.clone()]);
+        assert_eq!(dialog.flags.get(&c), Some(&CullFlag::Green));
         assert_eq!(dialog.flags.get(&a), Some(&CullFlag::Red));
-        assert_eq!(dialog.index, 0);
     }
 }

@@ -2,7 +2,7 @@
 //! thumbnail generation are handled by the background thumbnail worker.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
@@ -11,7 +11,7 @@ use crate::core::loader::ImageMetadata;
 use crate::core::settings::LibrarySort;
 use crate::core::sidecar::CullFlag;
 use crate::core::thumb_worker::{ListingOptions, ThumbResponse, ThumbWorker};
-use crate::ui::cull_dialog::CullDialog;
+use crate::ui::cull_dialog::{CullDialog, CullDialogOutcome};
 use crate::ui::icons;
 
 const MIN_CELL_EDGE: f32 = 148.0;
@@ -60,6 +60,7 @@ pub struct LibraryState {
     sidecar_errors: HashMap<PathBuf, String>,
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     cull_dialog: Option<CullDialog>,
+    pending_deletes: HashSet<PathBuf>,
     visible_files: Vec<PathBuf>,
     files_dirty: bool,
     camera_choices: BTreeSet<String>,
@@ -100,6 +101,7 @@ impl LibraryState {
             sidecar_errors: HashMap::new(),
             thumbs: HashMap::new(),
             cull_dialog: None,
+            pending_deletes: HashSet::new(),
             visible_files: Vec::new(),
             files_dirty: false,
             camera_choices: BTreeSet::new(),
@@ -536,53 +538,56 @@ impl LibraryState {
         for path in &self.visible_files {
             flags.insert(path.clone(), self.cull_flag(path));
         }
-        self.cull_dialog = Some(CullDialog::new(self.visible_files.clone(), flags));
+        self.cull_dialog = Some(CullDialog::new(
+            self.visible_files.clone(),
+            flags,
+            self.pending_deletes.clone(),
+        ));
     }
 
-    pub fn show_cull_dialog(&mut self, ctx: &egui::Context) -> Vec<PathBuf> {
-        let mut finished = false;
-        let mut flagged: Vec<(PathBuf, CullFlag)> = Vec::new();
-        let mut deleted: Vec<PathBuf> = Vec::new();
-        let mut delete_error: Option<String> = None;
-        if let Some(dialog) = self.cull_dialog.as_mut() {
-            match dialog.show(ctx, &self.thumbs) {
-                crate::ui::cull_dialog::CullDialogAction::Open => {}
-                crate::ui::cull_dialog::CullDialogAction::Flagged(path, flag) => {
-                    flagged.push((path, flag));
-                }
-                crate::ui::cull_dialog::CullDialogAction::Deleted(paths) => {
-                    deleted.extend(paths);
-                }
-                crate::ui::cull_dialog::CullDialogAction::DeleteFailed(error) => {
-                    delete_error = Some(error);
-                }
-                crate::ui::cull_dialog::CullDialogAction::Close => finished = true,
-            }
+    pub fn cull_flag_override(&self, path: &Path) -> Option<CullFlag> {
+        self.sidecar_cull_overrides.get(path).copied()
+    }
+
+    pub fn has_pending_deletes(&self) -> bool {
+        !self.pending_deletes.is_empty()
+    }
+
+    pub fn show_cull_dialog(&mut self, ctx: &egui::Context) -> CullDialogOutcome {
+        let Some(dialog) = self.cull_dialog.as_mut() else {
+            return CullDialogOutcome::default();
+        };
+        let mut outcome = dialog.show(ctx, &self.thumbs);
+        for (path, flag) in &outcome.flagged {
+            self.sidecar_cull_overrides.insert(path.clone(), *flag);
         }
-        for (path, flag) in flagged {
-            self.sidecar_cull_overrides.insert(path, flag);
-        }
-        for path in &deleted {
-            self.files.retain(|file| file != path);
-            self.visible_files.retain(|file| file != path);
-            self.thumbs.remove(path);
-            self.metadata.remove(path);
-            self.sidecar_rating_overrides.remove(path);
-            self.sidecar_cull_overrides.remove(path);
-            self.sidecar_errors.remove(path);
-        }
-        if !deleted.is_empty() {
-            if let LibrarySource::RecentImports(requested) = &mut self.source {
-                requested.retain(|file| !deleted.contains(file));
-            }
-        }
-        if let Some(error) = delete_error {
-            eprintln!("[lowlab] cull delete failed: {error}");
-        }
-        if finished {
+        outcome
+            .trash_requested
+            .retain(|path| self.pending_deletes.insert(path.clone()));
+        if outcome.closed {
             self.cull_dialog = None;
         }
-        deleted
+        outcome
+    }
+
+    pub fn apply_trashed_file(&mut self, path: &Path, result: &Result<(), String>) {
+        self.pending_deletes.remove(path);
+        if let Some(dialog) = self.cull_dialog.as_mut() {
+            dialog.on_trash_result(path, result);
+        }
+        if result.is_err() {
+            return;
+        }
+        self.files.retain(|file| file != path);
+        self.visible_files.retain(|file| file != path);
+        self.thumbs.remove(path);
+        self.metadata.remove(path);
+        self.sidecar_rating_overrides.remove(path);
+        self.sidecar_cull_overrides.remove(path);
+        self.sidecar_errors.remove(path);
+        if let LibrarySource::RecentImports(requested) = &mut self.source {
+            requested.retain(|file| file != path);
+        }
     }
 
     fn filtered_sorted_files(&self) -> Vec<PathBuf> {

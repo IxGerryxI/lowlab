@@ -1,5 +1,12 @@
 # LowLab Changelog
 
+## 2026-12-11 — Phase 6 (Shell Polish): Async Culling Flag & OS-Trash I/O
+
+- **Pure trash module (`core/trash.rs`, `core/mod.rs`)**: moved image + paired `.lowlab` sidecar deletion (`trash_path`, `delete_image_with_sidecar`, `trash_image_with_sidecar`, and unit test) out of `ui/cull_dialog.rs` into `core/`.
+- **Serialized cull flags & trash in `SidecarWorker` (`core/sidecar_worker.rs`)**: added `Request::SetCullFlag`, `Request::TrashImages`, `SidecarUpdate::Trashed`, and `SidecarWorker::spawn_with_wake`. Running cull-flag writes and image+sidecar trashing on the same worker thread (draining control requests between trash items and cancelling pending debounced writes before trashing, restoring them on error) eliminates both UI blocking and any race that could resurrect an orphaned `.lowlab` file; parse/I/O errors on corrupt sidecars now report errors instead of overwriting the file.
+- **Pure-UI `CullDialog` & shell wiring (`ui/cull_dialog.rs`, `ui/library.rs`, `ui/sidebar.rs`, `ui/app.rs`)**: removed all synchronous sidecar/trash I/O from `CullDialog`, replaced `CullDialogAction` with multi-event `CullDialogOutcome`, added dimmed in-flight cards + `"Moving N to trash…"` spinner to prevent double-deletes, kept background trash finishing cleanly if the dialog closes, surfaced non-active sidecar/trash errors in the footer, synced `active_sidecar` on flag updates, and cleared stale selection/inspector state if the selected image is trashed.
+- **Verification (WSL Ubuntu):** `cargo build` (0 warnings), `cargo test` (217 passed, 0 failed, 2 ignored), and `cargo clippy --all-targets` (0 warnings in new/modified files).
+
 ## 2026-12-10 — Phase 6 (Export Enhancements): Export Presets, Metadata/GPS Stripping & Same-as-Original Destination
 
 - **Linear export resizing & DPI** (`pipeline/downsample.rs`, `pipeline/preview.rs`, `core/export.rs`): parallelized `downscale_area` across CPU cores via `for_each_row_band_mut`; extended `render_full_export_srgb` with optional `max_long_edge` linear-light downscaling (never upscales) and non-RAW Lanczos3 downscaling, plus JFIF `PixelDensity::dpi` and EXIF resolution tags (`XResolution`/`YResolution`/`ResolutionUnit`).

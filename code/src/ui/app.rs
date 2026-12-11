@@ -174,7 +174,10 @@ impl LowLabApp {
             preferences.show_only_images,
             preferences.library_sort,
         );
-        let sidecar_worker = match SidecarWorker::spawn() {
+        let sidecar_wake_ctx = ctx.clone();
+        let sidecar_worker = match SidecarWorker::spawn_with_wake(move || {
+            sidecar_wake_ctx.request_repaint();
+        }) {
             Ok(worker) => Some(worker),
             Err(error) => {
                 eprintln!("[lowlab] sidecar worker unavailable: {error}");
@@ -594,9 +597,9 @@ impl eframe::App for LowLabApp {
             // Pending decodes, live slider renders, and dialog-driven updates
             // need the loop to keep running.
             root_ui.ctx().request_repaint();
-        } else if self.export_job.is_some() {
-            // Export wakes the UI via callback on each update; a gentle
-            // fallback timer catches unexpected worker exits without busy-spin.
+        } else if self.export_job.is_some() || self.library.has_pending_deletes() {
+            // Background export & trash wake the UI via callback on each update;
+            // a gentle fallback timer catches unexpected worker exits without busy-spin.
             root_ui
                 .ctx()
                 .request_repaint_after(Duration::from_millis(250));
@@ -991,7 +994,10 @@ impl LowLabApp {
                         continue;
                     }
                     match result {
-                        Ok((sidecar, exists)) => {
+                        Ok((mut sidecar, exists)) => {
+                            if let Some(flag) = self.library.cull_flag_override(&image) {
+                                sidecar.set_cull_flag(flag);
+                            }
                             self.library
                                 .apply_sidecar_rating(&image, sidecar.metadata.rating_override);
                             let adjustments = sidecar
@@ -1018,26 +1024,67 @@ impl LowLabApp {
                     ctx.request_repaint();
                 }
                 SidecarUpdate::Saved { image, result } => {
-                    let Some(active) = self.active_sidecar.as_mut() else {
-                        continue;
-                    };
-                    if active.path != image {
-                        continue;
+                    let mut handled_active = false;
+                    if let Some(active) = self.active_sidecar.as_mut() {
+                        if active.path == image {
+                            handled_active = true;
+                            if let ActiveSidecarState::Ready {
+                                exists, save_error, ..
+                            } = &mut active.state
+                            {
+                                match &result {
+                                    Ok(()) => {
+                                        *exists = true;
+                                        *save_error = None;
+                                    }
+                                    Err(error) => {
+                                        *save_error = Some(error.clone());
+                                        self.footer_message =
+                                            Some(format!("Sidecar was not saved: {error}"));
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if let ActiveSidecarState::Ready {
-                        exists, save_error, ..
-                    } = &mut active.state
-                    {
-                        match result {
-                            Ok(()) => {
-                                *exists = true;
-                                *save_error = None;
+                    if !handled_active {
+                        if let Err(error) = result {
+                            eprintln!(
+                                "[lowlab] sidecar not saved for {}: {error}",
+                                image.display()
+                            );
+                            self.footer_message = Some(format!("Sidecar was not saved: {error}"));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                SidecarUpdate::Trashed { image, result } => {
+                    self.library.apply_trashed_file(&image, &result);
+                    match result {
+                        Ok(()) => {
+                            self.sidebar.clear_selected_file_if(&image);
+                            if self
+                                .file_info
+                                .as_ref()
+                                .is_some_and(|info| info.path == image)
+                            {
+                                self.file_info = None;
                             }
-                            Err(error) => {
-                                *save_error = Some(error.clone());
-                                self.footer_message =
-                                    Some(format!("Sidecar was not saved: {error}"));
+                            if self
+                                .active_sidecar
+                                .as_ref()
+                                .is_some_and(|active| active.path == image)
+                            {
+                                self.active_sidecar = None;
                             }
+                            self.remove_deleted_recent_imports(vec![image]);
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[lowlab] cull delete failed for {}: {error}",
+                                image.display()
+                            );
+                            self.footer_message =
+                                Some(format!("Could not move to trash: {error}"));
                         }
                     }
                     ctx.request_repaint();
@@ -1667,9 +1714,35 @@ impl LowLabApp {
             let action = self
                 .library
                 .show(ui, self.sidebar.selected_file().map(PathBuf::as_path));
-            let deleted = self.library.show_cull_dialog(ui.ctx());
-            if !deleted.is_empty() {
-                self.remove_deleted_recent_imports(deleted);
+            let cull = self.library.show_cull_dialog(ui.ctx());
+            for (path, flag) in cull.flagged {
+                if let Some(active) = self
+                    .active_sidecar
+                    .as_mut()
+                    .filter(|active| active.path == path)
+                {
+                    if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                        sidecar.set_cull_flag(flag);
+                    }
+                }
+                if let Some(worker) = self.sidecar_worker.as_ref() {
+                    worker.set_cull_flag(path, flag);
+                } else {
+                    self.footer_message =
+                        Some("Cull flag was not saved: sidecar worker unavailable".to_string());
+                }
+            }
+            if !cull.trash_requested.is_empty() {
+                if let Some(worker) = self.sidecar_worker.as_ref() {
+                    worker.trash_images(cull.trash_requested);
+                    ui.ctx().request_repaint();
+                } else {
+                    let error = "Sidecar worker unavailable".to_string();
+                    for path in cull.trash_requested {
+                        self.library.apply_trashed_file(&path, &Err(error.clone()));
+                    }
+                    self.footer_message = Some(format!("Could not move to trash: {error}"));
+                }
             }
             return action;
         }

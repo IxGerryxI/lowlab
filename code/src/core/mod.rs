@@ -17,6 +17,7 @@ pub mod settings;
 pub mod sidecar;
 pub mod sidecar_worker;
 pub mod thumb_worker;
+pub mod trash;
 mod worker;
 
 pub use app_state::{AppState, LoadStatus, PollOutcome};

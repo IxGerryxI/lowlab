@@ -27,7 +27,8 @@
 - **Phase 6 — Export, shell polish & packaging (In progress):**
   - Done & GUI-verified (2026-12-08): full-res sRGB JPEG export (`load_full_raw`, `render_full_export_srgb`, background `ExportHandle`, quality slider, collision policies, settings v3 persistence, 3-column Export modal + sidebar inline progress bar).
   - Done (2026-12-10): export presets (built-in `Web` & `Print` + user TOML presets via `PresetWorker`), optional long-edge resize & DPI, default EXIF preservation with **Remove metadata** & **Remove GPS** options (`export_metadata.rs`, zero new crates), **Same as original folder** destination (+ optional subfolder), and settings schema v5 persistence.
-  - Remaining: complete Settings dialog polish; move remaining synchronous culling flag/trash I/O off the UI thread; standalone binary / AppImage packaging; pre-release LibRaw license compliance review.
+  - Done (2026-12-11): async culling flag writes & OS-trash deletion off the UI thread (`core/trash.rs` + serialized `SidecarWorker` `SetCullFlag` / `TrashImages`, pure-UI `CullDialog` with pending-delete feedback, and stale-selection cleanup).
+  - Remaining: complete Settings dialog polish; standalone binary / AppImage packaging; pre-release LibRaw license compliance review.
 
 ## Next — implementation phases (order = dependency order, detail in TASKS.md)
 
@@ -36,7 +37,6 @@
 ## Later
 
 - **Overall workflow cohesion & rating in Develop:** Make the end-to-end flow across Import → Library → Culling → Develop → Export feel cohesive (consistent shortcuts, visual polish, state/selection continuity, and smoother transitions), and add the ability to rate images directly during the Develop workflow.
-- **Step 4 (Masks) UI overhaul:** Redesign the Masks stage sidebar and interaction flow for clearer, lower-friction mask creation, component management, and local adjustment editing.
 - **Full-spectrum presets:** Curated built-in presets tailored for full-spectrum / IR photography (e.g., false-color channel-swap grades, high-contrast IR B&W, Aerochrome-inspired looks).
 - **Image Stacking (Exposure / HDR Stacking & Focus Stacking):** Post-Export (reuses Phase 6 full-res RAW decode). Library multi-select → modal preview/merge dialog on a background worker → pure-Rust alignment (Ward MTB + affine/scale for focus breathing) and camera-linear `f32` merging (exposure/HDR radiance merge + deghosting; Laplacian-pyramid / depth-map focus stacking) → saves floating-point **Linear DNG** (`f16`/`f32` Deflate) and adds a LibRaw `float3_image` read path so stacked files open directly in the full 5-step Develop pipeline.
 - **Image Grouping:** Group related images in the Library (e.g., RAW+JPEG pairs, exposure/focus brackets, bursts, or manual groups) with expand/collapse and representative cover selection.

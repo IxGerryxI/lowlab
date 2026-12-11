@@ -1862,6 +1862,14 @@ impl ImageSidecar {
         self.edits.iter_mut().find(|edit| edit.id == active_id)
     }
 
+    /// True when the active virtual edit contains any non-neutral develop
+    /// adjustments (technical, normalization, color grading, masks, effects,
+    /// or an applied preset). Ratings and cull flags alone do not count.
+    pub fn has_edits(&self) -> bool {
+        self.active_edit()
+            .is_some_and(|edit| !edit.adjustments.is_neutral())
+    }
+
     pub fn select_edit(&mut self, id: Uuid) -> Result<(), SidecarError> {
         if !self.edits.iter().any(|edit| edit.id == id) {
             return Err(SidecarError::Invalid("edit ID does not exist".to_string()));
@@ -2820,5 +2828,32 @@ mod tests {
         let comp_inv = comp_orig.duplicate(true);
         assert_ne!(comp_inv.id, comp_orig.id);
         assert_eq!(comp_inv.invert, !comp_orig.invert);
+    }
+
+    #[test]
+    fn has_edits_ignores_ratings_and_cull_flags_and_detects_adjustments() {
+        let mut sidecar = ImageSidecar::new();
+        assert!(!sidecar.has_edits());
+
+        sidecar.set_rating_override(Some(5)).unwrap();
+        sidecar.set_cull_flag(CullFlag::Green);
+        assert!(
+            !sidecar.has_edits(),
+            "rating and cull flag metadata alone must not mark an image as edited"
+        );
+
+        sidecar.active_edit_mut().unwrap().adjustments.normalization.exposure_ev = 0.5;
+        assert!(sidecar.has_edits());
+
+        sidecar.active_edit_mut().unwrap().adjustments = AdjustmentState::default();
+        assert!(!sidecar.has_edits());
+
+        sidecar.active_edit_mut().unwrap().adjustments.preset = Some(AppliedPreset {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            color: ColorGradingState::default(),
+            effects: EffectsState::default(),
+        });
+        assert!(sidecar.has_edits());
     }
 }

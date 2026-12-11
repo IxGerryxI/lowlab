@@ -1,6 +1,11 @@
-//! Modal culling dialog: single-image review with red/yellow/green flags,
-//! a clickable filmstrip, wheel zoom, keyboard shortcuts, and a final
-//! grouped-by-flag screen with drag'n'drop re-flagging and trash delete.
+//! Embedded Cull workspace: single-image review with red/yellow/green flags,
+//! clickable filmstrip, wheel zoom, keyboard shortcuts, and a grouped-by-flag
+//! summary screen with drag-and-drop re-flagging, OS-trash deletion, and
+//! forward handoff to Develop.
+//!
+//! Pure UI + stage-local preview worker (`lowlab-cull-preview`). Dropping
+//! `CullWorkspace` on stage switch immediately stops the preview worker and
+//! releases the preview GPU texture (AGENTS.md memory rules).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -9,12 +14,12 @@ use std::thread;
 
 use eframe::egui;
 
-use crate::core::loader::{self};
+use crate::core::loader;
 use crate::core::pipeline_bridge::render_cull_preview;
 use crate::core::sidecar::CullFlag;
-use crate::ui::icons;
+use crate::ui::icons::{self, Chevron};
+use crate::ui::working_set_chip::{self, WorkingSetChipAction, WorkingSetSummary};
 
-const CULL_WINDOW_ID: &str = "lowlab-cull-dialog";
 const MIN_ZOOM: f32 = 1.0;
 const MAX_ZOOM: f32 = 8.0;
 const FILM_EDGE: f32 = 72.0;
@@ -23,6 +28,7 @@ const SUMMARY_LABEL_HEIGHT: f32 = 18.0;
 const SUMMARY_CARD_SPACING: f32 = 10.0;
 const SUMMARY_EMPTY_DROP_HEIGHT: f32 = 48.0;
 const SUMMARY_DRAG_PREVIEW_EDGE: f32 = 104.0;
+const SUMMARY_FOOTER_HEIGHT: f32 = 44.0;
 const TRASH_BUTTON_SIZE: f32 = 26.0;
 const TRASH_BUTTON_INSET: f32 = 4.0;
 /// Width of the chevron buttons flanking the image (see `icons::chevron_button`).
@@ -48,10 +54,24 @@ struct PreviewImage {
     size: [usize; 2],
 }
 
-pub struct CullDialog {
+/// Commands emitted by the embedded Cull workspace on a frame.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CullOutcome {
+    pub flagged: Vec<(PathBuf, CullFlag)>,
+    pub trash_requested: Vec<PathBuf>,
+    pub clear_filters: bool,
+    pub handoff_to_develop: bool,
+}
+
+pub struct CullWorkspace {
+    /// Session-frozen file list so flagging under `Flag: Unflagged` never
+    /// removes photos mid-review or mid-summary.
     files: Vec<PathBuf>,
     index: usize,
     flags: HashMap<PathBuf, CullFlag>,
+    /// Paths explicitly flagged by the user during this Cull pass so async
+    /// `ThumbWorker` metadata scans never overwrite fresh user decisions.
+    user_modified_flags: HashSet<PathBuf>,
     selected: HashSet<PathBuf>,
     pending_deletes: HashSet<PathBuf>,
     summary: bool,
@@ -66,17 +86,23 @@ pub struct CullDialog {
     last_filmstrip_index: Option<usize>,
 }
 
-impl CullDialog {
+impl CullWorkspace {
     pub fn new(
         files: Vec<PathBuf>,
         flags: HashMap<PathBuf, CullFlag>,
         pending_deletes: HashSet<PathBuf>,
+        ctx: egui::Context,
     ) -> Self {
         let (requests_tx, requests_rx) = mpsc::channel();
         let (results_tx, results_rx) = mpsc::channel();
+        let wake_ctx = ctx;
         thread::Builder::new()
             .name("lowlab-cull-preview".to_string())
-            .spawn(move || cull_preview_loop(requests_rx, results_tx))
+            .spawn(move || {
+                cull_preview_loop(requests_rx, results_tx, move || {
+                    wake_ctx.request_repaint();
+                });
+            })
             .ok();
         let file_set: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
         let pending_deletes = pending_deletes
@@ -87,6 +113,7 @@ impl CullDialog {
             files,
             index: 0,
             flags,
+            user_modified_flags: HashSet::new(),
             selected: HashSet::new(),
             pending_deletes,
             summary: false,
@@ -102,9 +129,74 @@ impl CullDialog {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_flag(&mut self, path: &Path, flag: CullFlag) {
-        self.flags.insert(path.to_path_buf(), flag);
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Focuses `path` inside the active Cull pass (exiting Summary to Review
+    /// when needed). Returns `false` when `path` is not part of this pass.
+    pub fn select_path(&mut self, path: &Path) -> bool {
+        let Some(pos) = self.files.iter().position(|file| file.as_path() == path) else {
+            return false;
+        };
+        self.summary = false;
+        self.go_to(pos);
+        true
+    }
+
+    pub fn has_pending_deletes(&self) -> bool {
+        !self.pending_deletes.is_empty()
+    }
+
+    pub fn is_loading_preview(&self) -> bool {
+        !self.summary
+            && self.current_path().is_some()
+            && self.preview_texture.is_none()
+            && !self.preview_failed
+    }
+
+    /// Populates initial flags discovered asynchronously by Library's
+    /// `ThumbWorker` without overwriting flags the user changed in this pass.
+    pub fn sync_scanned_flags(&mut self, lookup: impl Fn(&Path) -> Option<CullFlag>) {
+        for path in &self.files {
+            if self.user_modified_flags.contains(path) {
+                continue;
+            }
+            if let Some(flag) = lookup(path) {
+                self.flags.insert(path.clone(), flag);
+            }
+        }
+    }
+
+    /// Replaces the session file list when the user explicitly clicks
+    /// `[× Clear]` on the Working Set chip inside Cull, keeping the active
+    /// photo and `Review | Summary` mode intact.
+    pub fn replace_working_set(
+        &mut self,
+        files: Vec<PathBuf>,
+        flags: HashMap<PathBuf, CullFlag>,
+    ) {
+        let current_before = self.files.get(self.index).cloned();
+        let file_set: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+        self.selected.retain(|path| file_set.contains(path.as_path()));
+        self.pending_deletes
+            .retain(|path| file_set.contains(path.as_path()));
+        self.user_modified_flags
+            .retain(|path| file_set.contains(path.as_path()));
+        self.files = files;
+        self.flags = flags;
+        if let Some(previous) = current_before {
+            if let Some(pos) = self.files.iter().position(|file| file == &previous) {
+                self.index = pos;
+            } else {
+                self.index = self.index.min(self.files.len().saturating_sub(1));
+            }
+        } else {
+            self.index = 0;
+        }
+        if self.current_path() != self.preview_path.as_ref() {
+            self.reset_view();
+        }
     }
 
     pub fn on_trash_result(&mut self, path: &Path, result: &Result<(), String>) {
@@ -116,56 +208,111 @@ impl CullDialog {
 
     pub fn show(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
-    ) -> CullDialogOutcome {
-        self.drain_previews(ctx);
-        let mut outcome = CullDialogOutcome::default();
-        let mut request_path = None;
-        if let Some(path) = self.current_path() {
-            let path = path.clone();
-            if self.preview_path.as_deref() != Some(path.as_path()) {
-                request_path = Some(path);
+        working_set: &WorkingSetSummary,
+        modal_open: bool,
+    ) -> CullOutcome {
+        let ctx = ui.ctx().clone();
+        self.drain_previews(&ctx);
+        let mut outcome = CullOutcome::default();
+
+        if !self.summary {
+            let mut request_path = None;
+            if let Some(path) = self.current_path() {
+                let path = path.clone();
+                if self.preview_path.as_deref() != Some(path.as_path()) {
+                    request_path = Some(path);
+                }
+            }
+            if let Some(path) = request_path {
+                self.request_preview(path);
             }
         }
-        if let Some(path) = request_path {
-            self.request_preview(path);
+
+        self.show_top_bar(ui, working_set, &mut outcome);
+        ui.separator();
+
+        if self.summary {
+            self.show_summary(&ctx, ui, thumbs, modal_open, &mut outcome);
+        } else {
+            let was_summary = self.summary;
+            self.show_review(&ctx, ui, thumbs, modal_open, &mut outcome);
+            if self.summary && !was_summary {
+                ctx.request_repaint();
+            }
         }
+        outcome
+    }
 
-        let viewport = ctx.viewport_rect();
-        let dialog_rect = viewport.shrink2(viewport.size() * 0.05);
-        egui::Window::new("Cull images")
-            .id(egui::Id::new(CULL_WINDOW_ID))
-            .title_bar(false)
-            .collapsible(false)
-            .movable(false)
-            .fixed_rect(dialog_rect)
-            .show(ctx, |ui| {
-                let content_size = ui.available_size();
-                ui.set_min_size(content_size);
-                ui.set_max_size(content_size);
+    fn show_top_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        working_set: &WorkingSetSummary,
+        outcome: &mut CullOutcome,
+    ) {
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
+            if mode_toggle_button(ui, "Review", !self.summary, "Single-photo review") {
+                self.summary = false;
+            }
+            if mode_toggle_button(
+                ui,
+                "Summary",
+                self.summary,
+                "Grouped flag overview and trash review",
+            ) {
+                self.summary = true;
+            }
 
-                ui.horizontal(|ui| {
-                    ui.heading("Cull images");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::close_button(ui).clicked() {
-                            outcome.closed = true;
-                        }
-                    });
-                });
-                ui.separator();
+            ui.separator();
 
-                if self.summary {
-                    self.show_summary(ctx, ui, thumbs, &mut outcome);
+            if self.summary {
+                if !self.pending_deletes.is_empty() {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Moving {} to trash…",
+                            self.pending_deletes.len()
+                        ))
+                        .weak(),
+                    );
                 } else {
-                    let was_summary = self.summary;
-                    self.show_review(ctx, ui, thumbs, &mut outcome);
-                    if self.summary && !was_summary {
-                        ctx.request_repaint();
-                    }
+                    let surviving = self
+                        .files
+                        .iter()
+                        .filter(|path| !self.pending_deletes.contains(*path))
+                        .count();
+                    let noun = if surviving == 1 { "photo" } else { "photos" };
+                    ui.label(egui::RichText::new(format!("{surviving} {noun} in pass")).weak());
+                }
+            } else if let Some(path) = self.current_path() {
+                let title = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{title} ({}/{})",
+                        self.index + 1,
+                        self.files.len()
+                    ))
+                    .strong(),
+                );
+                if icons::zoom_reset_button(ui).clicked() {
+                    self.reset_zoom();
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if matches!(
+                    working_set_chip::show_chip(ui, working_set),
+                    Some(WorkingSetChipAction::ClearFilters)
+                ) {
+                    outcome.clear_filters = true;
                 }
             });
-        outcome
+        });
     }
 
     fn current_path(&self) -> Option<&PathBuf> {
@@ -215,6 +362,7 @@ impl CullDialog {
             return None;
         }
         self.flags.insert(path.clone(), flag);
+        self.user_modified_flags.insert(path.clone());
         if flag != CullFlag::None {
             if self.index + 1 >= self.files.len() {
                 self.summary = true;
@@ -290,54 +438,27 @@ impl CullDialog {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
-        outcome: &mut CullDialogOutcome,
+        modal_open: bool,
+        outcome: &mut CullOutcome,
     ) {
         if self.files.is_empty() {
-            ui.label("No images to review.");
-            if !ctx.egui_wants_keyboard_input()
-                && ctx.input(|input| input.key_pressed(egui::Key::Escape))
-            {
-                outcome.closed = true;
-            }
+            ui.label(egui::RichText::new("No images to review.").weak());
             return;
         }
-        let title = self
-            .current_path()
-            .and_then(|path| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.heading(format!(
-                "{} ({}/{})",
-                title,
-                self.index + 1,
-                self.files.len()
-            ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Finish review").clicked() {
-                    self.summary = true;
-                }
-                if icons::zoom_reset_button(ui).clicked() {
-                    self.reset_zoom();
-                }
-            });
-        });
 
-        self.handle_review_keys(ctx, outcome);
+        self.handle_review_keys(ctx, modal_open, outcome);
 
         // `ui.horizontal` only offers one line of height, so the image area
-        // gets an explicit size derived from the space left in the dialog.
+        // gets an explicit size derived from the space left in the panel.
         let spacing = ui.spacing().item_spacing;
         let image_size = egui::vec2(
             (ui.available_width() - 2.0 * (CHEVRON_WIDTH + spacing.x)).max(1.0),
             (ui.available_height() - REVIEW_CHROME_HEIGHT).max(MIN_IMAGE_HEIGHT),
         );
         ui.horizontal(|ui| {
-            let left = icons::chevron_button(ui, icons::Chevron::Left, "Previous image");
+            let left = icons::chevron_button(ui, Chevron::Left, "Previous image");
             let image_action = self.show_image(ui, image_size, thumbs);
-            let right = icons::chevron_button(ui, icons::Chevron::Right, "Next image");
+            let right = icons::chevron_button(ui, Chevron::Right, "Next image");
             if left.clicked() {
                 self.navigate(-1);
             }
@@ -355,18 +476,22 @@ impl CullDialog {
         self.show_filmstrip(ui, thumbs);
     }
 
-    fn handle_review_keys(&mut self, ctx: &egui::Context, outcome: &mut CullDialogOutcome) {
-        if ctx.egui_wants_keyboard_input() {
+    fn handle_review_keys(
+        &mut self,
+        ctx: &egui::Context,
+        modal_open: bool,
+        outcome: &mut CullOutcome,
+    ) {
+        if modal_open || ctx.egui_wants_keyboard_input() {
             return;
         }
         ctx.input(|input| {
-            if input.key_pressed(egui::Key::Escape) {
-                outcome.closed = true;
-            }
-            if input.key_pressed(egui::Key::ArrowLeft) {
+            // Never intercept Ctrl/Cmd/Alt shortcuts (e.g. Ctrl+0..5 stage rail).
+            // `Esc` is intentionally a no-op in Review mode.
+            if key_pressed_unmodified(input, egui::Key::ArrowLeft) {
                 self.navigate(-1);
             }
-            if input.key_pressed(egui::Key::ArrowRight) {
+            if key_pressed_unmodified(input, egui::Key::ArrowRight) {
                 self.navigate(1);
             }
             for (key, flag) in [
@@ -375,7 +500,7 @@ impl CullDialog {
                 (egui::Key::Num2, CullFlag::Yellow),
                 (egui::Key::Num3, CullFlag::Green),
             ] {
-                if input.key_pressed(key) {
+                if key_pressed_unmodified(input, key) {
                     if let Some((path, flag)) = self.set_current_flag(flag) {
                         outcome.flagged.push((path, flag));
                     }
@@ -468,7 +593,7 @@ impl CullDialog {
         result
     }
 
-    fn show_flags(&mut self, ui: &mut egui::Ui, outcome: &mut CullDialogOutcome) {
+    fn show_flags(&mut self, ui: &mut egui::Ui, outcome: &mut CullOutcome) {
         ui.horizontal(|ui| {
             ui.label("Flag:");
             for (label, flag) in [
@@ -599,7 +724,7 @@ impl CullDialog {
         }
     }
 
-    fn queue_deletes(&mut self, targets: Vec<PathBuf>, outcome: &mut CullDialogOutcome) {
+    fn queue_deletes(&mut self, targets: Vec<PathBuf>, outcome: &mut CullOutcome) {
         for path in targets {
             if self.pending_deletes.insert(path.clone()) {
                 self.selected.remove(&path);
@@ -618,6 +743,7 @@ impl CullDialog {
             .retain(|file| !deleted_set.contains(file.as_path()));
         for path in deleted {
             self.flags.remove(path);
+            self.user_modified_flags.remove(path);
             self.selected.remove(path);
             self.pending_deletes.remove(path);
         }
@@ -640,57 +766,75 @@ impl CullDialog {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
-        outcome: &mut CullDialogOutcome,
+        modal_open: bool,
+        outcome: &mut CullOutcome,
     ) {
-        if !ctx.egui_wants_keyboard_input()
+        if !modal_open
+            && !ctx.egui_wants_keyboard_input()
             && ctx.input(|input| input.key_pressed(egui::Key::Escape))
         {
-            outcome.closed = true;
+            self.summary = false;
+            ctx.request_repaint();
+            return;
         }
+
         let mut delete_targets: Vec<PathBuf> = Vec::new();
-        ui.horizontal(|ui| {
-            if icons::back_button(ui, "Back to review").clicked() {
-                self.summary = false;
-                ctx.request_repaint();
-            }
-            if !self.pending_deletes.is_empty() {
-                ui.add_space(12.0);
-                ui.spinner();
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Moving {} to trash…",
-                        self.pending_deletes.len()
-                    ))
-                    .weak(),
-                );
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let selected_count = self
-                    .selected
-                    .iter()
-                    .filter(|path| !self.pending_deletes.contains(*path))
-                    .count();
-                let label = if selected_count > 0 {
-                    format!("Delete selected ({selected_count})")
-                } else {
-                    "Delete selected".to_string()
-                };
-                if ui
-                    .add_enabled(selected_count > 0, egui::Button::new(label))
-                    .clicked()
-                {
-                    delete_targets.extend(
-                        self.files
-                            .iter()
-                            .filter(|path| {
-                                self.selected.contains(*path)
-                                    && !self.pending_deletes.contains(*path)
-                            })
-                            .cloned(),
+        let selected_count = self
+            .selected
+            .iter()
+            .filter(|path| !self.pending_deletes.contains(*path))
+            .count();
+        let surviving_count = self
+            .files
+            .iter()
+            .filter(|path| !self.pending_deletes.contains(*path))
+            .count();
+
+        // Pinned bottom action bar: Delete selected (left) + highlighted
+        // [ Develop → ] handoff (right; shifts to [ GPS → ] once GPS lands).
+        egui::Panel::bottom("cull-summary-footer")
+            .exact_size(SUMMARY_FOOTER_HEIGHT)
+            .resizable(false)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let label = if selected_count > 0 {
+                        format!("Delete selected ({selected_count})")
+                    } else {
+                        "Delete selected".to_string()
+                    };
+                    if ui
+                        .add_enabled(selected_count > 0, egui::Button::new(label))
+                        .clicked()
+                    {
+                        delete_targets.extend(
+                            self.files
+                                .iter()
+                                .filter(|path| {
+                                    self.selected.contains(*path)
+                                        && !self.pending_deletes.contains(*path)
+                                })
+                                .cloned(),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("Drag thumbnails between groups to re-flag")
+                            .weak()
+                            .small(),
                     );
-                }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let tooltip = if surviving_count > 0 {
+                            "Continue to Develop with surviving Working Set"
+                        } else {
+                            "No surviving photos to develop"
+                        };
+                        if icons::handoff_button(ui, "Develop", surviving_count > 0, tooltip) {
+                            outcome.handoff_to_develop = true;
+                        }
+                    });
+                });
             });
-        });
 
         let groups = [
             CullFlag::Red,
@@ -757,7 +901,8 @@ impl CullDialog {
                                             )
                                             .clicked()
                                         {
-                                            delete_targets.extend(deletable_in_group.iter().cloned());
+                                            delete_targets
+                                                .extend(deletable_in_group.iter().cloned());
                                         }
                                     },
                                 );
@@ -825,8 +970,8 @@ impl CullDialog {
                                                         weak_text,
                                                         alpha,
                                                     );
-                                                    let is_selected =
-                                                        !is_deleting && self.selected.contains(path);
+                                                    let is_selected = !is_deleting
+                                                        && self.selected.contains(path);
                                                     if is_selected {
                                                         ui.painter().rect_stroke(
                                                             rect,
@@ -989,6 +1134,7 @@ impl CullDialog {
             egui::DragAndDrop::clear_payload(ctx);
             if !self.pending_deletes.contains(&path) {
                 self.flags.insert(path.clone(), flag);
+                self.user_modified_flags.insert(path.clone());
                 outcome.flagged.push((path, flag));
             }
         }
@@ -998,16 +1144,55 @@ impl CullDialog {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct CullDialogOutcome {
-    pub closed: bool,
-    pub flagged: Vec<(PathBuf, CullFlag)>,
-    pub trash_requested: Vec<PathBuf>,
-}
-
 #[derive(Default)]
 struct ImageAction {
     flag: Option<(PathBuf, CullFlag)>,
+}
+
+fn key_pressed_unmodified(input: &egui::InputState, key: egui::Key) -> bool {
+    if input.modifiers.command || input.modifiers.ctrl || input.modifiers.alt {
+        return false;
+    }
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: event_key,
+                pressed: true,
+                modifiers,
+                ..
+            } if *event_key == key && !modifiers.command && !modifiers.ctrl && !modifiers.alt
+        )
+    })
+}
+
+fn mode_toggle_button(ui: &mut egui::Ui, label: &str, active: bool, tooltip: &str) -> bool {
+    let visuals = ui.visuals();
+    let (fill, stroke, text_color) = if active {
+        (
+            visuals.selection.bg_fill,
+            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            visuals.widgets.inactive.bg_fill,
+            visuals.widgets.inactive.bg_stroke,
+            visuals.text_color(),
+        )
+    };
+    let prev_pad = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+    let resp = ui
+        .add(
+            egui::Button::new(egui::RichText::new(label).color(text_color).strong())
+                .fill(fill)
+                .stroke(stroke),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    ui.spacing_mut().button_padding = prev_pad;
+    resp.clicked()
 }
 
 fn paint_thumbnail(
@@ -1053,10 +1238,13 @@ fn flag_color(flag: CullFlag) -> egui::Color32 {
     }
 }
 
-fn cull_preview_loop(
+fn cull_preview_loop<F>(
     requests: mpsc::Receiver<PreviewRequest>,
     results: mpsc::Sender<PreviewResult>,
-) {
+    on_result: F,
+) where
+    F: Fn(),
+{
     while let Ok(first) = requests.recv() {
         let mut pending = Some(first);
         while let Some(request) = pending.take() {
@@ -1079,6 +1267,7 @@ fn cull_preview_loop(
             {
                 return;
             }
+            on_result();
         }
     }
 }
@@ -1104,54 +1293,77 @@ fn load_cull_preview(path: &Path) -> Option<PreviewImage> {
 mod tests {
     use super::*;
 
+    fn test_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        ctx
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
     #[test]
     fn setting_a_flag_advances_but_clearing_stays_on_the_image() {
         let first = PathBuf::from("first.jpg");
         let second = PathBuf::from("second.jpg");
-        let mut dialog = CullDialog::new(
+        let mut ws = CullWorkspace::new(
             vec![first.clone(), second.clone()],
             HashMap::new(),
             HashSet::new(),
+            test_ctx(),
         );
 
         assert_eq!(
-            dialog.set_current_flag(CullFlag::Red),
+            ws.set_current_flag(CullFlag::Red),
             Some((first, CullFlag::Red))
         );
-        assert!(!dialog.summary);
-        assert_eq!(dialog.current_path(), Some(&second));
+        assert!(!ws.summary);
+        assert_eq!(ws.current_path(), Some(&second));
         assert_eq!(
-            dialog.set_current_flag(CullFlag::None),
+            ws.set_current_flag(CullFlag::None),
             Some((second.clone(), CullFlag::None))
         );
-        assert!(!dialog.summary);
-        assert_eq!(dialog.current_path(), Some(&second));
+        assert!(!ws.summary);
+        assert_eq!(ws.current_path(), Some(&second));
     }
 
     #[test]
     fn rating_last_image_switches_to_summary() {
         let first = PathBuf::from("first.jpg");
         let second = PathBuf::from("second.jpg");
-        let mut dialog = CullDialog::new(
+        let mut ws = CullWorkspace::new(
             vec![first.clone(), second.clone()],
             HashMap::new(),
             HashSet::new(),
+            test_ctx(),
         );
 
         assert_eq!(
-            dialog.set_current_flag(CullFlag::Green),
+            ws.set_current_flag(CullFlag::Green),
             Some((first.clone(), CullFlag::Green))
         );
-        assert!(!dialog.summary);
-        assert_eq!(dialog.current_path(), Some(&second));
+        assert!(!ws.summary);
+        assert_eq!(ws.current_path(), Some(&second));
 
         assert_eq!(
-            dialog.set_current_flag(CullFlag::Yellow),
+            ws.set_current_flag(CullFlag::Yellow),
             Some((second, CullFlag::Yellow))
         );
-        assert!(dialog.summary);
+        assert!(ws.summary);
 
-        let mut single = CullDialog::new(vec![first.clone()], HashMap::new(), HashSet::new());
+        let mut single = CullWorkspace::new(
+            vec![first.clone()],
+            HashMap::new(),
+            HashSet::new(),
+            test_ctx(),
+        );
         assert_eq!(
             single.set_current_flag(CullFlag::Red),
             Some((first, CullFlag::Red))
@@ -1160,65 +1372,201 @@ mod tests {
     }
 
     #[test]
-    fn cull_dialog_covers_ninety_percent_across_modes_and_resizes() {
-        let ctx = egui::Context::default();
-        egui_extras::install_image_loaders(&ctx);
+    fn embedded_cull_renders_in_central_panel_across_review_and_summary() {
+        let ctx = test_ctx();
         let thumbs = HashMap::new();
-        let mut dialog = CullDialog::new(
+        let summary_chip = WorkingSetSummary {
+            source_label: Some("Iceland".to_string()),
+            filter_summary: Some("Unflagged".to_string()),
+            visible_count: 2,
+            total_count: 10,
+            ..WorkingSetSummary::default()
+        };
+        let mut ws = CullWorkspace::new(
             vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")],
             HashMap::new(),
             HashSet::new(),
+            ctx.clone(),
         );
 
-        let window_id = egui::Id::new(CULL_WINDOW_ID);
-        let run_and_measure = |dialog: &mut CullDialog, size: egui::Vec2| -> egui::Rect {
+        for (size, in_summary) in [
+            (egui::vec2(1000.0, 800.0), false),
+            (egui::vec2(1000.0, 800.0), true),
+            (egui::vec2(1400.0, 900.0), true),
+        ] {
+            ws.summary = in_summary;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 ..Default::default()
             };
-            // Run two frames so egui Area/Resize state settles on the requested size.
-            for _ in 0..2 {
-                let mut output = ctx.run_ui(input.clone(), |ui| {
-                    let _ = dialog.show(ui.ctx(), &thumbs);
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = ws.show(ui, &thumbs, &summary_chip, false);
                 });
-                output.textures_delta.clear();
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn escape_is_noop_in_review_and_returns_to_review_from_summary() {
+        let ctx = test_ctx();
+        let thumbs = HashMap::new();
+        let summary_chip = WorkingSetSummary::default();
+        let mut ws = CullWorkspace::new(
+            vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")],
+            HashMap::new(),
+            HashSet::new(),
+            ctx.clone(),
+        );
+
+        let esc_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            events: vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+
+        // Esc in Review stays in Review with no side effects.
+        let mut output = ctx.run_ui(esc_input.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let outcome = ws.show(ui, &thumbs, &summary_chip, false);
+                assert_eq!(outcome, CullOutcome::default());
+            });
+        });
+        output.textures_delta.clear();
+        assert!(!ws.summary);
+
+        // Esc in Summary switches back to Review.
+        ws.summary = true;
+        let mut output = ctx.run_ui(esc_input.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = ws.show(ui, &thumbs, &summary_chip, false);
+            });
+        });
+        output.textures_delta.clear();
+        assert!(!ws.summary);
+
+        // Esc is suppressed while a modal is open on top of Summary.
+        ws.summary = true;
+        let mut output = ctx.run_ui(esc_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = ws.show(ui, &thumbs, &summary_chip, true);
+            });
+        });
+        output.textures_delta.clear();
+        assert!(ws.summary);
+    }
+
+    #[test]
+    fn ctrl_shortcuts_do_not_trigger_cull_flagging() {
+        let ctx = test_ctx();
+        let thumbs = HashMap::new();
+        let summary_chip = WorkingSetSummary::default();
+        let a = PathBuf::from("a.jpg");
+        let b = PathBuf::from("b.jpg");
+        let mut ws = CullWorkspace::new(
+            vec![a.clone(), b.clone()],
+            HashMap::new(),
+            HashSet::new(),
+            ctx.clone(),
+        );
+
+        let cmd_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            events: vec![key_event(egui::Key::Num1, egui::Modifiers::COMMAND)],
+            ..Default::default()
+        };
+
+        let mut outcome = CullOutcome::default();
+        let mut output = ctx.run_ui(cmd_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                outcome = ws.show(ui, &thumbs, &summary_chip, false);
+            });
+        });
+        output.textures_delta.clear();
+        assert!(outcome.flagged.is_empty());
+        assert_eq!(ws.current_path(), Some(&a));
+        assert_eq!(ws.current_flag(), CullFlag::None);
+
+        // Plain `1` without modifiers still flags Red and advances to `b`.
+        let plain_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            events: vec![key_event(egui::Key::Num1, egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(plain_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                outcome = ws.show(ui, &thumbs, &summary_chip, false);
+            });
+        });
+        output.textures_delta.clear();
+        assert_eq!(outcome.flagged, vec![(a, CullFlag::Red)]);
+        assert_eq!(ws.current_path(), Some(&b));
+    }
+
+    #[test]
+    fn session_frozen_files_and_scanned_flag_sync_preserve_user_edits() {
+        let a = PathBuf::from("a.jpg");
+        let b = PathBuf::from("b.jpg");
+        let mut ws = CullWorkspace::new(
+            vec![a.clone(), b.clone()],
+            HashMap::new(),
+            HashSet::new(),
+            test_ctx(),
+        );
+
+        // User flags `a` Red; frozen file list still holds both files.
+        assert_eq!(ws.set_current_flag(CullFlag::Red), Some((a.clone(), CullFlag::Red)));
+        assert_eq!(ws.files, vec![a.clone(), b.clone()]);
+
+        // Late metadata scan arrives with `a = None`, `b = Green`: `a` keeps
+        // user's Red while untouched `b` picks up Green.
+        ws.sync_scanned_flags(|path| {
+            if path == a {
+                Some(CullFlag::None)
+            } else if path == b {
+                Some(CullFlag::Green)
+            } else {
+                None
             }
-            ctx.memory(|mem| mem.area_rect(window_id))
-                .unwrap_or_else(|| panic!("cull dialog area rect missing"))
-        };
+        });
+        assert_eq!(ws.flags.get(&a), Some(&CullFlag::Red));
+        assert_eq!(ws.flags.get(&b), Some(&CullFlag::Green));
+    }
 
-        let assert_ninety_percent = |rect: egui::Rect, viewport: egui::Vec2, label: &str| {
-            let expected_size = viewport * 0.9;
-            let expected_min = egui::pos2(viewport.x * 0.05, viewport.y * 0.05);
-            assert!(
-                (rect.width() - expected_size.x).abs() <= 2.0
-                    && (rect.height() - expected_size.y).abs() <= 2.0,
-                "{label}: expected size ~{expected_size:?}, got {:?}",
-                rect.size()
-            );
-            assert!(
-                (rect.min.x - expected_min.x).abs() <= 2.0
-                    && (rect.min.y - expected_min.y).abs() <= 2.0,
-                "{label}: expected pos ~{expected_min:?}, got {:?}",
-                rect.min
-            );
-        };
+    #[test]
+    fn replace_working_set_keeps_active_file_when_present() {
+        let a = PathBuf::from("a.jpg");
+        let b = PathBuf::from("b.jpg");
+        let c = PathBuf::from("c.jpg");
+        let mut ws = CullWorkspace::new(
+            vec![b.clone(), c.clone()],
+            HashMap::new(),
+            HashSet::new(),
+            test_ctx(),
+        );
+        ws.index = 1; // currently on `c`
+        ws.summary = true;
 
-        let viewport = egui::vec2(1000.0, 800.0);
-        let review_rect = run_and_measure(&mut dialog, viewport);
-        assert_ninety_percent(review_rect, viewport, "review");
+        let mut expanded_flags = HashMap::new();
+        expanded_flags.insert(a.clone(), CullFlag::Green);
+        expanded_flags.insert(b.clone(), CullFlag::None);
+        expanded_flags.insert(c.clone(), CullFlag::Yellow);
 
-        dialog.summary = true;
-        let summary_rect = run_and_measure(&mut dialog, viewport);
-        assert_ninety_percent(summary_rect, viewport, "summary");
-
-        let resized = egui::vec2(1400.0, 900.0);
-        let resized_rect = run_and_measure(&mut dialog, resized);
-        assert_ninety_percent(resized_rect, resized, "resized summary");
-
-        let mut empty = CullDialog::new(Vec::new(), HashMap::new(), HashSet::new());
-        let empty_rect = run_and_measure(&mut empty, viewport);
-        assert_ninety_percent(empty_rect, viewport, "empty");
+        ws.replace_working_set(vec![a.clone(), b.clone(), c.clone()], expanded_flags);
+        assert_eq!(ws.current_path(), Some(&c));
+        assert_eq!(ws.index, 2);
+        assert!(ws.summary);
+        assert_eq!(ws.flags.get(&a), Some(&CullFlag::Green));
     }
 
     #[test]
@@ -1231,46 +1579,63 @@ mod tests {
         flags.insert(b.clone(), CullFlag::Red);
         flags.insert(c.clone(), CullFlag::Green);
 
-        let mut dialog = CullDialog::new(
+        let mut ws = CullWorkspace::new(
             vec![a.clone(), b.clone(), c.clone()],
             flags,
             HashSet::new(),
+            test_ctx(),
         );
-        dialog.index = 2;
+        ws.index = 2;
 
-        dialog.toggle_selected(&a);
-        dialog.toggle_selected(&b);
-        assert!(dialog.selected.contains(&a));
-        assert!(dialog.selected.contains(&b));
+        ws.toggle_selected(&a);
+        ws.toggle_selected(&b);
+        assert!(ws.selected.contains(&a));
+        assert!(ws.selected.contains(&b));
 
-        // Queueing b twice and c once only dispatches each unique path once
-        // and clears b from selection while leaving a selected.
-        let mut outcome = CullDialogOutcome::default();
-        dialog.queue_deletes(vec![b.clone(), b.clone(), c.clone()], &mut outcome);
+        let mut outcome = CullOutcome::default();
+        ws.queue_deletes(vec![b.clone(), b.clone(), c.clone()], &mut outcome);
         assert_eq!(outcome.trash_requested, vec![b.clone(), c.clone()]);
-        assert!(dialog.pending_deletes.contains(&b));
-        assert!(dialog.pending_deletes.contains(&c));
-        assert!(!dialog.selected.contains(&b));
-        assert!(dialog.selected.contains(&a));
+        assert!(ws.pending_deletes.contains(&b));
+        assert!(ws.pending_deletes.contains(&c));
+        assert!(!ws.selected.contains(&b));
+        assert!(ws.selected.contains(&a));
 
-        // Trying to queue b again while still pending is a no-op.
-        let mut second = CullDialogOutcome::default();
-        dialog.queue_deletes(vec![b.clone()], &mut second);
+        let mut second = CullOutcome::default();
+        ws.queue_deletes(vec![b.clone()], &mut second);
         assert!(second.trash_requested.is_empty());
 
-        // Successful trash removes b from files/flags/pending_deletes.
-        dialog.on_trash_result(&b, &Ok(()));
-        assert!(!dialog.pending_deletes.contains(&b));
-        assert_eq!(dialog.files, vec![a.clone(), c.clone()]);
-        assert!(!dialog.flags.contains_key(&b));
-        assert_eq!(dialog.index, 1);
+        ws.on_trash_result(&b, &Ok(()));
+        assert!(!ws.pending_deletes.contains(&b));
+        assert_eq!(ws.files, vec![a.clone(), c.clone()]);
+        assert!(!ws.flags.contains_key(&b));
+        assert_eq!(ws.index, 1);
 
-        // Failed trash leaves c in files/flags and clears pending_deletes so it
-        // becomes interactive again.
-        dialog.on_trash_result(&c, &Err("permission denied".to_string()));
-        assert!(!dialog.pending_deletes.contains(&c));
-        assert_eq!(dialog.files, vec![a.clone(), c.clone()]);
-        assert_eq!(dialog.flags.get(&c), Some(&CullFlag::Green));
-        assert_eq!(dialog.flags.get(&a), Some(&CullFlag::Red));
+        ws.on_trash_result(&c, &Err("permission denied".to_string()));
+        assert!(!ws.pending_deletes.contains(&c));
+        assert_eq!(ws.files, vec![a.clone(), c.clone()]);
+        assert_eq!(ws.flags.get(&c), Some(&CullFlag::Green));
+        assert_eq!(ws.flags.get(&a), Some(&CullFlag::Red));
+    }
+
+    #[test]
+    fn select_path_focuses_matching_file_and_exits_summary() {
+        let a = PathBuf::from("a.jpg");
+        let b = PathBuf::from("b.jpg");
+        let missing = PathBuf::from("other.jpg");
+        let mut ws = CullWorkspace::new(
+            vec![a.clone(), b.clone()],
+            HashMap::new(),
+            HashSet::new(),
+            test_ctx(),
+        );
+        ws.summary = true;
+
+        assert!(!ws.select_path(&missing));
+        assert!(ws.summary);
+        assert_eq!(ws.current_path(), Some(&a));
+
+        assert!(ws.select_path(&b));
+        assert!(!ws.summary);
+        assert_eq!(ws.current_path(), Some(&b));
     }
 }

@@ -23,6 +23,9 @@ use crate::core::export::{
     ExportFinishedDestination, ExportHandle, ExportUpdate,
 };
 use crate::core::export_presets::{self, ExportPresetDefinition};
+use crate::core::import::{
+    plan_import, run_import_with_wake, summarize_import, ImportHandle, ImportMode, ImportUpdate,
+};
 use crate::core::import_history::{
     current_unix_secs, prune_entries_in_memory, select_recent_imports, ImportHistoryEntry,
 };
@@ -34,28 +37,34 @@ use crate::core::sidecar::ImageSidecar;
 use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
 use crate::core::{AppState, LoadStatus, PollOutcome, PresetThumbJob, RenderMode};
 use crate::ui::crop_overlay::{self, CropOverlayState};
+use crate::ui::cull::{CullOutcome, CullWorkspace};
 use crate::ui::develop::{
-    self, ColorGradingUiState, DevelopUiResult, ExposureWbUiState, MasksUiState, TechnicalContext,
-    TechnicalTool, TechnicalUiState,
+    self, ColorGradingUiState, DevelopUiResult, ExposureWbUiState, MasksUiState, StepNavAction,
+    TechnicalContext, TechnicalTool, TechnicalUiState,
 };
-use crate::ui::export_dialog::{
-    self, ExportDialogAction, ExportDialogState, ExportInitialSettings, ExportStartRequest,
+use crate::ui::export::{
+    self, ExportAction, ExportCompletion, ExportInitialSettings, ExportStartRequest,
+    ExportWorkspace,
 };
 use crate::ui::file_info::{self, FileInfo};
 use crate::ui::filmstrip::{self, FilmstripState};
-use crate::ui::header::{self, MainTab};
+use crate::ui::header::{self, HeaderJobProgress, Stage, Workspace};
 use crate::ui::histogram;
-use crate::ui::import_dialog::{self, ImportDialogState};
-use crate::ui::library::{LibraryAction, LibraryState};
+use crate::ui::import::{
+    self, ImportAction, ImportCompletion, ImportCompletionDialogAction, ImportStartRequest,
+    ImportWorkspace,
+};
+use crate::ui::library::{CullFlagFilter, LibraryAction, LibraryState};
 use crate::ui::mask_overlay::{self, MaskOverlaySettings, MaskOverlayState};
 use crate::ui::preset_dialog::{self, PresetDialogState};
 use crate::ui::settings::{self, SettingsDialogState};
-use crate::ui::sidebar::{self, ExportButtonProgress, SidebarAction, SidebarState};
+use crate::ui::sidebar::{self, SidebarAction, SidebarState};
 use crate::ui::sidecar_controls::{self, SidecarUiResult};
 use crate::ui::spot_overlay::{self, SpotOverlayState, SpotToolSettings};
 use crate::ui::viewport::ViewportState;
 use crate::ui::wb_overlay;
 use crate::ui::workflow_bar::{self, DevelopStep};
+use crate::ui::working_set_chip::{self, EmptyRecoveryAction, WorkingSetChipAction};
 
 /// Shell panel sizes.
 const HEADER_HEIGHT: f32 = 42.0;
@@ -79,7 +88,17 @@ pub struct LowLabApp {
     uploaded_mask_overlay_generation: u64,
     /// CLI file argument, dispatched exactly once on the first frame.
     initial_file: Option<PathBuf>,
-    active_tab: MainTab,
+    workspace: Workspace,
+    /// Left Folder Sidebar visibility: open by default in Library and Cull,
+    /// auto-collapsed when entering Develop, toggleable in 1 click.
+    left_sidebar_open: bool,
+    /// True when the user entered Develop while the active Working Set had no
+    /// photos; cleared once a photo opens.
+    develop_empty_working_set: bool,
+    /// Last known 0-based index of the open Develop photo in the Working Set
+    /// (used so Step 5 `[ Next photo → ]` still advances if editing removes
+    /// the active photo from an `Edited: Unedited` Working Set).
+    last_develop_working_set_index: Option<usize>,
     develop_step: DevelopStep,
     tech_ui: TechnicalUiState,
     wb_ui: ExposureWbUiState,
@@ -110,17 +129,37 @@ pub struct LowLabApp {
     /// Metadata of the currently selected file, snapshotted at selection
     /// time for the right sidebar.
     file_info: Option<FileInfo>,
-    /// The import dialog; `Some` while open. Dropped on close, taking its
-    /// thumbnails, workers, and textures along.
-    import: Option<ImportDialogState>,
-    /// The export dialog; `Some` while open. Dropped immediately on close or
-    /// when export starts so its thumbnails and worker are freed at once.
-    export_dialog: Option<ExportDialogState>,
+    /// Embedded Cull workspace; `Some` while on Cull with a non-empty pass.
+    /// Dropped on stage switch, releasing its preview worker and GPU texture.
+    cull: Option<CullWorkspace>,
+    /// Prevents auto-reopening Cull after the user trashes the final photo in
+    /// the pass; cleared on next entry into Cull.
+    cull_emptied_by_trash: bool,
+    /// Embedded Import workspace; `Some` while on Import. Dropped on stage
+    /// exit so its thumbnail worker, mount watcher, and textures are freed.
+    import: Option<ImportWorkspace>,
+    /// Background file import job currently running; survives switching away
+    /// from Import and feeds the `Import` header tab's progress fill.
+    import_job: Option<RunningImport>,
+    /// Modal completion dialog shown when a background import finishes.
+    import_completion_dialog: Option<ImportCompletion>,
+    /// Embedded Export workspace; `Some` while on Export. Dropped on stage exit
+    /// so any lazily spawned extra-folder `ThumbWorker`, `MountWatcher`, and
+    /// extra-folder textures are freed immediately.
+    export: Option<ExportWorkspace>,
     /// Background full-resolution export job currently running, rendered as a
-    /// progress bar inside the disabled sidebar Export button.
+    /// live progress fill on the `Export` header tab.
     export_job: Option<RunningExport>,
     /// One-line status summary (import/export/WB/errors), shown in the footer.
     footer_message: Option<String>,
+}
+
+struct RunningImport {
+    done: usize,
+    total: usize,
+    current_file: String,
+    mode: ImportMode,
+    handle: ImportHandle,
 }
 
 struct RunningExport {
@@ -167,7 +206,7 @@ impl LowLabApp {
             preferences.library_roots.clone(),
             preferences.folders_only,
         );
-        sidebar.set_recent_imports(initial_recent.files.clone());
+        sidebar.set_recent_imports_count(initial_recent.files.len());
         let library = LibraryState::new(
             preferences.include_subfolders,
             preferences.separate_by_folder,
@@ -202,7 +241,10 @@ impl LowLabApp {
             mask_overlay_texture: None,
             uploaded_mask_overlay_generation: 0,
             initial_file,
-            active_tab: MainTab::Library,
+            workspace: Workspace::Library,
+            left_sidebar_open: true,
+            develop_empty_working_set: false,
+            last_develop_working_set_index: None,
             develop_step: DevelopStep::DEFAULT_ACTIVE,
             tech_ui: TechnicalUiState::default(),
             wb_ui: ExposureWbUiState::default(),
@@ -232,8 +274,12 @@ impl LowLabApp {
             footer_message: settings_error.clone().or(sidecar_error),
             settings_error,
             file_info: None,
+            cull: None,
+            cull_emptied_by_trash: false,
             import: None,
-            export_dialog: None,
+            import_job: None,
+            import_completion_dialog: None,
+            export: None,
             export_job: None,
         }
     }
@@ -297,7 +343,15 @@ impl eframe::App for LowLabApp {
                 ctx.request_repaint();
             }
         }
-        self.library.poll(ctx);
+        let library_poll = self.library.poll(ctx);
+        if library_poll.cull_flags_changed {
+            if let Some(cull) = self.cull.as_mut() {
+                cull.sync_scanned_flags(|path| self.library.cull_flag_override(path));
+            }
+        }
+        if library_poll.listing_changed || library_poll.edits_changed {
+            self.sync_export_working_set(false);
+        }
         self.poll_sidecars(ctx);
         self.poll_presets(ctx);
         if let Some(worker) = self.settings_worker.as_ref() {
@@ -308,51 +362,66 @@ impl eframe::App for LowLabApp {
             }
         }
 
-        // Import dialog workers (thumbnails + import progress): drained
-        // per frame without blocking; summaries land in the footer and
-        // close the dialog.
-        if let Some(dialog) = self.import.as_mut() {
-            if let Some(completion) = dialog.poll(ctx) {
-                self.import = None;
-                self.footer_message = Some(completion.summary);
-                if !completion.imported_paths.is_empty() {
-                    self.record_completed_import(completion.imported_paths, ctx);
-                }
-            }
+        // Embedded Import workspace (drive watcher + thumbnail worker) and
+        // app-level background import job.
+        if let Some(ws) = self.import.as_mut() {
+            ws.poll(ctx);
+            self.preferences.import_mode = ws.mode();
+            self.preferences.import_include_subfolders = ws.include_subfolders();
+            self.preferences.import_raw_only = ws.raw_only();
         }
+        self.poll_import_job(ctx);
         self.expire_recent_imports_if_due(ctx);
 
-        // Export dialog thumbnail/mount worker while open.
-        if let Some(dialog) = self.export_dialog.as_mut() {
-            dialog.poll(ctx);
+        // Embedded Export workspace (drive watcher + lazy extra-folder thumbs)
+        // and app-level background export job.
+        if let Some(ws) = self.export.as_mut() {
+            ws.poll(ctx);
         }
-
-        // Background export job (runs after the dialog closes); drains
-        // progress non-blockingly and clears when finished.
         self.poll_export_job(ctx);
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let previous_tab = self.active_tab;
+        let modal_open = self.settings_open
+            || self.preset_dialog.open
+            || self.sidebar.is_add_root_open()
+            || self.import_completion_dialog.is_some();
+
+        if let Some(shortcut_target) = header::shortcut_workspace(root_ui.ctx(), modal_open) {
+            self.navigate_to(shortcut_target, root_ui.ctx());
+        }
+
+        let mut header_outcome = header::HeaderOutcome::default();
         egui::Panel::top("header")
             .exact_size(HEADER_HEIGHT)
             .resizable(false)
             .show(root_ui, |ui| {
-                header::show(ui, &mut self.active_tab, &mut self.settings_open);
+                let import_progress = self.import_job.as_ref().map(|job| HeaderJobProgress {
+                    done: job.done,
+                    total: job.total,
+                    current_file: &job.current_file,
+                });
+                let export_progress = self.export_job.as_ref().map(|job| HeaderJobProgress {
+                    done: job.done,
+                    total: job.total,
+                    current_file: &job.current_file,
+                });
+                header_outcome = header::show(
+                    ui,
+                    self.workspace,
+                    self.left_sidebar_open,
+                    import_progress,
+                    export_progress,
+                );
             });
-        if previous_tab != self.active_tab {
-            if self.active_tab == MainTab::Develop {
-                self.develop_step = DevelopStep::DEFAULT_ACTIVE;
-                self.exit_technical_tools(false);
-                self.wb_ui.wb_pipette_active = false;
-                self.exit_masks_overlay();
-                self.ensure_selected_file_opened();
-            } else {
-                self.exit_technical_tools(true);
-                self.wb_ui.wb_pipette_active = false;
-                self.exit_masks_overlay();
-                self.cancel_presets_dialog_if_open();
-            }
+        if header_outcome.toggle_left_sidebar {
+            self.left_sidebar_open = !self.left_sidebar_open;
+        }
+        if header_outcome.toggle_settings {
+            self.settings_open = !self.settings_open;
+        }
+        if let Some(target) = header_outcome.select_workspace {
+            self.navigate_to(target, root_ui.ctx());
         }
 
         egui::Panel::bottom("footer")
@@ -364,158 +433,299 @@ impl eframe::App for LowLabApp {
                 }
             });
 
-        let mut sidebar_action = None;
-        egui::Panel::left("sidebar-left")
-            .default_size(LEFT_SIDEBAR_DEFAULT_WIDTH)
-            .min_size(LEFT_SIDEBAR_MIN_WIDTH)
-            .resizable(true)
-            .show(root_ui, |ui| {
-                let export_progress = self.export_job.as_ref().map(|job| ExportButtonProgress {
+        let in_import = self.workspace == Workspace::Stage(Stage::Import);
+        let in_export = self.workspace == Workspace::Stage(Stage::Export);
+        let mut import_action = ImportAction::default();
+        let mut export_action = ExportAction::default();
+        if in_import {
+            if let Some(ws) = self.import.as_mut() {
+                let import_progress = self.import_job.as_ref().map(|job| HeaderJobProgress {
                     done: job.done,
                     total: job.total,
                     current_file: &job.current_file,
                 });
-                sidebar_action = sidebar::show(ui, &mut self.sidebar, export_progress);
-            });
+                egui::Panel::bottom("import-footer")
+                    .exact_size(import::FOOTER_HEIGHT)
+                    .resizable(false)
+                    .show(root_ui, |ui| {
+                        import_action = import::show_footer(ui, ws, import_progress);
+                    });
+            }
+        } else if in_export {
+            if let Some(ws) = self.export.as_mut() {
+                let export_progress = self.export_job.as_ref().map(|job| HeaderJobProgress {
+                    done: job.done,
+                    total: job.total,
+                    current_file: &job.current_file,
+                });
+                egui::Panel::bottom("export-footer")
+                    .exact_size(export::FOOTER_HEIGHT)
+                    .resizable(false)
+                    .show(root_ui, |ui| {
+                        export_action.merge(export::show_footer(ui, ws, export_progress));
+                    });
+            }
+        }
+
+        let mut sidebar_action = None;
+        if self.left_sidebar_open {
+            egui::Panel::left("sidebar-left")
+                .default_size(LEFT_SIDEBAR_DEFAULT_WIDTH)
+                .min_size(LEFT_SIDEBAR_MIN_WIDTH)
+                .resizable(true)
+                .show(root_ui, |ui| {
+                    if in_import {
+                        if let Some(ws) = self.import.as_mut() {
+                            import::show_sources(ui, ws);
+                        }
+                    } else if in_export {
+                        if let Some(ws) = self.export.as_mut() {
+                            if export::show_scope_panel(ui, ws) {
+                                export_action.go_to_library = true;
+                            }
+                        }
+                    } else {
+                        sidebar_action = sidebar::show(ui, &mut self.sidebar);
+                    }
+                });
+        }
         match sidebar_action {
             Some(SidebarAction::OpenFile(path)) => {
-                self.open_file(path);
-            }
-            Some(SidebarAction::OpenRecentFile(path)) => {
-                self.sidebar.select_recent_imports();
-                if !self.library.is_recent_imports() {
-                    self.library
-                        .request_recent_imports(self.recent_import_files.clone());
+                if self.workspace == Workspace::Stage(Stage::Cull) {
+                    if !self.cull.as_mut().is_some_and(|ws| ws.select_path(&path)) {
+                        self.open_file(path);
+                    }
+                } else {
+                    self.open_file(path);
                 }
-                self.open_file(path);
             }
             Some(SidebarAction::NavigateFolder(path)) => {
-                self.active_tab = MainTab::Library;
+                if self.workspace == Workspace::Stage(Stage::Cull) {
+                    self.cull = None;
+                    self.cull_emptied_by_trash = false;
+                } else {
+                    self.navigate_to(Workspace::Library, root_ui.ctx());
+                }
                 self.library.request_folder(path);
             }
             Some(SidebarAction::NavigateRecentImports) => {
-                self.active_tab = MainTab::Library;
+                if self.workspace == Workspace::Stage(Stage::Cull) {
+                    self.cull = None;
+                    self.cull_emptied_by_trash = false;
+                } else {
+                    self.navigate_to(Workspace::Library, root_ui.ctx());
+                }
                 self.library
                     .request_recent_imports(self.recent_import_files.clone());
             }
             Some(SidebarAction::ShowInFileManager(path)) => {
                 open_in_file_manager(&path);
             }
-            Some(SidebarAction::OpenImport) => {
-                self.import = Some(ImportDialogState::open(
-                    self.sidebar.roots(),
-                    self.preferences.import_mode,
-                    root_ui.ctx().clone(),
-                ));
-            }
-            Some(SidebarAction::OpenExport) if self.export_job.is_none() => {
-                self.open_export_dialog(root_ui.ctx());
-            }
-            Some(SidebarAction::OpenExport) | None => {}
+            None => {}
         }
 
         let embedded_rating = self
             .current_image_metadata()
             .and_then(|metadata| metadata.rating);
-        let develop_active_path = (self.active_tab == MainTab::Develop).then(|| {
-            self.file_info
-                .as_ref()
-                .map(|info| info.path.clone())
-                .or_else(|| self.state.current().map(|c| c.path().to_path_buf()))
+        let in_develop = self.workspace == Workspace::Stage(Stage::Develop);
+        let develop_active_path = (in_develop && !self.develop_empty_working_set)
+            .then(|| {
+                self.file_info
+                    .as_ref()
+                    .map(|info| info.path.clone())
+                    .or_else(|| self.state.current().map(|c| c.path().to_path_buf()))
+            })
+            .flatten();
+        if let Some(path) = develop_active_path.as_deref() {
+            if let Some(idx) = self.library.working_set_index(path) {
+                self.last_develop_working_set_index = Some(idx);
+            }
+        }
+        let next_develop_photo = develop_active_path.as_deref().and_then(|path| {
+            self.library
+                .next_working_set_image(path, self.last_develop_working_set_index)
         });
-        let develop_active_path = develop_active_path.flatten();
         let develop_is_raw = develop_active_path
             .as_deref()
             .is_some_and(loader::is_raw_path);
         let mut sidecar_result = SidecarUiResult::default();
         let mut develop_result = DevelopUiResult::default();
-        egui::Panel::right("sidebar-right")
-            .default_size(RIGHT_SIDEBAR_DEFAULT_WIDTH)
-            .min_size(RIGHT_SIDEBAR_MIN_WIDTH)
-            .resizable(true)
-            .show(root_ui, |ui| {
-                if self.active_tab == MainTab::Develop {
-                    let current_histogram = self.state.current().map(|current| current.histogram());
-                    histogram::show(ui, current_histogram);
-                    ui.separator();
-
-                    // Pinned bottom Back / Next bar inside the Develop right
-                    // sidebar, declared before the ScrollArea so it stays fixed
-                    // over/outside scrolling sliders (matching sidebar.rs's
-                    // pinned Import bar).
-                    let mut step_nav_selected = None;
-                    if develop_is_raw {
-                        egui::Panel::bottom("develop-step-nav")
-                            .exact_size(develop::STEP_NAV_BAR_HEIGHT)
-                            .resizable(false)
-                            .show(ui, |ui| {
-                                step_nav_selected =
-                                    develop::show_step_nav_bar(ui, self.develop_step);
-                            });
+        let mut advance_next_photo = false;
+        let mut go_to_export = false;
+        let show_right_sidebar = self.workspace == Workspace::Library
+            || (in_import && self.import.is_some())
+            || (in_export && self.export.is_some())
+            || (in_develop && !self.develop_empty_working_set);
+        if show_right_sidebar {
+            egui::Panel::right("sidebar-right")
+                .default_size(RIGHT_SIDEBAR_DEFAULT_WIDTH)
+                .min_size(RIGHT_SIDEBAR_MIN_WIDTH)
+                .resizable(true)
+                .show(root_ui, |ui| {
+                    if in_import {
+                        if let Some(ws) = self.import.as_mut() {
+                            if import::show_destination(ui, ws) {
+                                import_action.go_to_library = true;
+                            }
+                        }
+                        return;
                     }
-                    if let Some(step) = step_nav_selected {
-                        if step != self.develop_step {
-                            let previous = self.develop_step;
-                            self.develop_step = step;
-                            self.on_develop_step_changed(previous);
+                    if in_export {
+                        if let Some(ws) = self.export.as_mut() {
+                            export_action.merge(export::show_settings_panel(
+                                ui,
+                                ws,
+                                &self.export_presets,
+                            ));
+                        }
+                        return;
+                    }
+                    if in_develop {
+                        let current_histogram =
+                            self.state.current().map(|current| current.histogram());
+                        histogram::show(ui, current_histogram);
+                        ui.separator();
+
+                        // Pinned bottom Back / Next (or Next photo / Export on
+                        // Step 5) bar inside the Develop right sidebar.
+                        let mut step_nav_action = None;
+                        if develop_is_raw {
+                            let next_name = next_develop_photo.as_deref().map(file_label);
+                            egui::Panel::bottom("develop-step-nav")
+                                .exact_size(develop::STEP_NAV_BAR_HEIGHT)
+                                .resizable(false)
+                                .show(ui, |ui| {
+                                    step_nav_action = develop::show_step_nav_bar(
+                                        ui,
+                                        self.develop_step,
+                                        next_name.as_deref(),
+                                    );
+                                });
+                        }
+                        match step_nav_action {
+                            Some(StepNavAction::GoToStep(step)) if step != self.develop_step => {
+                                let previous = self.develop_step;
+                                self.develop_step = step;
+                                self.on_develop_step_changed(previous);
+                            }
+                            Some(StepNavAction::NextPhoto) => {
+                                advance_next_photo = true;
+                            }
+                            Some(StepNavAction::GoToExport) => {
+                                go_to_export = true;
+                            }
+                            _ => {}
                         }
                     }
-                }
-                ui.scope(|ui| {
-                    // Solid scrollbar reserves its own gutter so it never
-                    // overlaps sliders or editable numeric inputs.
-                    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::NONE
-                                .inner_margin(egui::Margin {
-                                    left: 0,
-                                    right: 6,
-                                    top: 0,
-                                    bottom: 4,
-                                })
-                                .show(ui, |ui| match self.active_tab {
-                                    MainTab::Library => {
-                                        file_info::show(
-                                            ui,
-                                            &self.file_info,
-                                            self.current_image_metadata(),
-                                            self.current_raw_metadata(),
-                                        );
-                                        let selected_image_path =
-                                            self.file_info.as_ref().map(|info| info.path.clone());
-                                        if let Some(path) = selected_image_path {
-                                            if loader::is_importable_image(&path) {
-                                                sidecar_result = self.show_sidecar_controls(
-                                                    ui,
-                                                    &path,
-                                                    embedded_rating,
-                                                );
+                    ui.scope(|ui| {
+                        // Solid scrollbar reserves its own gutter so it never
+                        // overlaps sliders or editable numeric inputs.
+                        ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        left: 0,
+                                        right: 6,
+                                        top: 0,
+                                        bottom: 4,
+                                    })
+                                    .show(ui, |ui| match self.workspace {
+                                        Workspace::Library => {
+                                            file_info::show(
+                                                ui,
+                                                &self.file_info,
+                                                self.current_image_metadata(),
+                                                self.current_raw_metadata(),
+                                            );
+                                            let selected_image_path = self
+                                                .file_info
+                                                .as_ref()
+                                                .map(|info| info.path.clone());
+                                            if let Some(path) = selected_image_path {
+                                                if loader::is_importable_image(&path) {
+                                                    sidecar_result = self.show_sidecar_controls(
+                                                        ui,
+                                                        &path,
+                                                        embedded_rating,
+                                                    );
+                                                }
                                             }
                                         }
-                                    }
-                                    MainTab::Develop => {
-                                        develop_result = self.show_develop_controls(
-                                            ui,
-                                            develop_active_path.as_deref(),
-                                        );
-                                    }
-                                });
-                        });
+                                        Workspace::Stage(Stage::Develop) => {
+                                            develop_result = self.show_develop_controls(
+                                                ui,
+                                                develop_active_path.as_deref(),
+                                            );
+                                        }
+                                        Workspace::Stage(_) => {}
+                                    });
+                            });
+                    });
                 });
-            });
+        }
         self.handle_develop_ui_result(develop_result);
         self.handle_sidecar_ui_result(sidecar_result);
+        if advance_next_photo {
+            if let Some(next_path) = next_develop_photo {
+                let previous = self.develop_step;
+                self.develop_step = DevelopStep::DEFAULT_ACTIVE;
+                self.on_develop_step_changed(previous);
+                self.open_file(next_path);
+            }
+        }
 
         let mut library_action = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
-            library_action = self.main_area(ui);
+            library_action = self.main_area(ui, modal_open, &mut export_action);
         });
         match library_action {
             Some(LibraryAction::SelectFile(path)) => self.select_library_file(path),
             Some(LibraryAction::OpenFile(path)) => self.open_file(path),
+            Some(LibraryAction::EnterCullUnflagged) => {
+                self.library.apply_unflagged_cull_filter();
+                self.navigate_to(Workspace::Stage(Stage::Cull), root_ui.ctx());
+            }
+            Some(LibraryAction::EnterDevelop) => {
+                self.navigate_to(Workspace::Stage(Stage::Develop), root_ui.ctx());
+            }
+            Some(LibraryAction::EnterExport) => {
+                self.navigate_to(Workspace::Stage(Stage::Export), root_ui.ctx());
+            }
             None => {}
+        }
+
+        if go_to_export {
+            self.navigate_to(Workspace::Stage(Stage::Export), root_ui.ctx());
+            root_ui.ctx().request_repaint();
+        }
+
+        if let Some(request) = import_action.start_import {
+            self.start_import(request, root_ui.ctx());
+        } else if import_action.handoff_to_cull {
+            self.handoff_recent_imports_to_cull(root_ui.ctx());
+        } else if import_action.go_to_library {
+            self.navigate_to(Workspace::Library, root_ui.ctx());
+        }
+
+        if let Some(completion) = self.import_completion_dialog.clone() {
+            if let Some(dialog_action) =
+                import::show_completion_dialog(root_ui.ctx(), &completion)
+            {
+                self.import_completion_dialog = None;
+                match dialog_action {
+                    ImportCompletionDialogAction::KeepImporting => {
+                        if self.workspace != Workspace::Stage(Stage::Import) {
+                            self.navigate_to(Workspace::Stage(Stage::Import), root_ui.ctx());
+                        }
+                    }
+                    ImportCompletionDialogAction::GoToCulling => {
+                        self.handoff_recent_imports_to_cull(root_ui.ctx());
+                    }
+                    ImportCompletionDialogAction::Dismiss => {}
+                }
+            }
         }
 
         if self.settings_open {
@@ -532,54 +742,14 @@ impl eframe::App for LowLabApp {
                     worker.save(self.preferences.clone());
                 }
                 self.state.reload_lens_db(next_dir);
-                if self.active_tab == MainTab::Develop {
+                if self.workspace == Workspace::Stage(Stage::Develop) {
                     let mode = self.active_render_mode();
                     self.dispatch_active_render(mode);
                 }
             }
         }
 
-        let mut close_import = false;
-        if let Some(dialog) = self.import.as_mut() {
-            close_import = import_dialog::show(root_ui.ctx(), dialog);
-            self.preferences.import_mode = dialog.mode();
-        }
-        if close_import {
-            self.import = None;
-        }
-
-        let export_action = match self.export_dialog.as_mut() {
-            Some(dialog) => export_dialog::show(root_ui.ctx(), dialog, &self.export_presets),
-            None => ExportDialogAction::None,
-        };
-        match export_action {
-            ExportDialogAction::None => {}
-            ExportDialogAction::Cancel => {
-                self.export_dialog = None;
-            }
-            ExportDialogAction::StartExport(request) => {
-                self.export_dialog = None;
-                self.start_export(request, root_ui.ctx());
-            }
-            ExportDialogAction::SavePreset {
-                name,
-                values,
-                existing,
-            } => {
-                if let Some(worker) = self.preset_worker.as_ref() {
-                    worker.save_export_preset(name, values, existing);
-                } else if let Some(dialog) = self.export_dialog.as_mut() {
-                    dialog.set_preset_error("Preset worker unavailable".to_string());
-                }
-            }
-            ExportDialogAction::DeletePreset { id, path } => {
-                if let Some(worker) = self.preset_worker.as_ref() {
-                    worker.delete_export_preset(id, path);
-                } else if let Some(dialog) = self.export_dialog.as_mut() {
-                    dialog.set_preset_error("Preset worker unavailable".to_string());
-                }
-            }
-        }
+        self.handle_export_action(export_action, root_ui.ctx());
 
         self.show_presets_modal(root_ui.ctx());
 
@@ -591,18 +761,30 @@ impl eframe::App for LowLabApp {
             || self.state.has_preset_thumbs_in_flight()
             || self.state.lens_db().is_none()
             || self.library.is_loading()
-            || self.import.is_some()
-            || self.export_dialog.is_some()
+            || self
+                .cull
+                .as_ref()
+                .is_some_and(CullWorkspace::is_loading_preview)
+            || self.import.as_ref().is_some_and(ImportWorkspace::is_loading)
+            || self.export.as_ref().is_some_and(ExportWorkspace::is_loading)
         {
-            // Pending decodes, live slider renders, and dialog-driven updates
-            // need the loop to keep running.
+            // Pending decodes, live slider renders, and active thumbnail/preview
+            // streams need the loop to keep running.
             root_ui.ctx().request_repaint();
-        } else if self.export_job.is_some() || self.library.has_pending_deletes() {
-            // Background export & trash wake the UI via callback on each update;
-            // a gentle fallback timer catches unexpected worker exits without busy-spin.
+        } else if self.import_job.is_some()
+            || self.export_job.is_some()
+            || self.library.has_pending_deletes()
+        {
+            // Background import, export, and trash wake the UI via callback on
+            // each update; a gentle fallback timer catches unexpected exits.
             root_ui
                 .ctx()
                 .request_repaint_after(Duration::from_millis(250));
+        } else if self.import.is_some() || self.export.is_some() {
+            // Fallback mount scan cadence while idle on Import or Export.
+            root_ui
+                .ctx()
+                .request_repaint_after(Duration::from_secs(1));
         } else if let Some(expiry) = self.recent_imports_next_expiry {
             let remaining_secs = expiry.saturating_sub(current_unix_secs()).max(1) as u64;
             root_ui
@@ -664,14 +846,141 @@ impl LowLabApp {
         self.recent_import_files = selection.files;
         self.recent_imports_next_expiry = selection.next_expiry_at;
         self.sidebar
-            .set_recent_imports(self.recent_import_files.clone());
+            .set_recent_imports_count(self.recent_import_files.len());
         if refresh_library_if_active && self.library.is_recent_imports() {
             self.library
                 .request_recent_imports(self.recent_import_files.clone());
         }
     }
 
-    fn open_export_dialog(&mut self, ctx: &egui::Context) {
+    fn handoff_recent_imports_to_cull(&mut self, ctx: &egui::Context) {
+        self.sidebar.select_recent_imports();
+        self.library.clear_filters();
+        self.library
+            .request_recent_imports(self.recent_import_files.clone());
+        self.navigate_to(Workspace::Stage(Stage::Cull), ctx);
+    }
+
+    fn start_import(&mut self, request: ImportStartRequest, ctx: &egui::Context) {
+        if self.import_job.is_some() {
+            return;
+        }
+        self.import_completion_dialog = None;
+        self.preferences.import_mode = request.settings.mode;
+        let plan = plan_import(&request.files, &request.settings);
+        let total = plan.jobs.len();
+        if total == 0 {
+            let destination = request.settings.destination_folder().ok();
+            let summary =
+                summarize_import(0, plan.skipped.len(), 0, destination.as_deref());
+            self.footer_message = Some(summary.clone());
+            let completion = ImportCompletion {
+                imported: 0,
+                skipped: plan.skipped.len(),
+                failed: 0,
+                destination,
+                summary,
+                imported_paths: Vec::new(),
+            };
+            self.import_completion_dialog = Some(completion.clone());
+            if let Some(ws) = self.import.as_mut() {
+                ws.on_import_finished(completion, request.settings.mode);
+            }
+            ctx.request_repaint();
+            return;
+        }
+
+        let mode = request.settings.mode;
+        let wake_ctx = ctx.clone();
+        match run_import_with_wake(plan, request.settings, move || {
+            wake_ctx.request_repaint();
+        }) {
+            Ok(handle) => {
+                self.import_job = Some(RunningImport {
+                    done: 0,
+                    total,
+                    current_file: String::new(),
+                    mode,
+                    handle,
+                });
+                ctx.request_repaint();
+            }
+            Err(error) => {
+                self.footer_message = Some(format!("Could not start import: {error}"));
+            }
+        }
+    }
+
+    fn poll_import_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.import_job.as_mut() else {
+            return;
+        };
+        let mut finished: Option<ImportCompletion> = None;
+        for update in job.handle.drain_updates() {
+            match update {
+                ImportUpdate::Progress { done, total, file } => {
+                    job.done = done;
+                    job.total = total;
+                    job.current_file = file;
+                    ctx.request_repaint();
+                }
+                ImportUpdate::Finished {
+                    imported,
+                    skipped,
+                    failed,
+                    destination,
+                    imported_paths,
+                } => {
+                    let summary = summarize_import(
+                        imported,
+                        skipped,
+                        failed,
+                        destination.as_deref(),
+                    );
+                    finished = Some(ImportCompletion {
+                        imported,
+                        skipped,
+                        failed,
+                        destination,
+                        summary,
+                        imported_paths,
+                    });
+                }
+            }
+        }
+        let job_mode = job.mode;
+        if let Some(completion) = finished {
+            self.import_job = None;
+            self.footer_message = Some(completion.summary.clone());
+            if !completion.imported_paths.is_empty() {
+                self.record_completed_import(completion.imported_paths.clone(), ctx);
+            }
+            self.import_completion_dialog = Some(completion.clone());
+            if let Some(ws) = self.import.as_mut() {
+                ws.on_import_finished(completion, job_mode);
+            }
+            ctx.request_repaint();
+        } else if job.handle.is_finished() {
+            self.import_job = None;
+            let summary = "Import stopped unexpectedly".to_string();
+            self.footer_message = Some(summary.clone());
+            let completion = ImportCompletion {
+                imported: 0,
+                skipped: 0,
+                failed: 0,
+                destination: None,
+                summary,
+                imported_paths: Vec::new(),
+            };
+            self.import_completion_dialog = Some(completion.clone());
+            if let Some(ws) = self.import.as_mut() {
+                ws.on_import_finished(completion, job_mode);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn open_export_workspace(&mut self, ctx: &egui::Context) -> ExportWorkspace {
         let initial_folder = self
             .library
             .folder()
@@ -684,16 +993,20 @@ impl LowLabApp {
                     .map(Path::to_path_buf)
             })
             .or_else(|| self.sidebar.roots().first().cloned());
-        let initial_selected = self
+        let working_set_files = self.library.working_set_images();
+        let edited_paths = self.library.working_set_edited_paths();
+        let current_photo = self
             .file_info
             .as_ref()
             .map(|info| info.path.clone())
             .or_else(|| self.state.current().map(|c| c.path().to_path_buf()))
             .filter(|path| loader::is_importable_image(path));
-        self.export_dialog = Some(ExportDialogState::open(
+        ExportWorkspace::open(
             self.sidebar.roots(),
             initial_folder,
-            initial_selected,
+            working_set_files,
+            edited_paths,
+            current_photo,
             ExportInitialSettings {
                 dest_dir: self.preferences.export_dir.clone(),
                 same_as_original: self.preferences.export_same_as_original,
@@ -705,10 +1018,71 @@ impl LowLabApp {
                 collision: self.preferences.export_collision,
             },
             ctx.clone(),
-        ));
+        )
+    }
+
+    fn sync_export_working_set(&mut self, reset_selection: bool) {
+        if self.export.is_none() {
+            return;
+        }
+        let working_set_files = self.library.working_set_images();
+        let edited_paths = self.library.working_set_edited_paths();
+        if let Some(ws) = self.export.as_mut() {
+            ws.sync_working_set(working_set_files, edited_paths, reset_selection);
+        }
+    }
+
+    fn sync_export_preferences_from_workspace(&mut self) {
+        let Some(ws) = self.export.as_ref() else {
+            return;
+        };
+        let snapshot = ws.to_initial_settings(self.preferences.export_dir.clone());
+        self.preferences.export_dir = snapshot.dest_dir;
+        self.preferences.export_same_as_original = snapshot.same_as_original;
+        self.preferences.export_quality = snapshot.jpeg_quality;
+        self.preferences.export_max_long_edge = snapshot.max_long_edge;
+        self.preferences.export_dpi = snapshot.dpi;
+        self.preferences.export_remove_metadata = snapshot.remove_metadata;
+        self.preferences.export_remove_gps = snapshot.remove_gps;
+        self.preferences.export_collision = snapshot.collision;
+    }
+
+    fn handle_export_action(&mut self, action: ExportAction, ctx: &egui::Context) {
+        if action.show_left_sidebar {
+            self.left_sidebar_open = true;
+        }
+        if action.clear_working_set_filters {
+            self.library.clear_filters();
+            self.sync_export_working_set(true);
+        }
+        if let Some(request) = action.save_preset {
+            if let Some(worker) = self.preset_worker.as_ref() {
+                worker.save_export_preset(request.name, request.values, request.existing);
+            } else if let Some(ws) = self.export.as_mut() {
+                ws.set_preset_error("Preset worker unavailable".to_string());
+            }
+        }
+        if let Some((id, path)) = action.delete_preset {
+            if let Some(worker) = self.preset_worker.as_ref() {
+                worker.delete_export_preset(id, path);
+            } else if let Some(ws) = self.export.as_mut() {
+                ws.set_preset_error("Preset worker unavailable".to_string());
+            }
+        }
+        if let Some(folder) = action.open_destination_folder {
+            open_in_file_manager(&folder);
+        }
+        if let Some(request) = action.start_export {
+            self.start_export(request, ctx);
+        } else if action.go_to_library {
+            self.navigate_to(Workspace::Library, ctx);
+        }
     }
 
     fn start_export(&mut self, request: ExportStartRequest, ctx: &egui::Context) {
+        if self.export_job.is_some() {
+            return;
+        }
         let (next_dir, next_same_as_original) = match &request.settings.destination {
             ExportDestination::Folder { path } => (Some(path.clone()), false),
             ExportDestination::SameAsOriginal => (self.preferences.export_dir.clone(), true),
@@ -755,12 +1129,18 @@ impl LowLabApp {
                         .map(str::to_string),
                 }),
             };
-            self.footer_message = Some(summarize_export(
-                0,
-                plan.skipped.len(),
-                0,
-                summary_dest.as_ref(),
-            ));
+            let summary = summarize_export(0, plan.skipped.len(), 0, summary_dest.as_ref());
+            self.footer_message = Some(summary.clone());
+            if let Some(ws) = self.export.as_mut() {
+                ws.on_export_finished(ExportCompletion {
+                    exported: 0,
+                    skipped: plan.skipped.len(),
+                    failed: 0,
+                    destination: summary_dest,
+                    summary,
+                });
+            }
+            ctx.request_repaint();
             return;
         }
 
@@ -800,7 +1180,7 @@ impl LowLabApp {
         let Some(job) = self.export_job.as_mut() else {
             return;
         };
-        let mut finished_summary = None;
+        let mut finished: Option<ExportCompletion> = None;
         for update in job.handle.drain_updates() {
             match update {
                 ExportUpdate::Progress {
@@ -819,22 +1199,38 @@ impl LowLabApp {
                     failed,
                     destination,
                 } => {
-                    finished_summary = Some(summarize_export(
+                    let summary =
+                        summarize_export(exported, skipped, failed, destination.as_ref());
+                    finished = Some(ExportCompletion {
                         exported,
                         skipped,
                         failed,
-                        destination.as_ref(),
-                    ));
+                        destination,
+                        summary,
+                    });
                 }
             }
         }
-        if let Some(summary) = finished_summary {
+        if let Some(completion) = finished {
             self.export_job = None;
-            self.footer_message = Some(summary);
+            self.footer_message = Some(completion.summary.clone());
+            if let Some(ws) = self.export.as_mut() {
+                ws.on_export_finished(completion);
+            }
             ctx.request_repaint();
         } else if job.handle.is_finished() {
             self.export_job = None;
-            self.footer_message = Some("Export stopped unexpectedly".to_string());
+            let summary = "Export stopped unexpectedly".to_string();
+            self.footer_message = Some(summary.clone());
+            if let Some(ws) = self.export.as_mut() {
+                ws.on_export_finished(ExportCompletion {
+                    exported: 0,
+                    skipped: 0,
+                    failed: 0,
+                    destination: None,
+                    summary,
+                });
+            }
             ctx.request_repaint();
         }
     }
@@ -849,6 +1245,8 @@ impl LowLabApp {
             separate_by_folder,
             show_only_images,
             import_mode: self.preferences.import_mode,
+            import_include_subfolders: self.preferences.import_include_subfolders,
+            import_raw_only: self.preferences.import_raw_only,
             library_sort,
             lensfun_dir: self.preferences.lensfun_dir.clone(),
             export_dir: self.preferences.export_dir.clone(),
@@ -892,15 +1290,260 @@ impl LowLabApp {
         }
     }
 
-    fn ensure_selected_file_opened(&mut self) {
-        let Some(path) = self.file_info.as_ref().map(|info| info.path.clone()) else {
-            return;
-        };
-        if !loader::is_importable_image(&path) {
+    fn leave_develop_cleanup(&mut self) {
+        if self.workspace == Workspace::Stage(Stage::Develop) {
+            self.exit_technical_tools(true);
+            self.wb_ui.wb_pipette_active = false;
+            self.exit_masks_overlay();
+            self.cancel_presets_dialog_if_open();
+        }
+    }
+
+    fn leave_stage_cleanup(&mut self, next: Workspace) {
+        if self.workspace == next {
             return;
         }
-        if self.state.requested_path() != Some(path.as_path()) {
-            self.open_file(path);
+        match self.workspace {
+            Workspace::Stage(Stage::Develop) => self.leave_develop_cleanup(),
+            Workspace::Stage(Stage::Cull) => {
+                // Immediately release preview worker thread and GPU texture;
+                // untrashed Red flags stay silently preserved in sidecars.
+                self.cull = None;
+                self.cull_emptied_by_trash = false;
+            }
+            Workspace::Stage(Stage::Import) => {
+                // Immediately release ThumbWorker, MountWatcher, and session
+                // textures; any running `self.import_job` finishes in background.
+                self.import = None;
+            }
+            Workspace::Stage(Stage::Export) => {
+                // Preserve configured export defaults, then immediately release
+                // any lazily spawned ThumbWorker, MountWatcher, and extra-folder
+                // textures; any running `self.export_job` finishes in background.
+                self.sync_export_preferences_from_workspace();
+                self.export = None;
+            }
+            Workspace::Library | Workspace::Stage(Stage::Gps) => {}
+        }
+    }
+
+    /// Centralized shell navigation for header rail clicks, `Ctrl+0..5`
+    /// shortcuts, Readiness Strip actions, stage handoffs, and empty-Working-Set
+    /// recovery.
+    fn navigate_to(&mut self, target: Workspace, ctx: &egui::Context) {
+        match target {
+            Workspace::Library => {
+                self.leave_stage_cleanup(target);
+                self.workspace = Workspace::Library;
+                self.left_sidebar_open = true;
+                self.develop_empty_working_set = false;
+            }
+            Workspace::Stage(Stage::Import) => {
+                self.leave_stage_cleanup(target);
+                let entering = self.workspace != target;
+                self.workspace = target;
+                if entering {
+                    self.left_sidebar_open = true;
+                }
+                if self.import.is_none() {
+                    self.import = Some(ImportWorkspace::open(
+                        self.sidebar.roots(),
+                        self.preferences.import_mode,
+                        self.preferences.import_include_subfolders,
+                        self.preferences.import_raw_only,
+                        ctx.clone(),
+                    ));
+                }
+            }
+            Workspace::Stage(Stage::Cull) => {
+                let entering = self.workspace != target;
+                self.leave_stage_cleanup(target);
+                self.workspace = target;
+                if entering {
+                    self.left_sidebar_open = true;
+                    self.cull_emptied_by_trash = false;
+                }
+                if self.cull.is_none() && !self.cull_emptied_by_trash {
+                    self.try_open_cull_workspace(ctx);
+                }
+            }
+            Workspace::Stage(Stage::Gps) => {
+                // Muted placeholder until GPX tagging lands.
+            }
+            Workspace::Stage(Stage::Develop) => {
+                let entering = self.workspace != target;
+                self.leave_stage_cleanup(target);
+                self.workspace = target;
+                if entering {
+                    self.left_sidebar_open = false;
+                    self.develop_step = DevelopStep::DEFAULT_ACTIVE;
+                    self.exit_technical_tools(false);
+                    self.wb_ui.wb_pipette_active = false;
+                    self.exit_masks_overlay();
+                }
+                self.ensure_develop_working_set_file_opened();
+            }
+            Workspace::Stage(Stage::Export) => {
+                let entering = self.workspace != target;
+                self.leave_stage_cleanup(target);
+                self.workspace = target;
+                if entering {
+                    self.left_sidebar_open = true;
+                }
+                if self.export.is_none() {
+                    self.export = Some(self.open_export_workspace(ctx));
+                }
+            }
+        }
+    }
+
+    fn try_open_cull_workspace(&mut self, ctx: &egui::Context) -> bool {
+        let cullable = self.library.working_set_images();
+        if cullable.is_empty() {
+            return false;
+        }
+        let mut flags = HashMap::with_capacity(cullable.len());
+        for path in &cullable {
+            flags.insert(path.clone(), self.library.cull_flag(path));
+        }
+        let pending_deletes = self.library.pending_deletes_snapshot();
+        self.cull = Some(CullWorkspace::new(
+            cullable,
+            flags,
+            pending_deletes,
+            ctx.clone(),
+        ));
+        true
+    }
+
+    fn ensure_develop_working_set_file_opened(&mut self) {
+        let working_set = self.library.working_set_images();
+        let selected_candidate = self
+            .file_info
+            .as_ref()
+            .map(|info| info.path.clone())
+            .or_else(|| self.state.current().map(|c| c.path().to_path_buf()))
+            .filter(|path| loader::is_importable_image(path));
+
+        if !working_set.is_empty() {
+            self.develop_empty_working_set = false;
+            let target = selected_candidate
+                .filter(|path| working_set.contains(path))
+                .unwrap_or_else(|| working_set[0].clone());
+            if self.state.requested_path() != Some(target.as_path()) {
+                self.open_file(target);
+            }
+            return;
+        }
+
+        if !self.library.has_source() {
+            if let Some(path) = selected_candidate {
+                self.develop_empty_working_set = false;
+                if self.state.requested_path() != Some(path.as_path()) {
+                    self.open_file(path);
+                }
+                return;
+            }
+        }
+
+        // Active Library Source (or no source) produced an empty Working Set.
+        self.develop_empty_working_set = true;
+    }
+
+    fn handle_cull_outcome(&mut self, cull: CullOutcome, ctx: &egui::Context) {
+        for (path, flag) in cull.flagged {
+            self.library.apply_sidecar_cull(&path, flag);
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    sidecar.set_cull_flag(flag);
+                }
+            }
+            if let Some(worker) = self.sidecar_worker.as_ref() {
+                worker.set_cull_flag(path, flag);
+            } else {
+                self.footer_message =
+                    Some("Cull flag was not saved: sidecar worker unavailable".to_string());
+            }
+        }
+
+        let mut unique_trash = Vec::new();
+        for path in cull.trash_requested {
+            if self.library.mark_pending_delete(path.clone()) {
+                unique_trash.push(path);
+            }
+        }
+        if !unique_trash.is_empty() {
+            if let Some(worker) = self.sidecar_worker.as_ref() {
+                worker.trash_images(unique_trash);
+                ctx.request_repaint();
+            } else {
+                let error = "Sidecar worker unavailable".to_string();
+                for path in unique_trash {
+                    let result = Err(error.clone());
+                    self.library.apply_trashed_file(&path, &result);
+                    if let Some(ws) = self.cull.as_mut() {
+                        ws.on_trash_result(&path, &result);
+                    }
+                }
+                self.footer_message = Some(format!("Could not move to trash: {error}"));
+            }
+        }
+
+        if cull.clear_filters {
+            self.library.clear_filters();
+            let refreshed = self.library.working_set_images();
+            let mut flags = HashMap::with_capacity(refreshed.len());
+            for path in &refreshed {
+                flags.insert(path.clone(), self.library.cull_flag(path));
+            }
+            if let Some(ws) = self.cull.as_mut() {
+                ws.replace_working_set(refreshed, flags);
+            }
+        }
+
+        if cull.handoff_to_develop {
+            // If the user entered Cull under `Flag: Unflagged` (e.g. from the
+            // Readiness Strip) and flagged every photo, clear only the
+            // completed Unflagged filter so surviving photos enter Develop
+            // cleanly without auto-filtering to Green.
+            if self.library.cull_filter() == CullFlagFilter::Unflagged
+                && self.library.working_set_images().is_empty()
+                && self.library.has_any_images()
+            {
+                self.library.clear_cull_filter();
+            }
+            self.navigate_to(Workspace::Stage(Stage::Develop), ctx);
+        }
+    }
+
+    fn handle_empty_recovery(
+        &mut self,
+        stage: Stage,
+        action: EmptyRecoveryAction,
+        ctx: &egui::Context,
+    ) {
+        match action {
+            EmptyRecoveryAction::ClearFilters => {
+                self.library.clear_filters();
+                self.cull_emptied_by_trash = false;
+                self.navigate_to(Workspace::Stage(stage), ctx);
+            }
+            EmptyRecoveryAction::GoToLibrary => {
+                self.navigate_to(Workspace::Library, ctx);
+            }
+            EmptyRecoveryAction::OpenImport => {
+                self.navigate_to(Workspace::Stage(Stage::Import), ctx);
+            }
+            EmptyRecoveryAction::BrowseOtherFolders => {
+                self.left_sidebar_open = true;
+                if let Some(ws) = self.export.as_mut() {
+                    ws.expand_other_folders();
+                }
+            }
         }
     }
 
@@ -917,10 +1560,13 @@ impl LowLabApp {
     }
 
     fn open_file(&mut self, path: PathBuf) {
-        let entering_develop = self.active_tab != MainTab::Develop;
-        self.active_tab = MainTab::Develop;
+        let entering_develop = self.workspace != Workspace::Stage(Stage::Develop);
+        self.leave_stage_cleanup(Workspace::Stage(Stage::Develop));
+        self.workspace = Workspace::Stage(Stage::Develop);
+        self.develop_empty_working_set = false;
         if entering_develop {
             self.develop_step = DevelopStep::DEFAULT_ACTIVE;
+            self.left_sidebar_open = false;
         }
         self.exit_technical_tools(false);
         self.wb_ui.wb_pipette_active = false;
@@ -931,6 +1577,7 @@ impl LowLabApp {
         self.file_info = FileInfo::from_path(&path);
         self.sidebar.select_file(path.clone());
         self.library.ensure_folder_for_file(&path);
+        self.last_develop_working_set_index = self.library.working_set_index(&path);
 
         // Reuse already-loaded sidecar adjustments when opening a file that
         // was selected in Library first, avoiding an extra render pass.
@@ -1000,6 +1647,8 @@ impl LowLabApp {
                             }
                             self.library
                                 .apply_sidecar_rating(&image, sidecar.metadata.rating_override);
+                            self.library
+                                .apply_sidecar_edited(&image, sidecar.has_edits());
                             let adjustments = sidecar
                                 .active_edit()
                                 .map(|edit| edit.adjustments.clone())
@@ -1009,7 +1658,7 @@ impl LowLabApp {
                                 exists,
                                 save_error: None,
                             };
-                            if self.active_tab == MainTab::Develop
+                            if self.workspace == Workspace::Stage(Stage::Develop)
                                 && self.state.requested_path() == Some(image.as_path())
                                 && loader::is_raw_path(&image)
                                 && !self.state.request_matches(&image, &adjustments)
@@ -1059,6 +1708,13 @@ impl LowLabApp {
                 }
                 SidecarUpdate::Trashed { image, result } => {
                     self.library.apply_trashed_file(&image, &result);
+                    if let Some(ws) = self.cull.as_mut() {
+                        ws.on_trash_result(&image, &result);
+                        if ws.is_empty() && !ws.has_pending_deletes() {
+                            self.cull = None;
+                            self.cull_emptied_by_trash = true;
+                        }
+                    }
                     match result {
                         Ok(()) => {
                             self.sidebar.clear_selected_file_if(&image);
@@ -1094,7 +1750,7 @@ impl LowLabApp {
     }
 
     fn active_render_mode(&self) -> RenderMode {
-        if self.active_tab == MainTab::Develop
+        if self.workspace == Workspace::Stage(Stage::Develop)
             && self.develop_step == DevelopStep::Technical
             && self.tech_ui.active_tool == TechnicalTool::Crop
         {
@@ -1161,7 +1817,7 @@ impl LowLabApp {
     }
 
     fn active_overlay_mask_id(&self) -> Option<Uuid> {
-        if self.active_tab == MainTab::Develop
+        if self.workspace == Workspace::Stage(Stage::Develop)
             && self.develop_step == DevelopStep::Masks
             && (self.masks_ui.show_overlay || self.masks_ui.auto_show_overlay)
         {
@@ -1191,15 +1847,19 @@ impl LowLabApp {
             .render_adjustments_with_overlay(path, adjustments, mode, overlay_mask_id);
     }
 
-    fn save_active_sidecar(&self) {
+    fn save_active_sidecar(&mut self) {
         let Some(active) = self.active_sidecar.as_ref() else {
             return;
         };
         let ActiveSidecarState::Ready { sidecar, .. } = &active.state else {
             return;
         };
+        let path = active.path.clone();
+        let has_edits = sidecar.has_edits();
+        let sidecar = sidecar.clone();
+        self.library.apply_sidecar_edited(&path, has_edits);
         if let Some(worker) = self.sidecar_worker.as_ref() {
-            worker.save(active.path.clone(), sidecar.clone());
+            worker.save(path, sidecar);
         }
     }
 
@@ -1450,15 +2110,15 @@ impl LowLabApp {
                             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                             .then_with(|| a.id.cmp(&b.id))
                     });
-                    if let Some(dialog) = self.export_dialog.as_mut() {
-                        dialog.on_preset_saved(id);
+                    if let Some(ws) = self.export.as_mut() {
+                        ws.on_preset_saved(id);
                     }
                     self.footer_message = Some(format!("Saved export preset '{name}'"));
                     ctx.request_repaint();
                 }
                 PresetUpdate::ExportPresetSaved(Err(error)) => {
-                    if let Some(dialog) = self.export_dialog.as_mut() {
-                        dialog.set_preset_error(error.clone());
+                    if let Some(ws) = self.export.as_mut() {
+                        ws.set_preset_error(error.clone());
                     }
                     self.footer_message = Some(format!("Could not save export preset: {error}"));
                     ctx.request_repaint();
@@ -1467,14 +2127,14 @@ impl LowLabApp {
                     match result {
                         Ok(()) => {
                             self.export_presets.retain(|p| p.id != id);
-                            if let Some(dialog) = self.export_dialog.as_mut() {
-                                dialog.on_preset_deleted(&id);
+                            if let Some(ws) = self.export.as_mut() {
+                                ws.on_preset_deleted(&id);
                             }
                             self.footer_message = Some("Deleted export preset".to_string());
                         }
                         Err(error) => {
-                            if let Some(dialog) = self.export_dialog.as_mut() {
-                                dialog.set_preset_error(error.clone());
+                            if let Some(ws) = self.export.as_mut() {
+                                ws.set_preset_error(error.clone());
                             }
                             self.footer_message =
                                 Some(format!("Could not delete export preset: {error}"));
@@ -1645,7 +2305,7 @@ impl LowLabApp {
 
     fn dispatch_initial_file(&mut self) {
         if let Some(path) = self.initial_file.take() {
-            self.open_file(path);
+            self.open_file(resolve_cli_path(path));
         }
     }
 
@@ -1708,45 +2368,120 @@ impl LowLabApp {
         self.uploaded_mask_overlay_generation = self.state.mask_overlay_generation();
     }
 
-    /// Main content: Library grid in Library tab, viewport + filmstrip in Develop tab.
-    fn main_area(&mut self, ui: &mut egui::Ui) -> Option<LibraryAction> {
-        if self.active_tab == MainTab::Library {
-            let action = self
-                .library
-                .show(ui, self.sidebar.selected_file().map(PathBuf::as_path));
-            let cull = self.library.show_cull_dialog(ui.ctx());
-            for (path, flag) in cull.flagged {
-                if let Some(active) = self
-                    .active_sidecar
-                    .as_mut()
-                    .filter(|active| active.path == path)
+    /// Main content: Library grid in Library workspace, Source Grid in Import,
+    /// Review/Summary in Cull, viewport + filmstrip in Develop, Preview Grid in
+    /// Export, or Working Set recovery views when a stage's Working Set is empty.
+    fn main_area(
+        &mut self,
+        ui: &mut egui::Ui,
+        modal_open: bool,
+        export_action: &mut ExportAction,
+    ) -> Option<LibraryAction> {
+        match self.workspace {
+            Workspace::Library => {
+                return self.library.show(
+                    ui,
+                    self.sidebar.selected_file().map(PathBuf::as_path),
+                    self.export_job.is_some(),
+                );
+            }
+            Workspace::Stage(Stage::Import) => {
+                if let Some(ws) = self.import.as_mut() {
+                    import::show_grid(ui, ws);
+                }
+                return None;
+            }
+            Workspace::Stage(Stage::Cull) => {
+                let summary = self.library.working_set_summary();
+                let ready_for_cull =
+                    !self.library.has_active_filters() || self.library.is_metadata_complete();
+                if self.cull.is_none()
+                    && !self.cull_emptied_by_trash
+                    && !summary.is_loading
+                    && ready_for_cull
+                    && summary.visible_count > 0
                 {
-                    if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
-                        sidecar.set_cull_flag(flag);
-                    }
+                    self.try_open_cull_workspace(ui.ctx());
                 }
-                if let Some(worker) = self.sidecar_worker.as_ref() {
-                    worker.set_cull_flag(path, flag);
-                } else {
-                    self.footer_message =
-                        Some("Cull flag was not saved: sidecar worker unavailable".to_string());
+                if let Some(ws) = self.cull.as_mut() {
+                    let outcome = ws.show(ui, self.library.thumbs(), &summary, modal_open);
+                    self.handle_cull_outcome(outcome, ui.ctx());
+                    return None;
                 }
+                if summary.source_label.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Cull").strong());
+                        ui.add_space(6.0);
+                        if matches!(
+                            working_set_chip::show_chip(ui, &summary),
+                            Some(WorkingSetChipAction::ClearFilters)
+                        ) {
+                            self.library.clear_filters();
+                            self.cull_emptied_by_trash = false;
+                            self.navigate_to(Workspace::Stage(Stage::Cull), ui.ctx());
+                        }
+                    });
+                    ui.separator();
+                }
+                let mut recovery_summary = summary;
+                if !ready_for_cull {
+                    recovery_summary.is_loading = true;
+                }
+                if let Some(action) =
+                    working_set_chip::show_empty_recovery(ui, Stage::Cull, &recovery_summary)
+                {
+                    self.handle_empty_recovery(Stage::Cull, action, ui.ctx());
+                }
+                return None;
             }
-            if !cull.trash_requested.is_empty() {
-                if let Some(worker) = self.sidecar_worker.as_ref() {
-                    worker.trash_images(cull.trash_requested);
-                    ui.ctx().request_repaint();
-                } else {
-                    let error = "Sidecar worker unavailable".to_string();
-                    for path in cull.trash_requested {
-                        self.library.apply_trashed_file(&path, &Err(error.clone()));
-                    }
-                    self.footer_message = Some(format!("Could not move to trash: {error}"));
+            Workspace::Stage(Stage::Export) => {
+                let summary = self.library.working_set_summary();
+                if let Some(ws) = self.export.as_mut() {
+                    export_action.merge(export::show_grid(
+                        ui,
+                        ws,
+                        self.library.thumbs(),
+                        &summary,
+                    ));
                 }
+                return None;
             }
-            return action;
+            Workspace::Stage(Stage::Gps) => {
+                return None;
+            }
+            Workspace::Stage(Stage::Develop) => {}
         }
-        self.info_line(ui);
+
+        let summary = self.library.working_set_summary();
+        if self.develop_empty_working_set && !summary.is_loading && summary.visible_count > 0 {
+            self.ensure_develop_working_set_file_opened();
+        }
+        if self.develop_empty_working_set {
+            if summary.source_label.is_some() {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Develop").strong());
+                    ui.add_space(6.0);
+                    if matches!(
+                        working_set_chip::show_chip(ui, &summary),
+                        Some(WorkingSetChipAction::ClearFilters)
+                    ) {
+                        self.library.clear_filters();
+                        self.ensure_develop_working_set_file_opened();
+                    }
+                });
+                ui.separator();
+            }
+            if let Some(action) =
+                working_set_chip::show_empty_recovery(ui, Stage::Develop, &summary)
+            {
+                self.handle_empty_recovery(Stage::Develop, action, ui.ctx());
+            }
+            return None;
+        }
+
+        if self.info_line(ui, &summary) {
+            self.library.clear_filters();
+        }
         ui.separator();
 
         let active_path = self
@@ -1798,9 +2533,17 @@ impl LowLabApp {
         None
     }
 
-    fn info_line(&self, ui: &mut egui::Ui) {
+    /// Renders the Develop info line and right-aligned Working Set chip +
+    /// calculation spinner. Returns `true` if the user clicked `[× Clear]` on
+    /// the Working Set chip.
+    fn info_line(
+        &self,
+        ui: &mut egui::Ui,
+        working_set: &working_set_chip::WorkingSetSummary,
+    ) -> bool {
+        let mut clear_filters = false;
         ui.horizontal(|ui| {
-            ui.set_min_height(18.0);
+            ui.set_min_height(20.0);
             match self.state.status() {
                 LoadStatus::Idle => match self.state.current() {
                     Some(current) => match &current.content {
@@ -1868,8 +2611,7 @@ impl LowLabApp {
                 }
             }
 
-            // Right-aligned live calculation spinner whenever edits, WB
-            // sampling, or preset thumbnails are being computed on the worker.
+            // Right-aligned live calculation spinner + Working Set chip.
             let busy_tooltip = if matches!(self.state.status(), LoadStatus::Loading { .. }) {
                 None
             } else if self.wb_sample_in_flight {
@@ -1881,13 +2623,20 @@ impl LowLabApp {
             } else {
                 None
             };
-            if let Some(tooltip) = busy_tooltip {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(tooltip) = busy_tooltip {
                     ui.add(egui::Spinner::new().size(13.0))
                         .on_hover_text(tooltip);
-                });
-            }
+                }
+                if matches!(
+                    working_set_chip::show_chip(ui, working_set),
+                    Some(WorkingSetChipAction::ClearFilters)
+                ) {
+                    clear_filters = true;
+                }
+            });
         });
+        clear_filters
     }
 
     fn image_view(&mut self, ui: &mut egui::Ui) {
@@ -2133,6 +2882,20 @@ impl LowLabApp {
     }
 }
 
+/// Normalizes a CLI file path so bare/relative arguments like `lowlab photo.NEF`
+/// resolve to an absolute path with a real parent folder (needed for Library
+/// sibling discovery and `SameAsOriginal` export).
+fn resolve_cli_path(path: PathBuf) -> PathBuf {
+    if !path.is_relative() {
+        return path;
+    }
+    std::fs::canonicalize(&path).unwrap_or_else(|_| {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    })
+}
+
 /// File name for the info line; the full path when there is no name.
 fn file_label(path: &Path) -> String {
     path.file_name()
@@ -2156,5 +2919,21 @@ fn open_in_file_manager(path: &Path) {
         Err(error) => {
             eprintln!("[lowlab] could not open {}: {error}", path.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cli_path_turns_relative_filename_into_absolute_path() {
+        let resolved = resolve_cli_path(PathBuf::from("sample_cli_photo.nef"));
+        assert!(resolved.is_absolute());
+        assert!(resolved.parent().is_some_and(|p| !p.as_os_str().is_empty()));
+        assert_eq!(
+            resolved.file_name().and_then(|n| n.to_str()),
+            Some("sample_cli_photo.nef")
+        );
     }
 }

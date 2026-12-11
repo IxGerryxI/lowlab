@@ -404,12 +404,58 @@ pub fn show(
     result
 }
 
+/// Action emitted by the fixed bottom navigation bar in the Develop right sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepNavAction {
+    GoToStep(DevelopStep),
+    NextPhoto,
+    GoToExport,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RightStepButton {
+    label: &'static str,
+    tooltip: String,
+    action: StepNavAction,
+}
+
+fn right_step_button(
+    active_step: DevelopStep,
+    next_photo_name: Option<&str>,
+) -> RightStepButton {
+    if let Some(next_step) = active_step.next_enabled() {
+        RightStepButton {
+            label: "Next",
+            tooltip: next_step.heading().to_string(),
+            action: StepNavAction::GoToStep(next_step),
+        }
+    } else if let Some(name) = next_photo_name {
+        RightStepButton {
+            label: "Next photo",
+            tooltip: format!("Open {name} at 1. Technical"),
+            action: StepNavAction::NextPhoto,
+        }
+    } else {
+        RightStepButton {
+            label: "Export",
+            tooltip: "Open Export for the current Working Set".to_string(),
+            action: StepNavAction::GoToExport,
+        }
+    }
+}
+
 /// Fixed bottom bar for the Develop right sidebar: highlighted Back and Next
 /// buttons with bundled SVG chevron icons, anchored in equal-width slots.
-pub fn show_step_nav_bar(ui: &mut egui::Ui, active_step: DevelopStep) -> Option<DevelopStep> {
+/// On Step 5 (`Effects`), the right button becomes `[ Next photo › ]` to advance
+/// through the Working Set (resetting to Step 1 `Technical`), or `[ Export › ]`
+/// on the last photo in the Working Set.
+pub fn show_step_nav_bar(
+    ui: &mut egui::Ui,
+    active_step: DevelopStep,
+    next_photo_name: Option<&str>,
+) -> Option<StepNavAction> {
     let mut selected = None;
     let prev = active_step.prev_enabled();
-    let next = active_step.next_enabled();
     let gap = 8.0;
 
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -428,21 +474,19 @@ pub fn show_step_nav_bar(ui: &mut egui::Ui, active_step: DevelopStep) -> Option<
             prev.is_some(),
             back_tooltip,
         ) {
-            selected = prev;
+            selected = prev.map(StepNavAction::GoToStep);
         }
 
-        let next_tooltip = next
-            .map(DevelopStep::heading)
-            .unwrap_or("Later steps are not yet enabled");
+        let right = right_step_button(active_step, next_photo_name);
         if highlight_step_button(
             ui,
             button_size,
-            "Next",
+            right.label,
             Chevron::Right,
-            next.is_some(),
-            next_tooltip,
+            true,
+            &right.tooltip,
         ) {
-            selected = next;
+            selected = Some(right.action);
         }
     });
 
@@ -4629,5 +4673,76 @@ mod tests {
         assert_eq!(neutral_tick_value(0.0, 150.0, 0.0), None);
         assert_eq!(neutral_tick_value(0.0, 100.0, 0.0), None);
         assert_eq!(neutral_tick_value(0.0, 100.0, 100.0), None);
+    }
+
+    #[test]
+    fn right_step_button_offers_export_on_last_photo_at_final_step() {
+        let mid = right_step_button(DevelopStep::Technical, Some("b.nef"));
+        assert_eq!(mid.label, "Next");
+        assert_eq!(mid.action, StepNavAction::GoToStep(DevelopStep::ExposureWb));
+
+        let more_photos = right_step_button(DevelopStep::Effects, Some("b.nef"));
+        assert_eq!(more_photos.label, "Next photo");
+        assert_eq!(more_photos.action, StepNavAction::NextPhoto);
+        assert!(more_photos.tooltip.contains("b.nef"));
+
+        let last_photo = right_step_button(DevelopStep::Effects, None);
+        assert_eq!(last_photo.label, "Export");
+        assert_eq!(last_photo.action, StepNavAction::GoToExport);
+    }
+
+    #[test]
+    fn step_nav_bar_emits_go_to_export_when_clicked_on_last_photo() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 60.0));
+        // Warm up layout on frame 1 so widget rects are established.
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::bottom("step-nav-test")
+                    .exact_size(STEP_NAV_BAR_HEIGHT)
+                    .show(ui, |ui| {
+                        assert_eq!(show_step_nav_bar(ui, DevelopStep::Effects, None), None);
+                    });
+            },
+        );
+        output.textures_delta.clear();
+
+        // Click in the right-half button slot (`Export ›`).
+        let click_pos = egui::pos2(225.0, 42.0);
+        let mut emitted = None;
+        for pressed in [true, false] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::bottom("step-nav-test")
+                        .exact_size(STEP_NAV_BAR_HEIGHT)
+                        .show(ui, |ui| {
+                            if let Some(action) = show_step_nav_bar(ui, DevelopStep::Effects, None)
+                            {
+                                emitted = Some(action);
+                            }
+                        });
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert_eq!(emitted, Some(StepNavAction::GoToExport));
     }
 }

@@ -64,6 +64,8 @@ See [MVP.md](MVP.md) § Success Criteria.
 
 ## Documents
 
+- [CONTEXT.md](CONTEXT.md)
+- [adr/](adr/)
 - [MVP.md](MVP.md)
 - [ROADMAP.md](ROADMAP.md)
 - [DECISIONS.md](DECISIONS.md)

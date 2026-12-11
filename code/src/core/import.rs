@@ -193,23 +193,65 @@ impl ImportHandle {
     }
 }
 
+/// Formats a one-line import completion summary for the footer and Import
+/// workspace status bar.
+pub fn summarize_import(
+    imported: usize,
+    skipped: usize,
+    failed: usize,
+    destination: Option<&Path>,
+) -> String {
+    let noun = if imported == 1 { "file" } else { "files" };
+    let mut text = format!("Imported {imported} {noun}");
+    if let Some(destination) = destination {
+        text.push_str(&format!(" to {}", destination.display()));
+    }
+    for (what, count) in [("skipped", skipped), ("failed", failed)] {
+        if count > 0 {
+            text.push_str(&format!(" — {count} {what}"));
+        }
+    }
+    text
+}
+
 /// Starts the import on a background thread. Fails only when the thread
 /// cannot be spawned (the caller shows the error instead of running).
+#[allow(dead_code)]
 pub fn run_import(plan: ImportPlan, settings: ImportSettings) -> Result<ImportHandle, io::Error> {
+    run_import_with_wake(plan, settings, || {})
+}
+
+/// Starts the import on a background thread and invokes `on_update` after
+/// every progress or completion message so the UI wakes without polling spin.
+pub fn run_import_with_wake<F>(
+    plan: ImportPlan,
+    settings: ImportSettings,
+    on_update: F,
+) -> Result<ImportHandle, io::Error>
+where
+    F: Fn() + Send + 'static,
+{
     settings
         .destination_folder()
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let (updates_tx, updates_rx) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("lowlab-import".to_string())
-        .spawn(move || execute_import(plan, settings, updates_tx))?;
+        .spawn(move || execute_import(plan, settings, updates_tx, on_update))?;
     Ok(ImportHandle {
         updates: updates_rx,
         thread: Some(thread),
     })
 }
 
-fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sender<ImportUpdate>) {
+fn execute_import<F>(
+    plan: ImportPlan,
+    settings: ImportSettings,
+    updates: mpsc::Sender<ImportUpdate>,
+    on_update: F,
+) where
+    F: Fn(),
+{
     let total = plan.jobs.len();
     let finish = |imported: usize,
                   skipped: usize,
@@ -225,6 +267,7 @@ fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sen
             destination,
             imported_paths,
         });
+        on_update();
     };
 
     // The subfolder may not exist yet; create the full chain in one call.
@@ -252,7 +295,7 @@ fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sen
         // Re-check the collision window between planning and execution.
         if job.target.exists() || sidecar::sidecar_path(&job.target).exists() {
             skipped += 1;
-            send_progress(&updates, index, total, &job.source);
+            send_progress(&updates, index, total, &job.source, &on_update);
             continue;
         }
         let result = transfer_job(&job, settings.mode);
@@ -269,7 +312,7 @@ fn execute_import(plan: ImportPlan, settings: ImportSettings, updates: mpsc::Sen
                 );
             }
         }
-        send_progress(&updates, index, total, &job.source);
+        send_progress(&updates, index, total, &job.source, &on_update);
     }
 
     finish(
@@ -396,7 +439,15 @@ fn remove_if_present(path: &Path) {
     }
 }
 
-fn send_progress(updates: &mpsc::Sender<ImportUpdate>, index: usize, total: usize, source: &Path) {
+fn send_progress<F>(
+    updates: &mpsc::Sender<ImportUpdate>,
+    index: usize,
+    total: usize,
+    source: &Path,
+    on_update: &F,
+) where
+    F: Fn(),
+{
     let _ = updates.send(ImportUpdate::Progress {
         done: index + 1,
         total,
@@ -405,6 +456,7 @@ fn send_progress(updates: &mpsc::Sender<ImportUpdate>, index: usize, total: usiz
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| source.display().to_string()),
     });
+    on_update();
 }
 
 #[cfg(test)]
@@ -834,6 +886,63 @@ mod tests {
             _ => unreachable!("checked Some above"),
         }
         assert!(sidecar::sidecar_path(&dest_root.join("ok.nef")).exists());
+
+        let _ = fs::remove_dir_all(&source_dir);
+        let _ = fs::remove_dir_all(&dest_root);
+    }
+
+    #[test]
+    fn summarize_import_formats_counts_and_destination() {
+        assert_eq!(
+            summarize_import(1, 0, 0, Some(Path::new("/photos/day1"))),
+            "Imported 1 file to /photos/day1"
+        );
+        assert_eq!(
+            summarize_import(4, 2, 1, Some(Path::new("/photos/day1"))),
+            "Imported 4 files to /photos/day1 — 2 skipped — 1 failed"
+        );
+        assert_eq!(summarize_import(0, 3, 0, None), "Imported 0 files — 3 skipped");
+    }
+
+    #[test]
+    fn run_import_with_wake_notifies_on_progress_and_finish() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let source_dir = temp_dir("wake-src");
+        let dest_root = temp_dir("wake-dst");
+        let a = source_dir.join("a.nef");
+        touch(&a);
+
+        let settings = ImportSettings {
+            library_root: dest_root.clone(),
+            dest_root: dest_root.clone(),
+            subfolder: None,
+            mode: ImportMode::Copy,
+        };
+        let plan = plan_import(std::slice::from_ref(&a), &settings);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wakes);
+        let handle = run_import_with_wake(plan, settings, move || {
+            wake_counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if handle
+                .drain_updates()
+                .iter()
+                .any(|update| matches!(update, ImportUpdate::Finished { .. }))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "import did not finish in time"
+            );
+        }
+        assert!(wakes.load(Ordering::SeqCst) >= 2);
 
         let _ = fs::remove_dir_all(&source_dir);
         let _ = fs::remove_dir_all(&dest_root);

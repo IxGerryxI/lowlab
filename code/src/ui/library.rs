@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
-use crate::core::loader::ImageMetadata;
+use crate::core::loader::{self, ImageMetadata};
 use crate::core::settings::LibrarySort;
 use crate::core::sidecar::CullFlag;
 use crate::core::thumb_worker::{ListingOptions, ThumbResponse, ThumbWorker};
-use crate::ui::cull_dialog::{CullDialog, CullDialogOutcome};
 use crate::ui::icons;
+use crate::ui::working_set_chip::WorkingSetSummary;
 
 const MIN_CELL_EDGE: f32 = 148.0;
 const MAX_CELL_EDGE: f32 = 210.0;
@@ -33,6 +33,121 @@ enum SortBy {
     Rating,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CullFlagFilter {
+    #[default]
+    Any,
+    Unflagged,
+    Green,
+    Yellow,
+    Red,
+    GreenOrYellow,
+}
+
+impl CullFlagFilter {
+    pub const ALL: [Self; 6] = [
+        Self::Any,
+        Self::Unflagged,
+        Self::Green,
+        Self::Yellow,
+        Self::Red,
+        Self::GreenOrYellow,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Unflagged => "Unflagged",
+            Self::Green => "Green",
+            Self::Yellow => "Yellow",
+            Self::Red => "Red",
+            Self::GreenOrYellow => "Green + Yellow",
+        }
+    }
+
+    pub fn matches(self, flag: Option<CullFlag>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Unflagged => flag == Some(CullFlag::None),
+            Self::Green => flag == Some(CullFlag::Green),
+            Self::Yellow => flag == Some(CullFlag::Yellow),
+            Self::Red => flag == Some(CullFlag::Red),
+            Self::GreenOrYellow => matches!(flag, Some(CullFlag::Green | CullFlag::Yellow)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditedFilter {
+    #[default]
+    Any,
+    Edited,
+    Unedited,
+}
+
+impl EditedFilter {
+    pub const ALL: [Self; 3] = [Self::Any, Self::Edited, Self::Unedited];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Edited => "Edited",
+            Self::Unedited => "Unedited",
+        }
+    }
+
+    pub fn matches(self, has_edits: Option<bool>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Edited => has_edits == Some(true),
+            Self::Unedited => has_edits == Some(false),
+        }
+    }
+}
+
+/// Source-level shoot readiness counts computed purely from EXIF and sidecar
+/// data over the whole active Library Source (never narrowed by filters).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadinessCounts {
+    pub total_images: usize,
+    pub scanned: usize,
+    pub unflagged: usize,
+    pub green: usize,
+    pub yellow: usize,
+    pub red: usize,
+    pub edited: usize,
+    /// Readiness hook populated from EXIF/LibRaw GPS presence for the future
+    /// GPS workflow stage.
+    #[allow(dead_code)]
+    pub with_gps: usize,
+}
+
+/// Adaptive suggested next workflow action shown on the right of the
+/// Readiness Strip (ADR-0002).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadinessNextAction {
+    CullUnflagged { count: usize },
+    Develop,
+    ExportEdited { count: usize },
+}
+
+pub fn suggested_next_action(counts: &ReadinessCounts) -> Option<ReadinessNextAction> {
+    if counts.total_images == 0 {
+        return None;
+    }
+    if counts.unflagged > 0 {
+        Some(ReadinessNextAction::CullUnflagged {
+            count: counts.unflagged,
+        })
+    } else if counts.edited == 0 {
+        Some(ReadinessNextAction::Develop)
+    } else {
+        Some(ReadinessNextAction::ExportEdited {
+            count: counts.edited,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum LibrarySource {
     #[default]
@@ -45,6 +160,18 @@ enum LibrarySource {
 pub enum LibraryAction {
     SelectFile(PathBuf),
     OpenFile(PathBuf),
+    EnterCullUnflagged,
+    EnterDevelop,
+    EnterExport,
+}
+
+/// Summary of state changes drained during one `LibraryState::poll` call so
+/// embedded stages (`Cull`, `Export`) can sync freshly scanned sidecar state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LibraryPollOutcome {
+    pub listing_changed: bool,
+    pub cull_flags_changed: bool,
+    pub edits_changed: bool,
 }
 
 pub struct LibraryState {
@@ -57,9 +184,10 @@ pub struct LibraryState {
     metadata: HashMap<PathBuf, ImageMetadata>,
     sidecar_rating_overrides: HashMap<PathBuf, Option<u8>>,
     sidecar_cull_overrides: HashMap<PathBuf, CullFlag>,
+    sidecar_has_edits: HashMap<PathBuf, bool>,
+    has_gps: HashMap<PathBuf, bool>,
     sidecar_errors: HashMap<PathBuf, String>,
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    cull_dialog: Option<CullDialog>,
     pending_deletes: HashSet<PathBuf>,
     visible_files: Vec<PathBuf>,
     files_dirty: bool,
@@ -69,6 +197,8 @@ pub struct LibraryState {
     separate_by_folder: bool,
     show_only_images: bool,
     sort_by: SortBy,
+    cull_filter: CullFlagFilter,
+    edited_filter: EditedFilter,
     camera_filter: Option<String>,
     lens_filter: Option<String>,
     minimum_rating: Option<u8>,
@@ -98,9 +228,10 @@ impl LibraryState {
             metadata: HashMap::new(),
             sidecar_rating_overrides: HashMap::new(),
             sidecar_cull_overrides: HashMap::new(),
+            sidecar_has_edits: HashMap::new(),
+            has_gps: HashMap::new(),
             sidecar_errors: HashMap::new(),
             thumbs: HashMap::new(),
-            cull_dialog: None,
             pending_deletes: HashSet::new(),
             visible_files: Vec::new(),
             files_dirty: false,
@@ -113,6 +244,8 @@ impl LibraryState {
                 LibrarySort::CaptureDate => SortBy::Date,
                 LibrarySort::Rating => SortBy::Rating,
             },
+            cull_filter: CullFlagFilter::Any,
+            edited_filter: EditedFilter::Any,
             camera_filter: None,
             lens_filter: None,
             minimum_rating: None,
@@ -121,18 +254,218 @@ impl LibraryState {
 
     pub fn request_folder(&mut self, folder: PathBuf) {
         self.source = LibrarySource::Folder(folder);
-        self.cull_dialog = None;
         self.request_listing();
     }
 
     pub fn request_recent_imports(&mut self, files: Vec<PathBuf>) {
         self.source = LibrarySource::RecentImports(files);
-        self.cull_dialog = None;
         self.request_listing();
     }
 
     pub fn is_recent_imports(&self) -> bool {
         matches!(self.source, LibrarySource::RecentImports(_))
+    }
+
+    pub fn has_source(&self) -> bool {
+        !matches!(self.source, LibrarySource::None)
+    }
+
+    pub fn cull_filter(&self) -> CullFlagFilter {
+        self.cull_filter
+    }
+
+    pub fn clear_cull_filter(&mut self) {
+        if self.cull_filter != CullFlagFilter::Any {
+            self.cull_filter = CullFlagFilter::Any;
+            self.files_dirty = true;
+        }
+    }
+
+    pub fn has_any_images(&self) -> bool {
+        self.files
+            .iter()
+            .any(|path| loader::is_importable_image(path))
+    }
+
+    pub fn thumbs(&self) -> &HashMap<PathBuf, Option<egui::TextureHandle>> {
+        &self.thumbs
+    }
+
+    pub fn pending_deletes_snapshot(&self) -> HashSet<PathBuf> {
+        self.pending_deletes.clone()
+    }
+
+    pub fn mark_pending_delete(&mut self, path: PathBuf) -> bool {
+        self.pending_deletes.insert(path)
+    }
+
+    pub fn has_active_filters(&self) -> bool {
+        self.cull_filter != CullFlagFilter::Any
+            || self.edited_filter != EditedFilter::Any
+            || self.camera_filter.is_some()
+            || self.lens_filter.is_some()
+            || self.minimum_rating.is_some()
+    }
+
+    pub fn clear_filters(&mut self) {
+        if self.has_active_filters() {
+            self.cull_filter = CullFlagFilter::Any;
+            self.edited_filter = EditedFilter::Any;
+            self.camera_filter = None;
+            self.lens_filter = None;
+            self.minimum_rating = None;
+            self.files_dirty = true;
+        }
+    }
+
+    /// Applies `Flag: Unflagged` cleanly (clearing competing filters so the
+    /// resulting Working Set matches the Readiness Strip's unflagged count).
+    pub fn apply_unflagged_cull_filter(&mut self) {
+        self.cull_filter = CullFlagFilter::Unflagged;
+        self.edited_filter = EditedFilter::Any;
+        self.camera_filter = None;
+        self.lens_filter = None;
+        self.minimum_rating = None;
+        self.visible_files = self.filtered_sorted_files();
+        self.files_dirty = false;
+    }
+
+    fn filter_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.cull_filter != CullFlagFilter::Any {
+            parts.push(self.cull_filter.label().to_string());
+        }
+        if self.edited_filter != EditedFilter::Any {
+            parts.push(self.edited_filter.label().to_string());
+        }
+        if let Some(camera) = self.camera_filter.as_deref() {
+            parts.push(camera.to_string());
+        }
+        if let Some(lens) = self.lens_filter.as_deref() {
+            parts.push(lens.to_string());
+        }
+        if let Some(min_rating) = self.minimum_rating {
+            parts.push(format!("{min_rating}+★"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    fn ensure_visible_fresh(&mut self) {
+        if self.files_dirty {
+            self.visible_files = self.filtered_sorted_files();
+            self.files_dirty = false;
+        }
+    }
+
+    /// Ordered list of importable images currently in the Working Set.
+    pub fn working_set_images(&mut self) -> Vec<PathBuf> {
+        self.ensure_visible_fresh();
+        self.visible_files
+            .iter()
+            .filter(|path| loader::is_importable_image(path))
+            .cloned()
+            .collect()
+    }
+
+    /// 0-based index of `path` within the ordered Working Set images, if present.
+    pub fn working_set_index(&mut self, path: &Path) -> Option<usize> {
+        self.ensure_visible_fresh();
+        self.visible_files
+            .iter()
+            .filter(|candidate| loader::is_importable_image(candidate))
+            .position(|candidate| candidate.as_path() == path)
+    }
+
+    /// Next importable image in the Working Set after `current`.
+    /// When `current` left the Working Set mid-edit (e.g., editing a photo
+    /// while `Edited: Unedited` is active), `fallback_index` selects the next
+    /// remaining photo at that slot so Step 5 `[ Next photo → ]` stays fluid.
+    pub fn next_working_set_image(
+        &mut self,
+        current: &Path,
+        fallback_index: Option<usize>,
+    ) -> Option<PathBuf> {
+        let images = self.working_set_images();
+        if let Some(pos) = images.iter().position(|path| path.as_path() == current) {
+            return images.get(pos + 1).cloned();
+        }
+        let fallback = fallback_index?;
+        images
+            .get(fallback)
+            .filter(|path| path.as_path() != current)
+            .cloned()
+    }
+
+    /// Snapshot of the current Library Source, filters, and counts for the
+    /// reusable Working Set chip and empty-Working-Set recovery screens.
+    pub fn working_set_summary(&mut self) -> WorkingSetSummary {
+        self.ensure_visible_fresh();
+        let (source_label, source_tooltip, is_recent_imports) = match &self.source {
+            LibrarySource::None => (None, None, false),
+            LibrarySource::Folder(folder) => {
+                let label = folder
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| folder.display().to_string());
+                (Some(label), Some(folder.display().to_string()), false)
+            }
+            LibrarySource::RecentImports(_) => (
+                Some("Recently Imported".to_string()),
+                Some("Files imported in the last 24 hours".to_string()),
+                true,
+            ),
+        };
+        let total_count = self
+            .files
+            .iter()
+            .filter(|path| loader::is_importable_image(path))
+            .count();
+        let visible_count = self
+            .visible_files
+            .iter()
+            .filter(|path| loader::is_importable_image(path))
+            .count();
+        let is_loading = matches!(self.status, ListingState::Loading)
+            || (!self.metadata_complete && visible_count == 0 && self.has_active_filters());
+
+        WorkingSetSummary {
+            source_label,
+            source_tooltip,
+            filter_summary: self.filter_summary(),
+            visible_count,
+            total_count,
+            is_loading,
+            is_recent_imports,
+        }
+    }
+
+    /// Source-level readiness counts across all importable images in the
+    /// active Library Source (never narrowed by active filters).
+    pub fn readiness_counts(&self) -> ReadinessCounts {
+        let mut counts = ReadinessCounts::default();
+        for path in &self.files {
+            if !loader::is_importable_image(path) {
+                continue;
+            }
+            counts.total_images += 1;
+            if let Some(flag) = self.sidecar_cull_overrides.get(path).copied() {
+                counts.scanned += 1;
+                match flag {
+                    CullFlag::None => counts.unflagged += 1,
+                    CullFlag::Green => counts.green += 1,
+                    CullFlag::Yellow => counts.yellow += 1,
+                    CullFlag::Red => counts.red += 1,
+                }
+            }
+            if self.sidecar_has_edits.get(path).copied() == Some(true) {
+                counts.edited += 1;
+            }
+            if self.has_gps.get(path).copied() == Some(true) {
+                counts.with_gps += 1;
+            }
+        }
+        counts
     }
 
     pub fn folder(&self) -> Option<&Path> {
@@ -185,6 +518,10 @@ impl LibraryState {
         matches!(self.status, ListingState::Loading)
     }
 
+    pub fn is_metadata_complete(&self) -> bool {
+        self.metadata_complete
+    }
+
     pub fn persistent_settings(&self) -> (bool, bool, bool, LibrarySort) {
         (
             self.include_subfolders,
@@ -207,11 +544,15 @@ impl LibraryState {
         self.files_dirty = true;
     }
 
-    #[allow(dead_code)]
     pub fn apply_sidecar_cull(&mut self, path: &Path, flag: CullFlag) {
         self.sidecar_cull_overrides.insert(path.to_path_buf(), flag);
-        if let Some(dialog) = self.cull_dialog.as_mut() {
-            dialog.set_flag(path, flag);
+        self.files_dirty = true;
+    }
+
+    pub fn apply_sidecar_edited(&mut self, path: &Path, has_edits: bool) {
+        let previous = self.sidecar_has_edits.insert(path.to_path_buf(), has_edits);
+        if previous != Some(has_edits) {
+            self.files_dirty = true;
         }
     }
 
@@ -222,17 +563,34 @@ impl LibraryState {
             .unwrap_or(CullFlag::None)
     }
 
+    pub fn is_edited(&self, path: &Path) -> bool {
+        self.sidecar_has_edits.get(path).copied() == Some(true)
+    }
+
+    /// Subset of the active Working Set whose sidecars currently record edits.
+    pub fn working_set_edited_paths(&mut self) -> HashSet<PathBuf> {
+        self.ensure_visible_fresh();
+        self.visible_files
+            .iter()
+            .filter(|path| loader::is_importable_image(path) && self.is_edited(path))
+            .cloned()
+            .collect()
+    }
+
     #[allow(dead_code)]
     pub fn thumb_texture(&self, path: &Path) -> Option<egui::TextureHandle> {
         self.thumbs.get(path).and_then(Clone::clone)
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    /// Drains pending thumbnail and metadata responses, reporting which
+    /// Working Set facets updated so embedded stages can stay in sync.
+    pub fn poll(&mut self, ctx: &egui::Context) -> LibraryPollOutcome {
         let Some(worker) = self.worker.as_ref() else {
-            return;
+            return LibraryPollOutcome::default();
         };
         let responses = worker.drain_responses();
         let changed = !responses.is_empty();
+        let mut outcome = LibraryPollOutcome::default();
         for response in responses {
             match response {
                 ThumbResponse::Listing {
@@ -249,6 +607,7 @@ impl LibraryState {
                         Some(error) => ListingState::Failed(error),
                         None => ListingState::Ready,
                     };
+                    outcome.listing_changed = true;
                 }
                 ThumbResponse::Thumb {
                     generation,
@@ -271,6 +630,8 @@ impl LibraryState {
                     metadata,
                     sidecar_rating_override,
                     sidecar_cull,
+                    sidecar_has_edits,
+                    has_gps,
                     sidecar_error,
                 } if generation == self.generation => {
                     if let Some(metadata) = metadata {
@@ -290,7 +651,13 @@ impl LibraryState {
                     }
                     if let Some(flag) = sidecar_cull {
                         self.sidecar_cull_overrides.insert(path.clone(), flag);
+                        outcome.cull_flags_changed = true;
                     }
+                    if let Some(edited) = sidecar_has_edits {
+                        self.sidecar_has_edits.insert(path.clone(), edited);
+                        outcome.edits_changed = true;
+                    }
+                    self.has_gps.insert(path.clone(), has_gps);
                     if let Some(error) = sidecar_error {
                         self.sidecar_errors.insert(path.clone(), error.clone());
                         eprintln!(
@@ -298,10 +665,14 @@ impl LibraryState {
                             path.display()
                         );
                     }
+                    if self.has_active_filters() {
+                        self.files_dirty = true;
+                    }
                 }
                 ThumbResponse::Complete { generation } if generation == self.generation => {
                     self.metadata_complete = true;
                     self.files_dirty = true;
+                    outcome.listing_changed = true;
                 }
                 _ => {}
             }
@@ -309,14 +680,17 @@ impl LibraryState {
         if changed {
             ctx.request_repaint();
         }
+        outcome
     }
 
-    /// Returns a file selection or open action when the user interacts with a cell.
+    /// Returns a file selection, open, or suggested-next-stage action.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         selected_file: Option<&Path>,
+        export_running: bool,
     ) -> Option<LibraryAction> {
+        let mut strip_action = None;
         match &self.source {
             LibrarySource::Folder(folder) => {
                 ui.heading(folder.display().to_string());
@@ -326,10 +700,18 @@ impl LibraryState {
             }
             LibrarySource::None => {}
         }
+
+        if matches!(self.status, ListingState::Ready) {
+            self.ensure_visible_fresh();
+            strip_action = self.readiness_strip(ui, export_running);
+        }
+
         let old_include_subfolders = self.include_subfolders;
         let old_show_only_images = self.show_only_images;
         let old_filters = (
             self.sort_by,
+            self.cull_filter,
+            self.edited_filter,
             self.camera_filter.clone(),
             self.lens_filter.clone(),
             self.minimum_rating,
@@ -338,6 +720,8 @@ impl LibraryState {
         if old_filters
             != (
                 self.sort_by,
+                self.cull_filter,
+                self.edited_filter,
                 self.camera_filter.clone(),
                 self.lens_filter.clone(),
                 self.minimum_rating,
@@ -361,7 +745,7 @@ impl LibraryState {
         match &self.status {
             ListingState::NoFolder => {
                 empty_hint(ui, "Select a folder in the Folders panel.");
-                return None;
+                return strip_action;
             }
             ListingState::Loading => {
                 ui.horizontal(|ui| {
@@ -373,25 +757,22 @@ impl LibraryState {
                     };
                     ui.label(message);
                 });
-                return None;
+                return strip_action;
             }
             ListingState::Failed(error) => {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
-                return None;
+                return strip_action;
             }
             ListingState::Ready => {}
         }
 
-        if self.files_dirty {
-            self.visible_files = self.filtered_sorted_files();
-            self.files_dirty = false;
-        }
+        self.ensure_visible_fresh();
         if self.visible_files.is_empty() && !self.metadata_complete {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Reading image metadata…");
             });
-            return None;
+            return strip_action;
         }
         if self.visible_files.is_empty() {
             let hint = if self.is_recent_imports() && self.files.is_empty() {
@@ -400,7 +781,7 @@ impl LibraryState {
                 "No files match these filters."
             };
             empty_hint(ui, hint);
-            return None;
+            return strip_action;
         }
         if !self.metadata_complete {
             ui.label(
@@ -420,16 +801,18 @@ impl LibraryState {
             ui.ctx().request_repaint();
         }
 
-        let mut action = None;
+        let mut action = strip_action;
         egui::ScrollArea::vertical()
             .id_salt("library-grid-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.separate_by_folder {
+                let grid_action = if self.separate_by_folder {
+                    let mut grouped_action = None;
                     match &self.source {
                         LibrarySource::Folder(folder) => {
                             let (direct, groups) = group_files(folder, &self.visible_files);
-                            action = self.show_file_group(ui, direct.iter().copied(), selected_file);
+                            grouped_action =
+                                self.show_file_group(ui, direct.iter().copied(), selected_file);
                             for (path, group) in groups {
                                 ui.add_space(10.0);
                                 ui.heading(
@@ -440,8 +823,8 @@ impl LibraryState {
                                 if let Some(group_action) =
                                     self.show_file_group(ui, group.iter().copied(), selected_file)
                                 {
-                                    if action.is_none() {
-                                        action = Some(group_action);
+                                    if grouped_action.is_none() {
+                                        grouped_action = Some(group_action);
                                     }
                                 }
                             }
@@ -456,19 +839,249 @@ impl LibraryState {
                                 if let Some(group_action) =
                                     self.show_file_group(ui, group.iter().copied(), selected_file)
                                 {
-                                    if action.is_none() {
-                                        action = Some(group_action);
+                                    if grouped_action.is_none() {
+                                        grouped_action = Some(group_action);
                                     }
                                 }
                             }
                         }
                         LibrarySource::None => {}
                     }
+                    grouped_action
                 } else {
-                    action = self.show_file_group(ui, self.visible_files.iter(), selected_file);
+                    self.show_file_group(ui, self.visible_files.iter(), selected_file)
+                };
+                if action.is_none() {
+                    action = grid_action;
                 }
             });
         action
+    }
+
+    /// Single-line shoot Readiness Strip rendered at the top of Library.
+    /// Counts always reflect the full active Library Source; clicking a
+    /// segment toggles or switches its filter cleanly.
+    fn readiness_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        export_running: bool,
+    ) -> Option<LibraryAction> {
+        let counts = self.readiness_counts();
+        if counts.total_images == 0 {
+            return None;
+        }
+        let visible_images = self
+            .visible_files
+            .iter()
+            .filter(|path| loader::is_importable_image(path))
+            .count();
+        let filtered = self.has_active_filters();
+        let next_action = self
+            .metadata_complete
+            .then(|| suggested_next_action(&counts))
+            .flatten();
+
+        let mut action = None;
+        let visuals = ui.visuals().clone();
+
+        ui.add_space(2.0);
+        egui::Frame::NONE
+            .fill(visuals.widgets.noninteractive.weak_bg_fill)
+            .stroke(visuals.widgets.noninteractive.bg_stroke)
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // Source total or "Showing X of Y" when filtered.
+                    if filtered {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Showing {visible_images} of {}",
+                                counts.total_images
+                            ))
+                            .strong()
+                            .small()
+                            .color(visuals.selection.stroke.color),
+                        );
+                        if readiness_segment_button(
+                            ui,
+                            "× Clear",
+                            false,
+                            None,
+                            "Clear all active filters",
+                        ) {
+                            self.clear_filters();
+                        }
+                    } else {
+                        let noun = if counts.total_images == 1 {
+                            "photo"
+                        } else {
+                            "photos"
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{} {noun}", counts.total_images))
+                                .strong()
+                                .small(),
+                        );
+                    }
+
+                    ui.label(egui::RichText::new("·").weak());
+
+                    // Clickable Cull segments.
+                    if counts.unflagged > 0
+                        || self.cull_filter == CullFlagFilter::Unflagged
+                        || (counts.green + counts.yellow + counts.red == 0)
+                    {
+                        let active = self.cull_filter == CullFlagFilter::Unflagged;
+                        if readiness_segment_button(
+                            ui,
+                            &format!("{} unflagged", counts.unflagged),
+                            active,
+                            None,
+                            "Filter Working Set to unflagged photos",
+                        ) {
+                            self.toggle_readiness_cull_filter(CullFlagFilter::Unflagged);
+                        }
+                    }
+
+                    for (count, filter, flag, tip) in [
+                        (
+                            counts.green,
+                            CullFlagFilter::Green,
+                            CullFlag::Green,
+                            "Filter Working Set to Green-flagged photos",
+                        ),
+                        (
+                            counts.yellow,
+                            CullFlagFilter::Yellow,
+                            CullFlag::Yellow,
+                            "Filter Working Set to Yellow-flagged photos",
+                        ),
+                        (
+                            counts.red,
+                            CullFlagFilter::Red,
+                            CullFlag::Red,
+                            "Filter Working Set to Red-flagged photos",
+                        ),
+                    ] {
+                        if count > 0 {
+                            let active = self.cull_filter == filter;
+                            if readiness_segment_button(
+                                ui,
+                                &count.to_string(),
+                                active,
+                                Some(flag_dot_color(flag)),
+                                tip,
+                            ) {
+                                self.toggle_readiness_cull_filter(filter);
+                            }
+                        }
+                    }
+
+                    ui.label(egui::RichText::new("·").weak());
+
+                    // Clickable Edited segment.
+                    let edited_active = self.edited_filter == EditedFilter::Edited;
+                    if readiness_segment_button(
+                        ui,
+                        &format!("{} edited", counts.edited),
+                        edited_active,
+                        None,
+                        "Filter Working Set to edited photos",
+                    ) {
+                        self.toggle_readiness_edited_filter(EditedFilter::Edited);
+                    }
+
+                    if !self.metadata_complete {
+                        ui.add_space(4.0);
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Scanning {}/{}…",
+                                counts.scanned, counts.total_images
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                    }
+
+                    // Right-aligned adaptive suggested next action.
+                    if let Some(suggested) = next_action {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let (label, enabled, tooltip, target) = match suggested {
+                                    ReadinessNextAction::CullUnflagged { count } => (
+                                        format!("Cull {count} unflagged →"),
+                                        true,
+                                        "Filter to unflagged photos and open Cull",
+                                        LibraryAction::EnterCullUnflagged,
+                                    ),
+                                    ReadinessNextAction::Develop => (
+                                        "Develop →".to_string(),
+                                        true,
+                                        "Open Working Set in Develop",
+                                        LibraryAction::EnterDevelop,
+                                    ),
+                                    ReadinessNextAction::ExportEdited { count } => (
+                                        format!("Export {count} edited →"),
+                                        !export_running,
+                                        if export_running {
+                                            "Export already in progress"
+                                        } else {
+                                            "Open Export for edited photos"
+                                        },
+                                        LibraryAction::EnterExport,
+                                    ),
+                                };
+                                let prev_pad = ui.spacing().button_padding;
+                                ui.spacing_mut().button_padding = egui::vec2(10.0, 3.0);
+                                let button = egui::Button::new(
+                                    egui::RichText::new(label).small().strong(),
+                                )
+                                .fill(if enabled {
+                                    visuals.selection.bg_fill
+                                } else {
+                                    visuals.widgets.noninteractive.bg_fill
+                                });
+                                let resp = ui
+                                    .add_enabled(enabled, button)
+                                    .on_hover_text(tooltip)
+                                    .on_disabled_hover_text(tooltip);
+                                ui.spacing_mut().button_padding = prev_pad;
+                                if resp.clicked() {
+                                    action = Some(target);
+                                }
+                            },
+                        );
+                    }
+                });
+            });
+        ui.add_space(4.0);
+        action
+    }
+
+    fn toggle_readiness_cull_filter(&mut self, filter: CullFlagFilter) {
+        if self.cull_filter == filter {
+            self.cull_filter = CullFlagFilter::Any;
+        } else {
+            self.cull_filter = filter;
+            self.edited_filter = EditedFilter::Any;
+        }
+        self.files_dirty = true;
+    }
+
+    fn toggle_readiness_edited_filter(&mut self, filter: EditedFilter) {
+        if self.edited_filter == filter {
+            self.edited_filter = EditedFilter::Any;
+        } else {
+            self.edited_filter = filter;
+            self.cull_filter = CullFlagFilter::Any;
+        }
+        self.files_dirty = true;
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -501,6 +1114,40 @@ impl LibraryState {
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                     });
 
+                    ui.vertical(|ui| {
+                        ui.label("Cull Flag");
+                        egui::ComboBox::from_id_salt("library-cull-flag")
+                            .selected_text(self.cull_filter.label())
+                            .show_ui(ui, |ui| {
+                                for option in CullFlagFilter::ALL {
+                                    ui.selectable_value(
+                                        &mut self.cull_filter,
+                                        option,
+                                        option.label(),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    });
+
+                    ui.vertical(|ui| {
+                        ui.label("Edited");
+                        egui::ComboBox::from_id_salt("library-edited")
+                            .selected_text(self.edited_filter.label())
+                            .show_ui(ui, |ui| {
+                                for option in EditedFilter::ALL {
+                                    ui.selectable_value(
+                                        &mut self.edited_filter,
+                                        option,
+                                        option.label(),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    });
+
                     choice_filter(ui, "Camera", &self.camera_choices, &mut self.camera_filter);
                     choice_filter(ui, "Lens", &self.lens_choices, &mut self.lens_filter);
                     ui.vertical(|ui| {
@@ -523,26 +1170,20 @@ impl LibraryState {
                             .response
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                     });
-                    if icons::cull_button(ui).clicked() {
-                        self.open_cull_dialog();
+                    if self.has_active_filters() {
+                        ui.vertical(|ui| {
+                            ui.label(" ");
+                            if ui
+                                .button("Clear filters")
+                                .on_hover_text("Reset all active Library filters")
+                                .clicked()
+                            {
+                                self.clear_filters();
+                            }
+                        });
                     }
                 });
             });
-    }
-
-    fn open_cull_dialog(&mut self) {
-        if self.visible_files.is_empty() {
-            return;
-        }
-        let mut flags = HashMap::new();
-        for path in &self.visible_files {
-            flags.insert(path.clone(), self.cull_flag(path));
-        }
-        self.cull_dialog = Some(CullDialog::new(
-            self.visible_files.clone(),
-            flags,
-            self.pending_deletes.clone(),
-        ));
     }
 
     pub fn cull_flag_override(&self, path: &Path) -> Option<CullFlag> {
@@ -553,28 +1194,8 @@ impl LibraryState {
         !self.pending_deletes.is_empty()
     }
 
-    pub fn show_cull_dialog(&mut self, ctx: &egui::Context) -> CullDialogOutcome {
-        let Some(dialog) = self.cull_dialog.as_mut() else {
-            return CullDialogOutcome::default();
-        };
-        let mut outcome = dialog.show(ctx, &self.thumbs);
-        for (path, flag) in &outcome.flagged {
-            self.sidecar_cull_overrides.insert(path.clone(), *flag);
-        }
-        outcome
-            .trash_requested
-            .retain(|path| self.pending_deletes.insert(path.clone()));
-        if outcome.closed {
-            self.cull_dialog = None;
-        }
-        outcome
-    }
-
     pub fn apply_trashed_file(&mut self, path: &Path, result: &Result<(), String>) {
         self.pending_deletes.remove(path);
-        if let Some(dialog) = self.cull_dialog.as_mut() {
-            dialog.on_trash_result(path, result);
-        }
         if result.is_err() {
             return;
         }
@@ -584,7 +1205,10 @@ impl LibraryState {
         self.metadata.remove(path);
         self.sidecar_rating_overrides.remove(path);
         self.sidecar_cull_overrides.remove(path);
+        self.sidecar_has_edits.remove(path);
+        self.has_gps.remove(path);
         self.sidecar_errors.remove(path);
+        self.files_dirty = true;
         if let LibrarySource::RecentImports(requested) = &mut self.source {
             requested.retain(|file| file != path);
         }
@@ -595,13 +1219,18 @@ impl LibraryState {
             .files
             .iter()
             .filter(|path| {
-                matches_metadata_filters(
-                    self.metadata.get(*path),
-                    self.camera_filter.as_deref(),
-                    self.lens_filter.as_deref(),
-                    self.minimum_rating,
-                    self.effective_rating(path),
-                )
+                self.cull_filter
+                    .matches(self.sidecar_cull_overrides.get(*path).copied())
+                    && self
+                        .edited_filter
+                        .matches(self.sidecar_has_edits.get(*path).copied())
+                    && matches_metadata_filters(
+                        self.metadata.get(*path),
+                        self.camera_filter.as_deref(),
+                        self.lens_filter.as_deref(),
+                        self.minimum_rating,
+                        self.effective_rating(path),
+                    )
             })
             .cloned()
             .collect();
@@ -776,6 +1405,8 @@ impl LibraryState {
         self.metadata.clear();
         self.sidecar_rating_overrides.clear();
         self.sidecar_cull_overrides.clear();
+        self.sidecar_has_edits.clear();
+        self.has_gps.clear();
         self.sidecar_errors.clear();
         self.visible_files.clear();
         self.files_dirty = false;
@@ -785,6 +1416,7 @@ impl LibraryState {
         let options = ListingOptions {
             include_subfolders: self.include_subfolders,
             images_only: self.show_only_images,
+            raw_only: false,
             include_metadata: true,
         };
         match &self.source {
@@ -823,6 +1455,67 @@ impl LibraryState {
             Some(None) | None => self.metadata.get(path).and_then(|metadata| metadata.rating),
         }
     }
+}
+
+fn flag_dot_color(flag: CullFlag) -> egui::Color32 {
+    match flag {
+        CullFlag::Red => egui::Color32::from_rgb(220, 60, 60),
+        CullFlag::Yellow => egui::Color32::from_rgb(220, 180, 40),
+        CullFlag::Green => egui::Color32::from_rgb(70, 170, 80),
+        CullFlag::None => egui::Color32::GRAY,
+    }
+}
+
+fn readiness_segment_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    dot_color: Option<egui::Color32>,
+    tooltip: &str,
+) -> bool {
+    let font_id = egui::TextStyle::Small.resolve(ui.style());
+    let text_color = if active {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id, text_color);
+    let dot_space = if dot_color.is_some() { 12.0 } else { 0.0 };
+    let size = egui::vec2(galley.size().x + dot_space + 12.0, 20.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+
+    let visuals = ui.visuals();
+    let (fill, stroke) = if active {
+        (
+            visuals.selection.bg_fill.gamma_multiply(0.65),
+            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+        )
+    } else if response.hovered() {
+        (visuals.widgets.hovered.bg_fill, visuals.widgets.hovered.bg_stroke)
+    } else {
+        (egui::Color32::TRANSPARENT, egui::Stroke::NONE)
+    };
+    let painter = ui.painter();
+    if fill != egui::Color32::TRANSPARENT {
+        painter.rect_filled(rect, 3.0, fill);
+    }
+    if stroke != egui::Stroke::NONE {
+        painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
+    }
+
+    let mut x = rect.left() + 6.0;
+    if let Some(color) = dot_color {
+        painter.circle_filled(egui::pos2(x + 3.5, rect.center().y), 3.5, color);
+        x += 11.0;
+    }
+    let text_pos = egui::pos2(x, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, text_color);
+    response.clicked()
 }
 
 fn choice_filter(
@@ -1056,7 +1749,9 @@ mod tests {
             || !library.thumbs.contains_key(&image_path))
             && Instant::now() < deadline
         {
-            let mut output = context.run_ui(egui::RawInput::default(), |ui| library.poll(ui.ctx()));
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                library.poll(ui.ctx());
+            });
             output.textures_delta.clear();
             thread::sleep(Duration::from_millis(5));
         }
@@ -1077,7 +1772,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = context.run_ui(input, |ui| {
-            let _ = library.show(ui, None);
+            let _ = library.show(ui, None, false);
         });
         output.textures_delta.clear();
         assert_eq!(library.visible_files, vec![image_path.clone()]);
@@ -1111,5 +1806,123 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[&PathBuf::from("/photos/shoot1")], vec![&file_a]);
         assert_eq!(groups[&PathBuf::from("/photos/shoot2")], vec![&file_b]);
+    }
+
+    #[test]
+    fn cull_flag_and_edited_filters_match_expected_variants() {
+        assert!(CullFlagFilter::Any.matches(None));
+        assert!(CullFlagFilter::Unflagged.matches(Some(CullFlag::None)));
+        assert!(!CullFlagFilter::Unflagged.matches(None));
+        assert!(!CullFlagFilter::Unflagged.matches(Some(CullFlag::Green)));
+        assert!(CullFlagFilter::Green.matches(Some(CullFlag::Green)));
+        assert!(CullFlagFilter::Yellow.matches(Some(CullFlag::Yellow)));
+        assert!(CullFlagFilter::Red.matches(Some(CullFlag::Red)));
+        assert!(CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::Green)));
+        assert!(CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::Yellow)));
+        assert!(!CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::Red)));
+        assert!(!CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::None)));
+
+        assert!(EditedFilter::Any.matches(None));
+        assert!(EditedFilter::Edited.matches(Some(true)));
+        assert!(!EditedFilter::Edited.matches(Some(false)));
+        assert!(!EditedFilter::Edited.matches(None));
+        assert!(EditedFilter::Unedited.matches(Some(false)));
+        assert!(!EditedFilter::Unedited.matches(Some(true)));
+        assert!(!EditedFilter::Unedited.matches(None));
+    }
+
+    #[test]
+    fn suggested_next_action_adapts_from_earliest_incomplete_stage() {
+        assert_eq!(suggested_next_action(&ReadinessCounts::default()), None);
+
+        let with_unflagged = ReadinessCounts {
+            total_images: 10,
+            scanned: 10,
+            unflagged: 4,
+            green: 4,
+            yellow: 2,
+            red: 0,
+            edited: 3,
+            with_gps: 0,
+        };
+        assert_eq!(
+            suggested_next_action(&with_unflagged),
+            Some(ReadinessNextAction::CullUnflagged { count: 4 })
+        );
+
+        let culled_unedited = ReadinessCounts {
+            total_images: 10,
+            scanned: 10,
+            unflagged: 0,
+            green: 7,
+            yellow: 3,
+            red: 0,
+            edited: 0,
+            with_gps: 0,
+        };
+        assert_eq!(
+            suggested_next_action(&culled_unedited),
+            Some(ReadinessNextAction::Develop)
+        );
+
+        let culled_edited = ReadinessCounts {
+            edited: 5,
+            ..culled_unedited
+        };
+        assert_eq!(
+            suggested_next_action(&culled_edited),
+            Some(ReadinessNextAction::ExportEdited { count: 5 })
+        );
+    }
+
+    #[test]
+    fn next_working_set_image_advances_and_handles_edited_item_leaving_unedited_filter() {
+        let mut library = LibraryState::new(false, false, true, LibrarySort::CaptureDate);
+        let a = PathBuf::from("/photos/a.nef");
+        let b = PathBuf::from("/photos/b.nef");
+        let c = PathBuf::from("/photos/c.nef");
+        library.files = vec![a.clone(), b.clone(), c.clone()];
+        for path in [&a, &b, &c] {
+            library
+                .sidecar_cull_overrides
+                .insert(path.clone(), CullFlag::Green);
+            library.sidecar_has_edits.insert(path.clone(), false);
+        }
+        library.edited_filter = EditedFilter::Unedited;
+        library.files_dirty = true;
+
+        assert_eq!(library.working_set_index(&a), Some(0));
+        assert_eq!(library.next_working_set_image(&a, Some(0)), Some(b.clone()));
+        assert_eq!(library.next_working_set_image(&c, Some(2)), None);
+
+        // Editing `a` while `Edited: Unedited` is active removes `a` from the
+        // Working Set; fallback index 0 should still advance cleanly to `b`.
+        library.apply_sidecar_edited(&a, true);
+        assert_eq!(library.next_working_set_image(&a, Some(0)), Some(b.clone()));
+    }
+
+    #[test]
+    fn clear_cull_filter_restores_all_flags_without_clearing_other_filters() {
+        let mut library = LibraryState::new(false, false, true, LibrarySort::CaptureDate);
+        let a = PathBuf::from("/photos/a.nef");
+        let b = PathBuf::from("/photos/b.nef");
+        library.files = vec![a.clone(), b.clone()];
+        library
+            .sidecar_cull_overrides
+            .insert(a.clone(), CullFlag::Green);
+        library
+            .sidecar_cull_overrides
+            .insert(b.clone(), CullFlag::Red);
+        library.sidecar_has_edits.insert(a.clone(), false);
+        library.sidecar_has_edits.insert(b.clone(), false);
+        library.cull_filter = CullFlagFilter::Unflagged;
+        library.edited_filter = EditedFilter::Unedited;
+        library.files_dirty = true;
+
+        assert!(library.working_set_images().is_empty());
+        library.clear_cull_filter();
+        assert_eq!(library.cull_filter(), CullFlagFilter::Any);
+        assert_eq!(library.edited_filter, EditedFilter::Unedited);
+        assert_eq!(library.working_set_images(), vec![a, b]);
     }
 }

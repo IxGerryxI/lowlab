@@ -34,7 +34,7 @@ use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use exif::{Reader as ExifReader, Tag, Value};
+use exif::{In, Reader as ExifReader, Tag, Value};
 use rsraw::{RawImage, BIT_DEPTH_16};
 
 use crate::pipeline::{ColorMatrix, Histogram, LinearRgbImage};
@@ -86,6 +86,18 @@ pub struct ImageMetadata {
     pub sort_timestamp: Option<i64>,
     /// Camera rating from LibRaw maker notes only (not EXIF or XMP).
     pub rating: Option<u8>,
+    /// True when valid non-zero GPS coordinates are present in EXIF/LibRaw
+    /// metadata (readiness hook for the upcoming GPS workflow stage).
+    pub has_gps: bool,
+}
+
+/// True when LibRaw parsed at least one finite non-zero latitude or longitude
+/// component (LibRaw may emit all-zero placeholders when GPS tags are empty).
+pub(crate) fn has_gps_coordinates(gps: &rsraw::GpsInfo) -> bool {
+    gps.latitude
+        .iter()
+        .chain(gps.longitude.iter())
+        .any(|&v| v.is_finite() && v != 0.0)
 }
 
 impl ImageMetadata {
@@ -411,6 +423,9 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
     let rating = u8::try_from(data.makernotes.fuji.Rating)
         .ok()
         .filter(|rating| (1..=5).contains(rating));
+    // `Err` means LibRaw found no GPS EXIF block.
+    let gps = rsraw::GpsInfo::try_from_raw(data.other.parsed_gps).ok();
+    let has_gps = exif.has_gps || gps.as_ref().is_some_and(has_gps_coordinates);
     RawMetadata {
         image: ImageMetadata {
             make: first_nonempty(&raw.make(), &exif.make),
@@ -425,6 +440,7 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
                 .sort_timestamp
                 .or_else(|| datetime.map(|dt| dt.timestamp())),
             rating,
+            has_gps,
         },
         sensor_width: raw.width(),
         sensor_height: raw.height(),
@@ -443,8 +459,7 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
             value => Some(value),
         },
         focus_distance: None,
-        // `Err` means LibRaw found no GPS EXIF block.
-        gps: rsraw::GpsInfo::try_from_raw(data.other.parsed_gps).ok(),
+        gps,
     }
 }
 
@@ -658,6 +673,7 @@ fn image_metadata_from_exif(exif: &exif::Exif) -> ImageMetadata {
     let offset = exif_text(exif, &[Tag::OffsetTimeOriginal])
         .and_then(|value| parse_exif_offset(&value))
         .unwrap_or(0);
+    let has_gps = exif_has_gps(exif);
     ImageMetadata {
         make,
         model,
@@ -667,7 +683,24 @@ fn image_metadata_from_exif(exif: &exif::Exif) -> ImageMetadata {
         captured_at: date.as_ref().map(|(formatted, _)| formatted.clone()),
         sort_timestamp: date.map(|(_, timestamp)| timestamp - offset),
         rating: None,
+        has_gps,
     }
+}
+
+fn exif_has_gps(exif: &exif::Exif) -> bool {
+    let Some(lat) = exif.get_field(Tag::GPSLatitude, In::PRIMARY) else {
+        return false;
+    };
+    let Some(lon) = exif.get_field(Tag::GPSLongitude, In::PRIMARY) else {
+        return false;
+    };
+    let has_nonzero = |field: &exif::Field| match &field.value {
+        Value::Rational(values) => values
+            .iter()
+            .any(|r| r.denom != 0 && r.num != 0),
+        _ => false,
+    };
+    has_nonzero(lat) || has_nonzero(lon)
 }
 
 fn exif_lens_spec(exif: &exif::Exif) -> Option<String> {
@@ -989,6 +1022,25 @@ mod tests {
             .unwrap_or_else(|error| panic!("test setup failed: {error}"));
         assert!(load_display_image(&path).is_err());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn has_gps_coordinates_distinguishes_valid_from_zero_placeholders() {
+        let zero = rsraw::GpsInfo {
+            latitude: [0.0, 0.0, 0.0],
+            longitude: [0.0, 0.0, 0.0],
+            gpstimestamp: [0.0, 0.0, 0.0],
+            altitude: 0.0,
+        };
+        assert!(!has_gps_coordinates(&zero));
+
+        let valid = rsraw::GpsInfo {
+            latitude: [48.0, 12.0, 30.0],
+            longitude: [16.0, 22.0, 10.0],
+            gpstimestamp: [0.0, 0.0, 0.0],
+            altitude: 200.0,
+        };
+        assert!(has_gps_coordinates(&valid));
     }
 
     /// Smoke test on a real RAW file. Ignored by default (needs the file);

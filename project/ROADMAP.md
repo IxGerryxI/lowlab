@@ -30,13 +30,15 @@
   - Done (2026-12-11): async culling flag writes & OS-trash deletion off the UI thread (`core/trash.rs` + serialized `SidecarWorker` `SetCullFlag` / `TrashImages`, pure-UI `CullDialog` with pending-delete feedback, and stale-selection cleanup).
   - Remaining: complete Settings dialog polish; standalone binary / AppImage packaging; pre-release LibRaw license compliance review.
 
+- **Phase 6.5 — Workflow Shaping (Implemented 2026-12-11; awaiting manual GUI check):** Replaced disconnected modals (`Import`, `Cull`, `Export`) with first-class embedded workspaces under a directional header rail (`[ Library ] │ Import › Cull › GPS › Develop › Export`, with `GPS` as a muted placeholder until built, plus `Ctrl+0..5`), unified all stages around a shared `Working Set` with `Cull Flag` & `Edited` Library filters, auto-collapsed the left sidebar in `Cull` & `Develop`, added the sidecar-only `Readiness Strip` in `Library`, and wired contextual stage handoffs (`Import → Cull`, `Cull Summary → Develop`, `Develop Step 5 → Next photo`). See [CONTEXT.md](CONTEXT.md), [ADR-0001](adr/0001-embedded-workflow-stages-and-shared-working-set.md), and [ADR-0002](adr/0002-sidecar-only-readiness-without-export-tracking.md).
+
 ## Next — implementation phases (order = dependency order, detail in TASKS.md)
 
-- Post-MVP items under `## Later` (to be prioritized once Phase 6 wraps up).
+- Post-MVP items under `## Later` (to be prioritized once Phase 6 / 6.5 wrap up).
 
 ## Later
 
-- **Overall workflow cohesion & rating in Develop:** Make the end-to-end flow across Import → Library → Culling → Develop → Export feel cohesive (consistent shortcuts, visual polish, state/selection continuity, and smoother transitions), and add the ability to rate images directly during the Develop workflow.
+- **Rating in Develop:** Add unobtrusive star-rating controls (plus keyboard shortcuts) directly inside the Develop workspace without cluttering the step sidebar.
 - **Full-spectrum presets:** Curated built-in presets tailored for full-spectrum / IR photography (e.g., false-color channel-swap grades, high-contrast IR B&W, Aerochrome-inspired looks).
 - **Image Stacking (Exposure / HDR Stacking & Focus Stacking):** Post-Export (reuses Phase 6 full-res RAW decode). Library multi-select → modal preview/merge dialog on a background worker → pure-Rust alignment (Ward MTB + affine/scale for focus breathing) and camera-linear `f32` merging (exposure/HDR radiance merge + deghosting; Laplacian-pyramid / depth-map focus stacking) → saves floating-point **Linear DNG** (`f16`/`f32` Deflate) and adds a LibRaw `float3_image` read path so stacked files open directly in the full 5-step Develop pipeline.
 - **Image Grouping:** Group related images in the Library (e.g., RAW+JPEG pairs, exposure/focus brackets, bursts, or manual groups) with expand/collapse and representative cover selection.

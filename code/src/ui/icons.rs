@@ -3,9 +3,8 @@
 use eframe::egui;
 
 const MORE_VERTICAL: &[u8] = include_bytes!("../../assets/icons/more-vertical.svg");
-const CULL: &[u8] = include_bytes!("../../assets/icons/cull.svg");
+const SIDEBAR_LEFT: &[u8] = include_bytes!("../../assets/icons/sidebar-left.svg");
 const CLOSE: &[u8] = include_bytes!("../../assets/icons/close.svg");
-const ARROW_LEFT: &[u8] = include_bytes!("../../assets/icons/arrow-left.svg");
 const TRASH: &[u8] = include_bytes!("../../assets/icons/trash.svg");
 const CHEVRON_LEFT: &[u8] = include_bytes!("../../assets/icons/chevron-left.svg");
 const CHEVRON_RIGHT: &[u8] = include_bytes!("../../assets/icons/chevron-right.svg");
@@ -82,15 +81,45 @@ pub fn vertical_dots_menu<R>(
     menu
 }
 
-pub fn cull_button(ui: &mut egui::Ui) -> egui::Response {
-    svg_button(
-        ui,
-        "bytes://cull.svg",
-        CULL,
-        egui::vec2(22.0, 22.0),
-        egui::vec2(30.0, 30.0),
-        "Cull images",
-    )
+pub fn sidebar_toggle_button(ui: &mut egui::Ui, open: bool, tooltip: &str) -> egui::Response {
+    let size = egui::vec2(28.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+
+    let visuals = ui.visuals();
+    let (fill, stroke, tint) = if open {
+        (
+            visuals.selection.bg_fill.gamma_multiply(0.55),
+            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    } else if response.hovered() {
+        (
+            visuals.widgets.hovered.bg_fill,
+            visuals.widgets.hovered.bg_stroke,
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            egui::Color32::TRANSPARENT,
+            egui::Stroke::NONE,
+            visuals.text_color(),
+        )
+    };
+
+    let painter = ui.painter();
+    if fill != egui::Color32::TRANSPARENT {
+        painter.rect_filled(rect, 4.0, fill);
+    }
+    if stroke != egui::Stroke::NONE {
+        painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+    }
+    let icon_size = egui::vec2(17.0, 17.0);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), icon_size);
+    svg_image("bytes://sidebar-left.svg", SIDEBAR_LEFT, icon_size, tint).paint_at(ui, icon_rect);
+    response
 }
 
 pub fn close_button(ui: &mut egui::Ui) -> egui::Response {
@@ -104,15 +133,73 @@ pub fn close_button(ui: &mut egui::Ui) -> egui::Response {
     )
 }
 
-pub fn back_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
-    svg_button(
-        ui,
-        "bytes://arrow-left.svg",
-        ARROW_LEFT,
-        egui::vec2(20.0, 20.0),
-        egui::vec2(28.0, 28.0),
-        tooltip,
-    )
+/// Highlighted forward stage-handoff button (`[ Cull → ]`, `[ Develop → ]`)
+/// shared across embedded stage bottom bars.
+pub fn handoff_button(ui: &mut egui::Ui, label: &str, enabled: bool, tooltip: &str) -> bool {
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id, egui::Color32::WHITE);
+    let icon_size = 15.0;
+    let gap = 6.0;
+    let pad_x = 14.0;
+    let size = egui::vec2(
+        (galley.size().x + gap + icon_size + pad_x * 2.0).max(112.0),
+        30.0,
+    );
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(size, sense);
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    response = response.on_hover_text(tooltip);
+
+    let visuals = ui.visuals();
+    let (fill, stroke, text_color) = if !enabled {
+        (
+            visuals.widgets.noninteractive.bg_fill,
+            visuals.widgets.noninteractive.bg_stroke,
+            visuals.weak_text_color(),
+        )
+    } else if response.hovered() {
+        (
+            visuals.selection.bg_fill.gamma_multiply(1.15),
+            egui::Stroke::new(1.25, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            visuals.selection.bg_fill,
+            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    };
+
+    let radius = visuals.widgets.inactive.corner_radius;
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter()
+        .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+
+    let text_size = galley.size();
+    let content_width = text_size.x + gap + icon_size;
+    let start_x = rect.center().x - content_width * 0.5;
+    let text_pos = egui::pos2(start_x, rect.center().y - text_size.y * 0.5);
+    ui.painter().galley(text_pos, galley, text_color);
+
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(
+            start_x + text_size.x + gap + icon_size * 0.5,
+            rect.center().y,
+        ),
+        egui::vec2(icon_size, icon_size),
+    );
+    chevron_icon(Chevron::Right, icon_size, text_color).paint_at(ui, icon_rect);
+
+    enabled && response.clicked()
 }
 
 pub fn trash_overlay_button(

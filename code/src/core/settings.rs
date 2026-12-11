@@ -16,7 +16,7 @@ use crate::core::export::{
 use crate::core::import::ImportMode;
 use crate::core::import_history::{current_unix_secs, ImportHistoryEntry, RECENT_WINDOW_SECS};
 
-const DATABASE_SCHEMA_VERSION: i64 = 5;
+const DATABASE_SCHEMA_VERSION: i64 = 6;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 const IMPORT_HISTORY_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS import_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,6 +61,8 @@ pub struct AppPreferences {
     pub separate_by_folder: bool,
     pub show_only_images: bool,
     pub import_mode: ImportMode,
+    pub import_include_subfolders: bool,
+    pub import_raw_only: bool,
     pub library_sort: LibrarySort,
     /// Optional user directory containing additional Lensfun XML profile files.
     pub lensfun_dir: Option<PathBuf>,
@@ -91,6 +93,8 @@ impl Default for AppPreferences {
             separate_by_folder: true,
             show_only_images: true,
             import_mode: ImportMode::Move,
+            import_include_subfolders: false,
+            import_raw_only: false,
             library_sort: LibrarySort::CaptureDate,
             lensfun_dir: None,
             export_dir: None,
@@ -287,6 +291,8 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
                 separate_by_folder INTEGER NOT NULL,
                 show_only_images INTEGER NOT NULL,
                 import_mode TEXT NOT NULL,
+                import_include_subfolders INTEGER NOT NULL DEFAULT 0,
+                import_raw_only INTEGER NOT NULL DEFAULT 0,
                 library_sort TEXT NOT NULL,
                 lensfun_dir BLOB,
                 export_dir BLOB,
@@ -304,7 +310,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
             );",
         )?;
         transaction.execute_batch(IMPORT_HISTORY_SCHEMA_SQL)?;
-        transaction.execute_batch("PRAGMA user_version = 5;")?;
+        transaction.execute_batch("PRAGMA user_version = 6;")?;
     } else {
         if version < 2 {
             transaction.execute_batch("ALTER TABLE app_preferences ADD COLUMN lensfun_dir BLOB;")?;
@@ -328,7 +334,13 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
                 ALTER TABLE app_preferences ADD COLUMN export_remove_gps INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
-        transaction.execute_batch("PRAGMA user_version = 5;")?;
+        if version < 6 {
+            transaction.execute_batch(
+                "ALTER TABLE app_preferences ADD COLUMN import_include_subfolders INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE app_preferences ADD COLUMN import_raw_only INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        transaction.execute_batch("PRAGMA user_version = 6;")?;
     }
     transaction.commit()?;
     Ok(())
@@ -422,6 +434,8 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         separate_by_folder: bool,
         show_only_images: bool,
         mode: String,
+        import_include_subfolders: bool,
+        import_raw_only: bool,
         sort: String,
         lensfun_dir_bytes: Option<Vec<u8>>,
         export_dir_bytes: Option<Vec<u8>>,
@@ -437,7 +451,8 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
     let stored = connection
         .query_row(
             "SELECT folders_only, include_subfolders, separate_by_folder,
-                    show_only_images, import_mode, library_sort, lensfun_dir,
+                    show_only_images, import_mode, import_include_subfolders,
+                    import_raw_only, library_sort, lensfun_dir,
                     export_dir, export_same_as_original, export_quality,
                     export_max_long_edge, export_dpi, export_remove_metadata,
                     export_remove_gps, export_collision
@@ -450,16 +465,18 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
                     separate_by_folder: row.get(2)?,
                     show_only_images: row.get(3)?,
                     mode: row.get(4)?,
-                    sort: row.get(5)?,
-                    lensfun_dir_bytes: row.get(6)?,
-                    export_dir_bytes: row.get(7)?,
-                    export_same_as_original: row.get(8)?,
-                    export_quality_raw: row.get(9)?,
-                    export_max_long_edge_raw: row.get(10)?,
-                    export_dpi_raw: row.get(11)?,
-                    export_remove_metadata: row.get(12)?,
-                    export_remove_gps: row.get(13)?,
-                    export_collision_raw: row.get(14)?,
+                    import_include_subfolders: row.get(5)?,
+                    import_raw_only: row.get(6)?,
+                    sort: row.get(7)?,
+                    lensfun_dir_bytes: row.get(8)?,
+                    export_dir_bytes: row.get(9)?,
+                    export_same_as_original: row.get(10)?,
+                    export_quality_raw: row.get(11)?,
+                    export_max_long_edge_raw: row.get(12)?,
+                    export_dpi_raw: row.get(13)?,
+                    export_remove_metadata: row.get(14)?,
+                    export_remove_gps: row.get(15)?,
+                    export_collision_raw: row.get(16)?,
                 })
             },
         )
@@ -507,6 +524,8 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         separate_by_folder: stored.separate_by_folder,
         show_only_images: stored.show_only_images,
         import_mode,
+        import_include_subfolders: stored.import_include_subfolders,
+        import_raw_only: stored.import_raw_only,
         library_sort: LibrarySort::parse(&stored.sort)?,
         lensfun_dir: stored.lensfun_dir_bytes.map(path_from_bytes),
         export_dir: stored.export_dir_bytes.map(path_from_bytes),
@@ -550,17 +569,20 @@ fn write_preferences_transaction(
     transaction.execute(
         "INSERT INTO app_preferences
             (singleton, folders_only, include_subfolders, separate_by_folder,
-             show_only_images, import_mode, library_sort, lensfun_dir,
+             show_only_images, import_mode, import_include_subfolders,
+             import_raw_only, library_sort, lensfun_dir,
              export_dir, export_same_as_original, export_quality,
              export_max_long_edge, export_dpi, export_remove_metadata,
              export_remove_gps, export_collision)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(singleton) DO UPDATE SET
             folders_only=excluded.folders_only,
             include_subfolders=excluded.include_subfolders,
             separate_by_folder=excluded.separate_by_folder,
             show_only_images=excluded.show_only_images,
             import_mode=excluded.import_mode,
+            import_include_subfolders=excluded.import_include_subfolders,
+            import_raw_only=excluded.import_raw_only,
             library_sort=excluded.library_sort,
             lensfun_dir=excluded.lensfun_dir,
             export_dir=excluded.export_dir,
@@ -580,6 +602,8 @@ fn write_preferences_transaction(
                 ImportMode::Move => "move",
                 ImportMode::Copy => "copy",
             },
+            preferences.import_include_subfolders,
+            preferences.import_raw_only,
             preferences.library_sort.as_db_value(),
             lensfun_dir_bytes,
             export_dir_bytes,
@@ -733,6 +757,8 @@ mod tests {
             separate_by_folder: false,
             show_only_images: false,
             import_mode: ImportMode::Copy,
+            import_include_subfolders: true,
+            import_raw_only: true,
             library_sort: LibrarySort::Rating,
             lensfun_dir: Some(PathBuf::from("/custom/lensfun")),
             export_dir: Some(PathBuf::from("/exports/web")),
@@ -1008,6 +1034,54 @@ mod tests {
         assert!(!loaded.preferences.export_remove_metadata);
         assert!(!loaded.preferences.export_remove_gps);
         assert_eq!(loaded.import_history.len(), 1);
+        assert!(!loaded.preferences.import_include_subfolders);
+        assert!(!loaded.preferences.import_raw_only);
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_v5_database_to_v6_with_import_filter_defaults() {
+        let path = temporary_database();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        library_sort TEXT NOT NULL,
+                        lensfun_dir BLOB,
+                        export_dir BLOB,
+                        export_same_as_original INTEGER NOT NULL DEFAULT 0,
+                        export_quality INTEGER NOT NULL DEFAULT 90,
+                        export_max_long_edge INTEGER,
+                        export_dpi INTEGER,
+                        export_remove_metadata INTEGER NOT NULL DEFAULT 0,
+                        export_remove_gps INTEGER NOT NULL DEFAULT 0,
+                        export_collision TEXT NOT NULL DEFAULT 'auto_rename'
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    INSERT INTO app_preferences VALUES (
+                        1, 0, 1, 1, 1, 'copy', 'rating', NULL, NULL, 1, 92, 2048, 300, 0, 1, 'skip'
+                    );
+                    PRAGMA user_version = 5;",
+                )
+                .unwrap();
+            connection.execute_batch(IMPORT_HISTORY_SCHEMA_SQL).unwrap();
+        }
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.preferences.import_mode, ImportMode::Copy);
+        assert!(!loaded.preferences.import_include_subfolders);
+        assert!(!loaded.preferences.import_raw_only);
+        assert_eq!(loaded.preferences.export_quality, 92);
         drop(worker);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

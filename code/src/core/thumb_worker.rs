@@ -50,6 +50,7 @@ struct Request {
 pub struct ListingOptions {
     pub include_subfolders: bool,
     pub images_only: bool,
+    pub raw_only: bool,
     pub include_metadata: bool,
 }
 
@@ -58,6 +59,16 @@ impl ListingOptions {
         Self {
             include_subfolders: true,
             images_only: true,
+            raw_only: false,
+            include_metadata: false,
+        }
+    }
+
+    pub const fn import_with(include_subfolders: bool, raw_only: bool) -> Self {
+        Self {
+            include_subfolders,
+            images_only: true,
+            raw_only,
             include_metadata: false,
         }
     }
@@ -81,7 +92,7 @@ pub enum ThumbResponse {
         path: PathBuf,
         image: Option<ThumbImage>,
     },
-    /// Metadata and sidecar rating for `path`, sent after its `Thumb` when
+    /// Metadata and sidecar summary for `path`, sent after its `Thumb` when
     /// the request asked for metadata. Kept separate so thumbnails stream at
     /// the Import dialog's speed and metadata follows.
     Metadata {
@@ -90,6 +101,8 @@ pub enum ThumbResponse {
         metadata: Option<ImageMetadata>,
         sidecar_rating_override: Option<Option<u8>>,
         sidecar_cull: Option<sidecar::CullFlag>,
+        sidecar_has_edits: Option<bool>,
+        has_gps: bool,
         sidecar_error: Option<String>,
     },
     Complete {
@@ -167,11 +180,7 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
                 RequestSource::Files(paths) => {
                     let files = paths
                         .into_iter()
-                        .filter(|path| {
-                            path.is_file()
-                                && (!request.options.images_only
-                                    || loader::is_importable_image(path))
-                        })
+                        .filter(|path| path.is_file() && matches_file_filter(path, request.options))
                         .collect();
                     (None, files, None)
                 }
@@ -197,13 +206,12 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
                     Err(TryRecvError::Disconnected) => return,
                     Err(TryRecvError::Empty) => {}
                 }
-                let (image, metadata, sidecar_rating_override, sidecar_cull, sidecar_error) =
-                    generate_file_data(&path, request.options.include_metadata);
+                let file_data = generate_file_data(&path, request.options.include_metadata);
                 if responses
                     .send(ThumbResponse::Thumb {
                         generation: request.generation,
                         path: path.clone(),
-                        image,
+                        image: file_data.image,
                     })
                     .is_err()
                 {
@@ -214,10 +222,12 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
                         .send(ThumbResponse::Metadata {
                             generation: request.generation,
                             path,
-                            metadata,
-                            sidecar_rating_override,
-                            sidecar_cull,
-                            sidecar_error,
+                            metadata: file_data.metadata,
+                            sidecar_rating_override: file_data.sidecar.rating_override,
+                            sidecar_cull: file_data.sidecar.cull_flag,
+                            sidecar_has_edits: file_data.sidecar.has_edits,
+                            has_gps: file_data.has_gps,
+                            sidecar_error: file_data.sidecar.error,
                         })
                         .is_err()
                 {
@@ -245,6 +255,16 @@ fn list_image_files(folder: &Path) -> Result<Vec<PathBuf>, String> {
     list_files(folder, ListingOptions::import())
 }
 
+fn matches_file_filter(path: &Path, options: ListingOptions) -> bool {
+    if options.raw_only {
+        loader::is_raw_path(path)
+    } else if options.images_only {
+        loader::is_importable_image(path)
+    } else {
+        true
+    }
+}
+
 fn list_files(folder: &Path, options: ListingOptions) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     let mut pending = vec![folder.to_path_buf()];
@@ -270,9 +290,7 @@ fn list_files(folder: &Path, options: ListingOptions) -> Result<Vec<PathBuf>, St
                 // `file_type` does not follow symlinks, so traversal cannot
                 // escape the selected tree or enter directory cycles.
                 pending.push(path);
-            } else if file_type.is_file()
-                && (!options.images_only || loader::is_importable_image(&path))
-            {
+            } else if file_type.is_file() && matches_file_filter(&path, options) {
                 files.push(path);
             }
         }
@@ -284,73 +302,77 @@ fn list_files(folder: &Path, options: ListingOptions) -> Result<Vec<PathBuf>, St
     Ok(files)
 }
 
+#[derive(Default)]
+struct SidecarReadSummary {
+    rating_override: Option<Option<u8>>,
+    cull_flag: Option<sidecar::CullFlag>,
+    has_edits: Option<bool>,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct FileThumbData {
+    image: Option<ThumbImage>,
+    metadata: Option<ImageMetadata>,
+    sidecar: SidecarReadSummary,
+    has_gps: bool,
+}
+
 /// Produces the thumbnail for one file. RAWs read their embedded preview
 /// (cheap, no RAW unpack); everything else decodes through the display
 /// loader and downscales.
-fn generate_file_data(
-    path: &Path,
-    include_metadata: bool,
-) -> (
-    Option<ThumbImage>,
-    Option<ImageMetadata>,
-    Option<Option<u8>>,
-    Option<sidecar::CullFlag>,
-    Option<String>,
-) {
+fn generate_file_data(path: &Path, include_metadata: bool) -> FileThumbData {
     if loader::is_raw_path(path) {
         return raw_thumbnail(path, include_metadata);
     }
     if loader::is_display_image_path(path) {
         let Ok(image) = loader::load_display_image_with_metadata(path, include_metadata) else {
-            return (None, None, None, None, None);
+            return FileThumbData::default();
         };
         let mut metadata = include_metadata.then_some(image.metadata);
         if let Some(metadata) = metadata.as_mut() {
             loader::apply_filesystem_date_fallback(path, metadata);
         }
-        let (sidecar_rating, sidecar_cull, sidecar_error) =
-            read_sidecar_flags(path, include_metadata);
+        let has_gps = metadata.as_ref().is_some_and(|meta| meta.has_gps);
+        let sidecar = read_sidecar_summary(path, include_metadata);
         let thumbnail = image::RgbImage::from_raw(image.width, image.height, image.rgb8)
             .map(|rgb| downscale(image::DynamicImage::ImageRgb8(rgb)));
-        return (
-            thumbnail,
+        return FileThumbData {
+            image: thumbnail,
             metadata,
-            sidecar_rating,
-            sidecar_cull,
-            sidecar_error,
-        );
+            sidecar,
+            has_gps,
+        };
     }
     if include_metadata {
         let mut metadata = ImageMetadata::default();
         loader::apply_filesystem_date_fallback(path, &mut metadata);
-        (None, Some(metadata), None, None, None)
+        FileThumbData {
+            metadata: Some(metadata),
+            ..FileThumbData::default()
+        }
     } else {
-        (None, None, None, None, None)
+        FileThumbData::default()
     }
 }
 
-fn read_sidecar_flags(
-    path: &Path,
-    include_metadata: bool,
-) -> (
-    Option<Option<u8>>,
-    Option<sidecar::CullFlag>,
-    Option<String>,
-) {
+fn read_sidecar_summary(path: &Path, include_metadata: bool) -> SidecarReadSummary {
     if !include_metadata || !loader::is_importable_image(path) {
-        return (None, None, None);
+        return SidecarReadSummary::default();
     }
     match sidecar::read_for_image(path) {
-        Ok((sidecar, _exists)) => (
-            Some(sidecar.metadata.rating_override),
-            Some(sidecar.metadata.cull_flag),
-            None,
-        ),
-        Err(error) => (
-            Some(None),
-            Some(sidecar::CullFlag::None),
-            Some(error.to_string()),
-        ),
+        Ok((sidecar, _exists)) => SidecarReadSummary {
+            rating_override: Some(sidecar.metadata.rating_override),
+            cull_flag: Some(sidecar.metadata.cull_flag),
+            has_edits: Some(sidecar.has_edits()),
+            error: None,
+        },
+        Err(error) => SidecarReadSummary {
+            rating_override: Some(None),
+            cull_flag: Some(sidecar::CullFlag::None),
+            has_edits: Some(false),
+            error: Some(error.to_string()),
+        },
     }
 }
 
@@ -364,42 +386,32 @@ fn read_sidecar_flags(
 /// whole (10–100 MB); the read, not the thumb decode, is the per-file
 /// cost. A memory-mapped open or byte-range thumb reader is the upgrade
 /// path if huge cards feel slow.
-fn raw_thumbnail(
-    path: &Path,
-    include_metadata: bool,
-) -> (
-    Option<ThumbImage>,
-    Option<ImageMetadata>,
-    Option<Option<u8>>,
-    Option<sidecar::CullFlag>,
-    Option<String>,
-) {
+fn raw_thumbnail(path: &Path, include_metadata: bool) -> FileThumbData {
     let Ok(file_bytes) = fs::read(path) else {
-        return (None, None, None, None, None);
+        return FileThumbData::default();
     };
     let Ok(mut raw) = rsraw::RawImage::open(&file_bytes) else {
-        return (None, None, None, None, None);
+        return FileThumbData::default();
     };
-    let (sidecar_rating_override, sidecar_cull, sidecar_error) =
-        read_sidecar_flags(path, include_metadata);
-    let metadata = if include_metadata {
-        // LibRaw already parsed make/model/lens/date during `open`; the
+    let sidecar = read_sidecar_summary(path, include_metadata);
+    let (metadata, has_gps) = if include_metadata {
+        // LibRaw already parsed make/model/lens/date/GPS during `open`; the
         // separate EXIF pass over the whole RAW buffer is skipped here (it
         // dominates per-file cost) and stays on the full-decode path only.
         let mut metadata = loader::read_raw_metadata(&raw, ImageMetadata::default()).image;
         loader::apply_filesystem_date_fallback(path, &mut metadata);
-        Some(metadata)
+        let has_gps = metadata.has_gps;
+        (Some(metadata), has_gps)
     } else {
-        None
+        (None, false)
     };
     let Ok(thumbs) = raw.extract_thumbs() else {
-        return (
-            None,
+        return FileThumbData {
+            image: None,
             metadata,
-            sidecar_rating_override,
-            sidecar_cull,
-            sidecar_error,
-        );
+            sidecar,
+            has_gps,
+        };
     };
     let usable: Vec<_> = thumbs
         .into_iter()
@@ -415,13 +427,12 @@ fn raw_thumbnail(
         .find(|thumb| thumb.height >= THUMB_MAX_DIM || thumb.width >= THUMB_MAX_DIM)
         .or_else(|| usable.last())
     else {
-        return (
-            None,
+        return FileThumbData {
+            image: None,
             metadata,
-            sidecar_rating_override,
-            sidecar_cull,
-            sidecar_error,
-        );
+            sidecar,
+            has_gps,
+        };
     };
 
     let thumbnail = match pick.format {
@@ -432,13 +443,12 @@ fn raw_thumbnail(
         }
         _ => None,
     };
-    (
-        thumbnail,
+    FileThumbData {
+        image: thumbnail,
         metadata,
-        sidecar_rating_override,
-        sidecar_cull,
-        sidecar_error,
-    )
+        sidecar,
+        has_gps,
+    }
 }
 
 /// Downscales to fit within `THUMB_MAX_DIM` (aspect preserved, never
@@ -517,17 +527,34 @@ mod tests {
             ListingOptions {
                 include_subfolders: false,
                 images_only: true,
+                raw_only: false,
                 include_metadata: false,
             },
         )
         .unwrap();
         assert_eq!(direct_files.len(), 3);
 
+        let direct_raw_files = list_files(&dir, ListingOptions::import_with(false, true)).unwrap();
+        let direct_raw_names: Vec<String> = direct_raw_files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(direct_raw_names, vec!["a.nef"]);
+
+        let recursive_raw_files =
+            list_files(&dir, ListingOptions::import_with(true, true)).unwrap();
+        let recursive_raw_names: Vec<String> = recursive_raw_files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(recursive_raw_names, vec!["a.nef", "d.nef", "e.arw"]);
+
         let all_files = list_files(
             &dir,
             ListingOptions {
                 include_subfolders: false,
                 images_only: false,
+                raw_only: false,
                 include_metadata: false,
             },
         )
@@ -618,6 +645,7 @@ mod tests {
             ListingOptions {
                 include_subfolders: true,
                 images_only: true,
+                raw_only: false,
                 include_metadata: true,
             },
         );
@@ -682,6 +710,7 @@ mod tests {
             ListingOptions {
                 include_subfolders: false,
                 images_only: true,
+                raw_only: false,
                 include_metadata: true,
             },
         );
@@ -755,12 +784,88 @@ mod tests {
     }
 
     #[test]
+    fn worker_reports_sidecar_has_edits_and_gps_readiness_hooks() {
+        let dir = fresh_dir("worker-readiness");
+        let unedited = dir.join("a_unedited.png");
+        let edited = dir.join("b_edited.png");
+        for path in [&unedited, &edited] {
+            image::RgbImage::from_pixel(8, 8, image::Rgb([40u8, 80, 120]))
+                .save_with_format(path, image::ImageFormat::Png)
+                .unwrap();
+        }
+        // Cull flag & rating alone should NOT set has_edits = true.
+        let mut flag_only = sidecar::ImageSidecar::new();
+        flag_only.set_cull_flag(sidecar::CullFlag::Green);
+        flag_only.set_rating_override(Some(4)).unwrap();
+        sidecar::write_sidecar(&sidecar::sidecar_path(&unedited), &flag_only).unwrap();
+
+        let mut with_edit = sidecar::ImageSidecar::new();
+        with_edit
+            .active_edit_mut()
+            .unwrap()
+            .adjustments
+            .normalization
+            .exposure_ev = 0.8;
+        sidecar::write_sidecar(&sidecar::sidecar_path(&edited), &with_edit).unwrap();
+
+        let worker = ThumbWorker::spawn().unwrap();
+        worker.request_with_options(
+            dir.clone(),
+            9,
+            ListingOptions {
+                include_subfolders: false,
+                images_only: true,
+                raw_only: false,
+                include_metadata: true,
+            },
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = std::collections::HashMap::new();
+        let mut saw_complete = false;
+        while !saw_complete {
+            for response in worker.drain_responses() {
+                match response {
+                    ThumbResponse::Metadata {
+                        generation,
+                        path,
+                        sidecar_cull,
+                        sidecar_has_edits,
+                        has_gps,
+                        ..
+                    } => {
+                        assert_eq!(generation, 9);
+                        seen.insert(path, (sidecar_cull, sidecar_has_edits, has_gps));
+                    }
+                    ThumbResponse::Complete { generation } => {
+                        assert_eq!(generation, 9);
+                        saw_complete = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            seen.get(&unedited),
+            Some(&(Some(sidecar::CullFlag::Green), Some(false), false))
+        );
+        assert_eq!(
+            seen.get(&edited),
+            Some(&(Some(sidecar::CullFlag::None), Some(true), false))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "needs the local Nikon NEF sample used by loader smoke tests"]
     fn raw_thumbnail_scan_exposes_nikon_lens_metadata() {
         let path = Path::new("/home/gerry/Pictures/Photography/GE0_4785.NEF");
-        let (thumbnail, metadata, _, _, _) = raw_thumbnail(path, true);
-        assert!(thumbnail.is_some(), "NEF should have an embedded preview");
-        let metadata = metadata.expect("LibRaw should parse the NEF metadata");
+        let data = raw_thumbnail(path, true);
+        assert!(data.image.is_some(), "NEF should have an embedded preview");
+        let metadata = data.metadata.expect("LibRaw should parse the NEF metadata");
         assert_eq!(metadata.make, "Nikon");
         assert_eq!(metadata.lens_name, "Sigma 150-600mm F5-6.3 DG OS HSM | C");
         assert!(metadata.captured_at.is_some());

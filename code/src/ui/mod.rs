@@ -3,17 +3,17 @@
 
 mod app;
 mod crop_overlay;
-mod cull_dialog;
+mod cull;
 mod curve_widget;
 mod develop;
-mod export_dialog;
+mod export;
 mod file_info;
 mod filmstrip;
 mod folder_tree;
 mod header;
 mod histogram;
 mod icons;
-mod import_dialog;
+mod import;
 mod library;
 mod mask_overlay;
 mod mounts;
@@ -25,5 +25,6 @@ mod spot_overlay;
 mod viewport;
 mod wb_overlay;
 mod workflow_bar;
+mod working_set_chip;
 
 pub use app::LowLabApp;

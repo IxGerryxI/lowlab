@@ -21,7 +21,7 @@ use std::path::Path;
 use exif::experimental::Writer as ExifWriter;
 use exif::{Context, Field, In, Rational, Reader as ExifReader, Tag, Value};
 
-use crate::core::loader::RawMetadata;
+use crate::core::loader::{has_gps_coordinates, RawMetadata};
 
 /// Maximum TIFF EXIF payload that fits inside a single JPEG APP1 segment:
 /// `65535 - 2 (segment length) - 6 ("Exif\0\0") = 65527` bytes.
@@ -377,13 +377,6 @@ fn supplement_gps(fields: &mut Vec<Field>, seen: &mut HashSet<Tag>, gps: &rsraw:
     }
 }
 
-fn has_gps_coordinates(gps: &rsraw::GpsInfo) -> bool {
-    gps.latitude
-        .iter()
-        .chain(gps.longitude.iter())
-        .any(|&v| v.is_finite() && v != 0.0)
-}
-
 fn dms_to_rationals(dms: [f32; 3]) -> Vec<Rational> {
     let deg = dms[0].abs();
     let min = dms[1].abs();
@@ -672,6 +665,7 @@ mod tests {
                 captured_at: Some("2026-08-15 14:30:05".to_string()),
                 sort_timestamp: None,
                 rating: None,
+                has_gps: true,
             },
             sensor_width: 8192,
             sensor_height: 5464,

@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 
+use crate::core::gps::{self, GpsCoordinates};
 use crate::core::loader::{ImageMetadata, RawMetadata};
 
 /// File metadata shown in the right sidebar. All fields are owned so this
@@ -75,13 +76,15 @@ fn indented_grid(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// Renders the metadata sections, or a placeholder when nothing is
-/// selected. `camera` is `Some` only when the decoded RAW is the selected
-/// file.
+/// selected. `raw` is `Some` only when the decoded RAW is the selected
+/// file; `effective_gps` carries resolved coordinates (sidecar override or
+/// embedded EXIF) plus whether they come from a sidecar override.
 pub fn show(
     ui: &mut egui::Ui,
     info: &Option<FileInfo>,
     image: Option<&ImageMetadata>,
     raw: Option<&RawMetadata>,
+    effective_gps: Option<(GpsCoordinates, bool)>,
 ) {
     let Some(info) = info else {
         ui.label(egui::RichText::new("No file selected.").weak());
@@ -118,6 +121,9 @@ pub fn show(
     });
 
     let Some(metadata) = image else {
+        if let Some((coords, is_override)) = effective_gps {
+            show_gps_section(ui, coords, is_override);
+        }
         return;
     };
 
@@ -162,23 +168,40 @@ pub fn show(
             });
     });
 
-    // A GPS section only for files with actual coordinates — LibRaw can
-    // report "parsed" GPS with all-zero values (no fix).
-    if let Some(gps) = raw.and_then(|raw| raw.gps).filter(has_coordinates) {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("GPS").small().strong());
-        indented_grid(ui, |ui| {
-            egui::Grid::new("gps-info")
-                .num_columns(2)
-                .striped(true)
-                .min_col_width(72.0)
-                .show(ui, |ui| {
-                    info_row(ui, "Latitude", &format_coordinate(gps.latitude, 'N', 'S'));
-                    info_row(ui, "Longitude", &format_coordinate(gps.longitude, 'E', 'W'));
-                    info_row(ui, "Altitude", &format_altitude(gps.altitude));
-                });
-        });
+    // Effective GPS section: sidecar override takes precedence over embedded
+    // EXIF/LibRaw coordinates; works for both RAW and display images.
+    let resolved_gps = effective_gps.or_else(|| {
+        raw.and_then(|r| r.gps)
+            .and_then(|g| GpsCoordinates::from_libraw(&g))
+            .or(metadata.gps)
+            .map(|c| (c, false))
+    });
+    if let Some((coords, is_override)) = resolved_gps {
+        show_gps_section(ui, coords, is_override);
     }
+}
+
+fn show_gps_section(ui: &mut egui::Ui, coords: GpsCoordinates, is_override: bool) {
+    ui.add_space(8.0);
+    let heading = if is_override {
+        "GPS (override)"
+    } else {
+        "GPS"
+    };
+    ui.label(egui::RichText::new(heading).small().strong());
+    indented_grid(ui, |ui| {
+        egui::Grid::new("gps-info")
+            .num_columns(2)
+            .striped(true)
+            .min_col_width(72.0)
+            .show(ui, |ui| {
+                info_row(ui, "Latitude", &gps::format_latitude(coords.latitude));
+                info_row(ui, "Longitude", &gps::format_longitude(coords.longitude));
+                if let Some(alt) = coords.altitude {
+                    info_row(ui, "Altitude", &gps::format_altitude(alt));
+                }
+            });
+    });
 }
 
 /// One grid row: a weak label column and a value column that truncates when
@@ -244,6 +267,7 @@ fn format_shutter(shutter: f32) -> String {
 
 /// True when any coordinate component is non-zero (LibRaw "parsed" GPS can
 /// carry an all-zero no-fix block).
+#[cfg(test)]
 fn has_coordinates(gps: &rsraw::GpsInfo) -> bool {
     gps.latitude
         .iter()
@@ -254,6 +278,7 @@ fn has_coordinates(gps: &rsraw::GpsInfo) -> bool {
 /// "48° 12′ 34.5″ N (48.2096°)" — signed degrees/minutes/seconds plus the
 /// decimal form. `[deg, min, sec]`; a negative component means the
 /// southern/western hemisphere.
+#[cfg(test)]
 fn format_coordinate(parts: [f32; 3], positive: char, negative: char) -> String {
     let south_or_west = parts.iter().any(|v| *v < 0.0);
     let hemisphere = if south_or_west { negative } else { positive };
@@ -269,6 +294,7 @@ fn format_coordinate(parts: [f32; 3], positive: char, negative: char) -> String 
 }
 
 /// Signed decimal degrees from a signed `[deg, min, sec]` triple.
+#[cfg(test)]
 fn decimal_degrees(parts: [f32; 3]) -> f64 {
     let sign = if parts.iter().any(|v| *v < 0.0) {
         -1.0
@@ -277,11 +303,6 @@ fn decimal_degrees(parts: [f32; 3]) -> f64 {
     };
     let (deg, min, sec) = (parts[0].abs(), parts[1].abs(), parts[2].abs());
     sign * (f64::from(deg) + f64::from(min) / 60.0 + f64::from(sec) / 3600.0)
-}
-
-/// "356 m" (negative = below sea level).
-fn format_altitude(meters: f32) -> String {
-    format!("{meters:.0} m")
 }
 
 /// Formats bytes with binary prefixes (B, KiB, MiB, GiB, TiB), one decimal

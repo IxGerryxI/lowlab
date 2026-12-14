@@ -21,7 +21,9 @@ use std::path::Path;
 use exif::experimental::Writer as ExifWriter;
 use exif::{Context, Field, In, Rational, Reader as ExifReader, Tag, Value};
 
+use crate::core::gps::{decimal_to_dms, GpsCoordinates};
 use crate::core::loader::{has_gps_coordinates, RawMetadata};
+use crate::core::sidecar::GpsOverride;
 
 /// Maximum TIFF EXIF payload that fits inside a single JPEG APP1 segment:
 /// `65535 - 2 (segment length) - 6 ("Exif\0\0") = 65527` bytes.
@@ -30,9 +32,11 @@ pub const MAX_JPEG_EXIF_BYTES: usize = 65_527;
 /// Builds the raw TIFF EXIF payload to pass to `JpegEncoder::set_exif_metadata`.
 ///
 /// Returns `None` when `remove_metadata` is true or if serialization fails.
+#[allow(clippy::too_many_arguments)]
 pub fn build_export_exif(
     source: &Path,
     raw_metadata: Option<&RawMetadata>,
+    gps_override: Option<&GpsOverride>,
     width: u32,
     height: u32,
     dpi: Option<u16>,
@@ -50,6 +54,7 @@ pub fn build_export_exif(
     build_export_exif_from_parsed(
         source_exif.as_ref(),
         raw_metadata,
+        gps_override,
         width,
         height,
         dpi,
@@ -58,10 +63,12 @@ pub fn build_export_exif(
 }
 
 /// Pure testable core: builds a serialized TIFF EXIF block from an optional
-/// already-parsed source `exif::Exif` and optional LibRaw `RawMetadata`.
+/// already-parsed source `exif::Exif`, optional LibRaw `RawMetadata`, and
+/// optional non-destructive sidecar [`GpsOverride`].
 pub fn build_export_exif_from_parsed(
     source_exif: Option<&exif::Exif>,
     raw_metadata: Option<&RawMetadata>,
+    gps_override: Option<&GpsOverride>,
     width: u32,
     height: u32,
     dpi: Option<u16>,
@@ -70,6 +77,7 @@ pub fn build_export_exif_from_parsed(
     let mut fields = collect_export_fields(
         source_exif,
         raw_metadata,
+        gps_override,
         width,
         height,
         dpi,
@@ -90,6 +98,7 @@ pub fn build_export_exif_from_parsed(
 fn collect_export_fields(
     source_exif: Option<&exif::Exif>,
     raw_metadata: Option<&RawMetadata>,
+    gps_override: Option<&GpsOverride>,
     width: u32,
     height: u32,
     dpi: Option<u16>,
@@ -176,13 +185,18 @@ fn collect_export_fields(
         );
     }
 
+    // When `remove_gps` is enabled OR a sidecar GPS override (`Set`/`Cleared`)
+    // is present, omit source GPS tags so the override (or explicit strip) is
+    // authoritative.
+    let strip_source_gps = remove_gps || gps_override.is_some();
+
     // 2. Copy allowlisted primary-IFD tags from the source container.
     if let Some(exif) = source_exif {
         for field in exif.fields() {
             if field.ifd_num != In::PRIMARY {
                 continue;
             }
-            if !is_allowed_tag(field.tag, remove_gps) {
+            if !is_allowed_tag(field.tag, strip_source_gps) {
                 continue;
             }
             if !is_writable_value(&field.value) {
@@ -194,7 +208,16 @@ fn collect_export_fields(
 
     // 3. Supplement missing camera/lens/exposure/GPS tags from LibRaw metadata.
     if let Some(raw) = raw_metadata {
-        supplement_from_raw_metadata(&mut fields, &mut seen, raw, remove_gps);
+        supplement_from_raw_metadata(&mut fields, &mut seen, raw, strip_source_gps);
+    }
+
+    // 4. Write authoritative sidecar GPS override unless export strips GPS.
+    if !remove_gps {
+        if let Some(coords) = gps_override.and_then(GpsOverride::coordinates) {
+            if coords.validate().is_ok() {
+                write_gps_coordinates(&mut fields, &mut seen, coords);
+            }
+        }
     }
 
     fields
@@ -280,6 +303,111 @@ fn supplement_from_raw_metadata(
             supplement_gps(fields, seen, gps);
         }
     }
+}
+
+fn write_gps_coordinates(
+    fields: &mut Vec<Field>,
+    seen: &mut HashSet<Tag>,
+    coords: GpsCoordinates,
+) {
+    let (lat_neg, lat_deg, lat_min, lat_sec) = decimal_to_dms(coords.latitude);
+    let (lon_neg, lon_deg, lon_min, lon_sec) = decimal_to_dms(coords.longitude);
+
+    let lat_ref = if lat_neg { b"S".to_vec() } else { b"N".to_vec() };
+    let lon_ref = if lon_neg { b"W".to_vec() } else { b"E".to_vec() };
+
+    push_unique(
+        fields,
+        seen,
+        Field {
+            tag: Tag::GPSVersionID,
+            ifd_num: In::PRIMARY,
+            value: Value::Byte(vec![2, 3, 0, 0]),
+        },
+    );
+    push_unique(
+        fields,
+        seen,
+        Field {
+            tag: Tag::GPSLatitudeRef,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![lat_ref]),
+        },
+    );
+    push_unique(
+        fields,
+        seen,
+        Field {
+            tag: Tag::GPSLatitude,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![
+                Rational::from((lat_deg, 1)),
+                Rational::from((lat_min, 1)),
+                f64_to_nonnegative_rational(lat_sec, 10_000)
+                    .unwrap_or_else(|| Rational::from((0, 1))),
+            ]),
+        },
+    );
+    push_unique(
+        fields,
+        seen,
+        Field {
+            tag: Tag::GPSLongitudeRef,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![lon_ref]),
+        },
+    );
+    push_unique(
+        fields,
+        seen,
+        Field {
+            tag: Tag::GPSLongitude,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![
+                Rational::from((lon_deg, 1)),
+                Rational::from((lon_min, 1)),
+                f64_to_nonnegative_rational(lon_sec, 10_000)
+                    .unwrap_or_else(|| Rational::from((0, 1))),
+            ]),
+        },
+    );
+
+    if let Some(alt) = coords.altitude.filter(|a| a.is_finite()) {
+        let alt_ref = u8::from(alt < 0.0);
+        if let Some(alt_rat) = f64_to_nonnegative_rational(alt.abs(), 100) {
+            push_unique(
+                fields,
+                seen,
+                Field {
+                    tag: Tag::GPSAltitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Byte(vec![alt_ref]),
+                },
+            );
+            push_unique(
+                fields,
+                seen,
+                Field {
+                    tag: Tag::GPSAltitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![alt_rat]),
+                },
+            );
+        }
+    }
+}
+
+fn f64_to_nonnegative_rational(value: f64, scale: u32) -> Option<Rational> {
+    if !value.is_finite() || value < 0.0 || scale == 0 {
+        return None;
+    }
+    let scaled = (value * f64::from(scale)).round();
+    if scaled < 0.0 || scaled > f64::from(u32::MAX) {
+        return None;
+    }
+    let num = scaled as u32;
+    let g = gcd(num, scale);
+    Some(Rational::from((num / g, scale / g)))
 }
 
 fn supplement_gps(fields: &mut Vec<Field>, seen: &mut HashSet<Tag>, gps: &rsraw::GpsInfo) {
@@ -664,7 +792,9 @@ mod tests {
                 lens_spec: None,
                 captured_at: Some("2026-08-15 14:30:05".to_string()),
                 sort_timestamp: None,
+                capture_tz_offset_secs: None,
                 rating: None,
+                gps: Some(GpsCoordinates::new(47.60625, -122.331944, Some(356.25))),
                 has_gps: true,
             },
             sensor_width: 8192,
@@ -691,6 +821,7 @@ mod tests {
         let src = sample_source_exif();
         let bytes = build_export_exif_from_parsed(
             Some(&src),
+            None,
             None,
             2048,
             1365,
@@ -741,7 +872,8 @@ mod tests {
     fn remove_gps_keeps_camera_metadata_and_strips_all_gps_tags() {
         let src = sample_source_exif();
         let bytes =
-            build_export_exif_from_parsed(Some(&src), None, 1600, 1200, Some(72), true).unwrap();
+            build_export_exif_from_parsed(Some(&src), None, None, 1600, 1200, Some(72), true)
+                .unwrap();
 
         let parsed = ExifReader::new().read_raw(bytes).unwrap();
         assert!(parsed.get_field(Tag::Make, In::PRIMARY).is_some());
@@ -756,7 +888,7 @@ mod tests {
     #[test]
     fn remove_metadata_returns_none() {
         let missing = Path::new("/nonexistent/file.jpg");
-        assert!(build_export_exif(missing, None, 100, 100, Some(300), true, false).is_none());
+        assert!(build_export_exif(missing, None, None, 100, 100, Some(300), true, false).is_none());
     }
 
     #[test]
@@ -764,7 +896,8 @@ mod tests {
         let raw = sample_raw_metadata();
 
         let with_gps =
-            build_export_exif_from_parsed(None, Some(&raw), 4000, 2667, Some(300), false).unwrap();
+            build_export_exif_from_parsed(None, Some(&raw), None, 4000, 2667, Some(300), false)
+                .unwrap();
         let parsed = ExifReader::new().read_raw(with_gps).unwrap();
         assert!(parsed.get_field(Tag::Make, In::PRIMARY).is_some());
         assert!(parsed.get_field(Tag::Model, In::PRIMARY).is_some());
@@ -779,10 +912,80 @@ mod tests {
         assert!(parsed.get_field(Tag::GPSAltitude, In::PRIMARY).is_some());
 
         let without_gps =
-            build_export_exif_from_parsed(None, Some(&raw), 4000, 2667, None, true).unwrap();
+            build_export_exif_from_parsed(None, Some(&raw), None, 4000, 2667, None, true).unwrap();
         let parsed_no_gps = ExifReader::new().read_raw(without_gps).unwrap();
         assert!(parsed_no_gps.get_field(Tag::Make, In::PRIMARY).is_some());
         assert!(parsed_no_gps
+            .fields()
+            .all(|field| field.tag.0 != Context::Gps));
+    }
+
+    #[test]
+    fn sidecar_gps_override_embeds_replaces_clears_and_respects_remove_gps() {
+        let src = sample_source_exif();
+        let override_set = GpsOverride::Set {
+            latitude: -33.8688,
+            longitude: 151.2093,
+            altitude: Some(42.5),
+        };
+
+        // Override replaces source Vienna GPS with Sydney GPS.
+        let bytes = build_export_exif_from_parsed(
+            Some(&src),
+            None,
+            Some(&override_set),
+            2048,
+            1365,
+            Some(72),
+            false,
+        )
+        .unwrap();
+        let parsed = ExifReader::new().read_raw(bytes).unwrap();
+        assert_eq!(
+            parsed
+                .get_field(Tag::GPSLatitudeRef, In::PRIMARY)
+                .map(|f| f.display_value().to_string()),
+            Some("S".to_string())
+        );
+        assert_eq!(
+            parsed
+                .get_field(Tag::GPSLongitudeRef, In::PRIMARY)
+                .map(|f| f.display_value().to_string()),
+            Some("E".to_string())
+        );
+        assert!(parsed.get_field(Tag::GPSAltitude, In::PRIMARY).is_some());
+        assert!(parsed.get_field(Tag::Make, In::PRIMARY).is_some());
+
+        // Cleared removes source GPS while keeping camera metadata.
+        let cleared_bytes = build_export_exif_from_parsed(
+            Some(&src),
+            None,
+            Some(&GpsOverride::Cleared),
+            2048,
+            1365,
+            None,
+            false,
+        )
+        .unwrap();
+        let parsed_cleared = ExifReader::new().read_raw(cleared_bytes).unwrap();
+        assert!(parsed_cleared.get_field(Tag::Make, In::PRIMARY).is_some());
+        assert!(parsed_cleared
+            .fields()
+            .all(|field| field.tag.0 != Context::Gps));
+
+        // remove_gps=true strips GPS even when sidecar override is Set.
+        let stripped_bytes = build_export_exif_from_parsed(
+            Some(&src),
+            None,
+            Some(&override_set),
+            2048,
+            1365,
+            None,
+            true,
+        )
+        .unwrap();
+        let parsed_stripped = ExifReader::new().read_raw(stripped_bytes).unwrap();
+        assert!(parsed_stripped
             .fields()
             .all(|field| field.tag.0 != Context::Gps));
     }

@@ -169,9 +169,10 @@ pub fn show_empty_recovery(
         } else if summary.source_label.is_none() {
             let title = match stage {
                 Stage::Cull => "No photos to cull",
+                Stage::Gps => "No photos to geotag",
                 Stage::Develop => "No photo open in Develop",
                 Stage::Export => "No photos selected for Export",
-                Stage::Import | Stage::Gps => "No photos in Working Set",
+                Stage::Import => "No photos in Working Set",
             };
             let hint = if stage == Stage::Cull {
                 "Select a folder in the sidebar or import photos to build a Working Set."

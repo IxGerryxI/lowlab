@@ -39,14 +39,15 @@ impl Stage {
     }
 
     pub const fn is_enabled(self) -> bool {
-        !matches!(self, Self::Gps)
+        let _ = self;
+        true
     }
 
     pub const fn tooltip(self) -> &'static str {
         match self {
             Self::Import => "Import photos from mounted drives (Ctrl+1)",
             Self::Cull => "Cull Working Set with flags & trash review (Ctrl+2)",
-            Self::Gps => "Coming soon",
+            Self::Gps => "Geotag photos on map or with GPX track (Ctrl+3)",
             Self::Develop => "Develop RAW photos in 5 steps (Ctrl+4)",
             Self::Export => "Export sRGB JPEGs (Ctrl+5)",
         }
@@ -86,14 +87,13 @@ pub struct HeaderOutcome {
     pub toggle_settings: bool,
 }
 
-/// Maps `Ctrl+0..5` keys to their target workspace (`Ctrl+3` / `GPS` is
-/// disabled and maps to `None`).
+/// Maps `Ctrl+0..5` keys to their target workspace.
 pub fn workspace_for_shortcut(key: egui::Key) -> Option<Workspace> {
     match key {
         egui::Key::Num0 => Some(Workspace::Library),
         egui::Key::Num1 => Some(Workspace::Stage(Stage::Import)),
         egui::Key::Num2 => Some(Workspace::Stage(Stage::Cull)),
-        egui::Key::Num3 => None, // GPS is muted/disabled until built
+        egui::Key::Num3 => Some(Workspace::Stage(Stage::Gps)),
         egui::Key::Num4 => Some(Workspace::Stage(Stage::Develop)),
         egui::Key::Num5 => Some(Workspace::Stage(Stage::Export)),
         _ => None,
@@ -333,19 +333,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stages_follow_natural_workflow_order_with_gps_disabled() {
+    fn stages_follow_natural_workflow_order_with_all_stages_enabled() {
         let labels: Vec<&str> = Stage::ALL.iter().map(|stage| stage.label()).collect();
         assert_eq!(labels, vec!["Import", "Cull", "GPS", "Develop", "Export"]);
         assert!(Stage::Import.is_enabled());
         assert!(Stage::Cull.is_enabled());
-        assert!(!Stage::Gps.is_enabled());
-        assert_eq!(Stage::Gps.tooltip(), "Coming soon");
+        assert!(Stage::Gps.is_enabled());
+        assert!(Stage::Gps.tooltip().contains("Ctrl+3"));
         assert!(Stage::Develop.is_enabled());
         assert!(Stage::Export.is_enabled());
     }
 
     #[test]
-    fn shortcuts_map_ctrl_0_through_5_skipping_disabled_gps() {
+    fn shortcuts_map_ctrl_0_through_5() {
         assert_eq!(
             workspace_for_shortcut(egui::Key::Num0),
             Some(Workspace::Library)
@@ -358,7 +358,10 @@ mod tests {
             workspace_for_shortcut(egui::Key::Num2),
             Some(Workspace::Stage(Stage::Cull))
         );
-        assert_eq!(workspace_for_shortcut(egui::Key::Num3), None);
+        assert_eq!(
+            workspace_for_shortcut(egui::Key::Num3),
+            Some(Workspace::Stage(Stage::Gps))
+        );
         assert_eq!(
             workspace_for_shortcut(egui::Key::Num4),
             Some(Workspace::Stage(Stage::Develop))

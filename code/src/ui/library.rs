@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
+use crate::core::gps::GpsCoordinates;
 use crate::core::loader::{self, ImageMetadata};
 use crate::core::settings::LibrarySort;
-use crate::core::sidecar::CullFlag;
+use crate::core::sidecar::{self, CullFlag, GpsOverride};
 use crate::core::thumb_worker::{ListingOptions, ThumbResponse, ThumbWorker};
 use crate::ui::icons;
 use crate::ui::working_set_chip::WorkingSetSummary;
@@ -105,6 +106,34 @@ impl EditedFilter {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpsFilter {
+    #[default]
+    Any,
+    Tagged,
+    Untagged,
+}
+
+impl GpsFilter {
+    pub const ALL: [Self; 3] = [Self::Any, Self::Tagged, Self::Untagged];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Tagged => "Tagged",
+            Self::Untagged => "Untagged",
+        }
+    }
+
+    pub fn matches(self, has_gps: Option<bool>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Tagged => has_gps == Some(true),
+            Self::Untagged => has_gps == Some(false),
+        }
+    }
+}
+
 /// Source-level shoot readiness counts computed purely from EXIF and sidecar
 /// data over the whole active Library Source (never narrowed by filters).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,9 +145,6 @@ pub struct ReadinessCounts {
     pub yellow: usize,
     pub red: usize,
     pub edited: usize,
-    /// Readiness hook populated from EXIF/LibRaw GPS presence for the future
-    /// GPS workflow stage.
-    #[allow(dead_code)]
     pub with_gps: usize,
 }
 
@@ -165,6 +191,13 @@ pub enum LibraryAction {
     EnterExport,
 }
 
+/// Borrowed snapshot returned by [`LibraryState::filmstrip_items`].
+pub struct FilmstripItems<'a> {
+    pub files: &'a [PathBuf],
+    pub thumbs: &'a HashMap<PathBuf, Option<egui::TextureHandle>>,
+    pub has_gps: &'a HashMap<PathBuf, bool>,
+}
+
 /// Summary of state changes drained during one `LibraryState::poll` call so
 /// embedded stages (`Cull`, `Export`) can sync freshly scanned sidecar state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -172,6 +205,7 @@ pub struct LibraryPollOutcome {
     pub listing_changed: bool,
     pub cull_flags_changed: bool,
     pub edits_changed: bool,
+    pub gps_changed: bool,
 }
 
 pub struct LibraryState {
@@ -185,6 +219,7 @@ pub struct LibraryState {
     sidecar_rating_overrides: HashMap<PathBuf, Option<u8>>,
     sidecar_cull_overrides: HashMap<PathBuf, CullFlag>,
     sidecar_has_edits: HashMap<PathBuf, bool>,
+    sidecar_gps_overrides: HashMap<PathBuf, Option<GpsOverride>>,
     has_gps: HashMap<PathBuf, bool>,
     sidecar_errors: HashMap<PathBuf, String>,
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
@@ -199,6 +234,7 @@ pub struct LibraryState {
     sort_by: SortBy,
     cull_filter: CullFlagFilter,
     edited_filter: EditedFilter,
+    gps_filter: GpsFilter,
     camera_filter: Option<String>,
     lens_filter: Option<String>,
     minimum_rating: Option<u8>,
@@ -229,6 +265,7 @@ impl LibraryState {
             sidecar_rating_overrides: HashMap::new(),
             sidecar_cull_overrides: HashMap::new(),
             sidecar_has_edits: HashMap::new(),
+            sidecar_gps_overrides: HashMap::new(),
             has_gps: HashMap::new(),
             sidecar_errors: HashMap::new(),
             thumbs: HashMap::new(),
@@ -246,6 +283,7 @@ impl LibraryState {
             },
             cull_filter: CullFlagFilter::Any,
             edited_filter: EditedFilter::Any,
+            gps_filter: GpsFilter::Any,
             camera_filter: None,
             lens_filter: None,
             minimum_rating: None,
@@ -302,6 +340,7 @@ impl LibraryState {
     pub fn has_active_filters(&self) -> bool {
         self.cull_filter != CullFlagFilter::Any
             || self.edited_filter != EditedFilter::Any
+            || self.gps_filter != GpsFilter::Any
             || self.camera_filter.is_some()
             || self.lens_filter.is_some()
             || self.minimum_rating.is_some()
@@ -311,6 +350,7 @@ impl LibraryState {
         if self.has_active_filters() {
             self.cull_filter = CullFlagFilter::Any;
             self.edited_filter = EditedFilter::Any;
+            self.gps_filter = GpsFilter::Any;
             self.camera_filter = None;
             self.lens_filter = None;
             self.minimum_rating = None;
@@ -323,6 +363,7 @@ impl LibraryState {
     pub fn apply_unflagged_cull_filter(&mut self) {
         self.cull_filter = CullFlagFilter::Unflagged;
         self.edited_filter = EditedFilter::Any;
+        self.gps_filter = GpsFilter::Any;
         self.camera_filter = None;
         self.lens_filter = None;
         self.minimum_rating = None;
@@ -337,6 +378,9 @@ impl LibraryState {
         }
         if self.edited_filter != EditedFilter::Any {
             parts.push(self.edited_filter.label().to_string());
+        }
+        if self.gps_filter != GpsFilter::Any {
+            parts.push(format!("GPS: {}", self.gps_filter.label()));
         }
         if let Some(camera) = self.camera_filter.as_deref() {
             parts.push(camera.to_string());
@@ -501,17 +545,64 @@ impl LibraryState {
         }
     }
 
-    /// Returns the sorted/filtered files and thumbnail textures for the
-    /// Develop filmstrip, refreshing the visible list if pending metadata or
-    /// rating updates marked it dirty.
-    pub fn filmstrip_items(
-        &mut self,
-    ) -> (&[PathBuf], &HashMap<PathBuf, Option<egui::TextureHandle>>) {
+    /// Returns the sorted/filtered files, thumbnail textures, and effective GPS
+    /// presence map for the Develop filmstrip, refreshing the visible list if
+    /// pending metadata or rating updates marked it dirty.
+    pub fn filmstrip_items(&mut self) -> FilmstripItems<'_> {
         if self.files_dirty {
             self.visible_files = self.filtered_sorted_files();
             self.files_dirty = false;
         }
-        (&self.visible_files, &self.thumbs)
+        FilmstripItems {
+            files: &self.visible_files,
+            thumbs: &self.thumbs,
+            has_gps: &self.has_gps,
+        }
+    }
+
+    pub fn all_metadata(&self) -> &HashMap<PathBuf, ImageMetadata> {
+        &self.metadata
+    }
+
+    pub fn all_gps_overrides(&self) -> &HashMap<PathBuf, Option<GpsOverride>> {
+        &self.sidecar_gps_overrides
+    }
+
+    pub fn apply_sidecar_gps(&mut self, path: &Path, gps_override: Option<GpsOverride>) {
+        let embedded = self.metadata.get(path).and_then(|m| m.gps);
+        let effective_has_gps =
+            sidecar::resolve_effective_gps(embedded, gps_override.as_ref()).is_some();
+        self.sidecar_gps_overrides
+            .insert(path.to_path_buf(), gps_override);
+        let prev = self.has_gps.insert(path.to_path_buf(), effective_has_gps);
+        if prev != Some(effective_has_gps) && self.gps_filter != GpsFilter::Any {
+            self.files_dirty = true;
+        }
+    }
+
+    pub fn effective_gps(&self, path: &Path) -> Option<(GpsCoordinates, bool)> {
+        let embedded = self.metadata.get(path).and_then(|m| m.gps);
+        let override_ = self.sidecar_gps_overrides.get(path).and_then(Option::as_ref);
+        let coords = sidecar::resolve_effective_gps(embedded, override_)?;
+        let is_override = matches!(override_, Some(GpsOverride::Set { .. }));
+        Some((coords, is_override))
+    }
+
+    pub fn has_effective_gps(&self, path: &Path) -> bool {
+        self.has_gps.get(path).copied().unwrap_or(false)
+    }
+
+    pub fn snapshot_gps_overrides_for(
+        &self,
+        paths: &[PathBuf],
+    ) -> HashMap<PathBuf, Option<GpsOverride>> {
+        let mut out = HashMap::new();
+        for path in paths {
+            if let Some(override_) = self.sidecar_gps_overrides.get(path) {
+                out.insert(path.clone(), override_.clone());
+            }
+        }
+        out
     }
 
     pub fn is_loading(&self) -> bool {
@@ -631,6 +722,7 @@ impl LibraryState {
                     sidecar_rating_override,
                     sidecar_cull,
                     sidecar_has_edits,
+                    sidecar_gps_override,
                     has_gps,
                     sidecar_error,
                 } if generation == self.generation => {
@@ -643,7 +735,7 @@ impl LibraryState {
                         if !lens.is_empty() {
                             self.lens_choices.insert(lens);
                         }
-                        self.metadata.insert(path.clone(), metadata);
+                        self.metadata.insert(path.clone(), *metadata);
                     }
                     if let Some(rating_override) = sidecar_rating_override {
                         self.sidecar_rating_overrides
@@ -657,7 +749,27 @@ impl LibraryState {
                         self.sidecar_has_edits.insert(path.clone(), edited);
                         outcome.edits_changed = true;
                     }
-                    self.has_gps.insert(path.clone(), has_gps);
+                    if let Some(gps_override) = sidecar_gps_override {
+                        // Preserve any fresher in-memory override set by the
+                        // user before the background scan finished.
+                        self.sidecar_gps_overrides
+                            .entry(path.clone())
+                            .or_insert(gps_override);
+                    }
+                    let effective_gps = sidecar::resolve_effective_gps(
+                        self.metadata.get(&path).and_then(|m| m.gps),
+                        self.sidecar_gps_overrides
+                            .get(&path)
+                            .and_then(Option::as_ref),
+                    )
+                    .is_some()
+                        || (has_gps
+                            && !matches!(
+                                self.sidecar_gps_overrides.get(&path).and_then(Option::as_ref),
+                                Some(GpsOverride::Cleared)
+                            ));
+                    self.has_gps.insert(path.clone(), effective_gps);
+                    outcome.gps_changed = true;
                     if let Some(error) = sidecar_error {
                         self.sidecar_errors.insert(path.clone(), error.clone());
                         eprintln!(
@@ -712,6 +824,7 @@ impl LibraryState {
             self.sort_by,
             self.cull_filter,
             self.edited_filter,
+            self.gps_filter,
             self.camera_filter.clone(),
             self.lens_filter.clone(),
             self.minimum_rating,
@@ -722,6 +835,7 @@ impl LibraryState {
                 self.sort_by,
                 self.cull_filter,
                 self.edited_filter,
+                self.gps_filter,
                 self.camera_filter.clone(),
                 self.lens_filter.clone(),
                 self.minimum_rating,
@@ -983,6 +1097,20 @@ impl LibraryState {
 
                     ui.label(egui::RichText::new("·").weak());
 
+                    // Clickable GPS segment (ADR-0002).
+                    let gps_active = self.gps_filter == GpsFilter::Tagged;
+                    if readiness_segment_button(
+                        ui,
+                        &format!("{} geotagged", counts.with_gps),
+                        gps_active,
+                        None,
+                        "Filter Working Set to geotagged photos",
+                    ) {
+                        self.toggle_readiness_gps_filter(GpsFilter::Tagged);
+                    }
+
+                    ui.label(egui::RichText::new("·").weak());
+
                     // Clickable Edited segment.
                     let edited_active = self.edited_filter == EditedFilter::Edited;
                     if readiness_segment_button(
@@ -1070,6 +1198,18 @@ impl LibraryState {
         } else {
             self.cull_filter = filter;
             self.edited_filter = EditedFilter::Any;
+            self.gps_filter = GpsFilter::Any;
+        }
+        self.files_dirty = true;
+    }
+
+    fn toggle_readiness_gps_filter(&mut self, filter: GpsFilter) {
+        if self.gps_filter == filter {
+            self.gps_filter = GpsFilter::Any;
+        } else {
+            self.gps_filter = filter;
+            self.cull_filter = CullFlagFilter::Any;
+            self.edited_filter = EditedFilter::Any;
         }
         self.files_dirty = true;
     }
@@ -1080,6 +1220,7 @@ impl LibraryState {
         } else {
             self.edited_filter = filter;
             self.cull_filter = CullFlagFilter::Any;
+            self.gps_filter = GpsFilter::Any;
         }
         self.files_dirty = true;
     }
@@ -1148,6 +1289,23 @@ impl LibraryState {
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                     });
 
+                    ui.vertical(|ui| {
+                        ui.label("GPS");
+                        egui::ComboBox::from_id_salt("library-gps")
+                            .selected_text(self.gps_filter.label())
+                            .show_ui(ui, |ui| {
+                                for option in GpsFilter::ALL {
+                                    ui.selectable_value(
+                                        &mut self.gps_filter,
+                                        option,
+                                        option.label(),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    });
+
                     choice_filter(ui, "Camera", &self.camera_choices, &mut self.camera_filter);
                     choice_filter(ui, "Lens", &self.lens_choices, &mut self.lens_filter);
                     ui.vertical(|ui| {
@@ -1206,6 +1364,7 @@ impl LibraryState {
         self.sidecar_rating_overrides.remove(path);
         self.sidecar_cull_overrides.remove(path);
         self.sidecar_has_edits.remove(path);
+        self.sidecar_gps_overrides.remove(path);
         self.has_gps.remove(path);
         self.sidecar_errors.remove(path);
         self.files_dirty = true;
@@ -1224,6 +1383,7 @@ impl LibraryState {
                     && self
                         .edited_filter
                         .matches(self.sidecar_has_edits.get(*path).copied())
+                    && self.gps_filter.matches(self.has_gps.get(*path).copied())
                     && matches_metadata_filters(
                         self.metadata.get(*path),
                         self.camera_filter.as_deref(),
@@ -1406,6 +1566,7 @@ impl LibraryState {
         self.sidecar_rating_overrides.clear();
         self.sidecar_cull_overrides.clear();
         self.sidecar_has_edits.clear();
+        self.sidecar_gps_overrides.clear();
         self.has_gps.clear();
         self.sidecar_errors.clear();
         self.visible_files.clear();
@@ -1829,6 +1990,14 @@ mod tests {
         assert!(EditedFilter::Unedited.matches(Some(false)));
         assert!(!EditedFilter::Unedited.matches(Some(true)));
         assert!(!EditedFilter::Unedited.matches(None));
+
+        assert!(GpsFilter::Any.matches(None));
+        assert!(GpsFilter::Tagged.matches(Some(true)));
+        assert!(!GpsFilter::Tagged.matches(Some(false)));
+        assert!(!GpsFilter::Tagged.matches(None));
+        assert!(GpsFilter::Untagged.matches(Some(false)));
+        assert!(!GpsFilter::Untagged.matches(Some(true)));
+        assert!(!GpsFilter::Untagged.matches(None));
     }
 
     #[test]

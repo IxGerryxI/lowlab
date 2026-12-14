@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::core::gps::GpsCoordinates;
+
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 pub const EXPOSURE_MIN: f32 = -5.0;
@@ -1809,6 +1811,73 @@ pub enum CullFlag {
     Green,
 }
 
+/// Non-destructive per-image GPS coordinate override stored in global sidecar
+/// metadata (`schema_version = 1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum GpsOverride {
+    Set {
+        latitude: f64,
+        longitude: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        altitude: Option<f64>,
+    },
+    Cleared,
+}
+
+impl GpsOverride {
+    pub fn from_coords(coords: GpsCoordinates) -> Self {
+        Self::Set {
+            latitude: coords.latitude,
+            longitude: coords.longitude,
+            altitude: coords.altitude,
+        }
+    }
+
+    pub fn coordinates(&self) -> Option<GpsCoordinates> {
+        match *self {
+            Self::Set {
+                latitude,
+                longitude,
+                altitude,
+            } => Some(GpsCoordinates {
+                latitude,
+                longitude,
+                altitude,
+            }),
+            Self::Cleared => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if let Some(coords) = self.coordinates() {
+            coords.validate().map_err(SidecarError::Invalid)?;
+        }
+        Ok(())
+    }
+}
+
+/// Resolves the effective GPS coordinates for an image from its embedded
+/// EXIF/LibRaw GPS and its optional non-destructive sidecar override.
+pub fn resolve_effective_gps(
+    embedded: Option<GpsCoordinates>,
+    gps_override: Option<&GpsOverride>,
+) -> Option<GpsCoordinates> {
+    match gps_override {
+        Some(GpsOverride::Set {
+            latitude,
+            longitude,
+            altitude,
+        }) => Some(GpsCoordinates {
+            latitude: *latitude,
+            longitude: *longitude,
+            altitude: *altitude,
+        }),
+        Some(GpsOverride::Cleared) => None,
+        None => embedded,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SidecarMetadata {
     /// `None` means use an embedded rating when available; `Some(0)` means
@@ -1817,6 +1886,10 @@ pub struct SidecarMetadata {
     pub rating_override: Option<u8>,
     #[serde(default, skip_serializing_if = "is_default_cull")]
     pub cull_flag: CullFlag,
+    /// `None` inherits embedded EXIF/LibRaw GPS; `Some(Set { .. })` overrides
+    /// coordinates; `Some(Cleared)` strips GPS non-destructively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gps_override: Option<GpsOverride>,
 }
 
 fn is_default_cull(flag: &CullFlag) -> bool {
@@ -1947,6 +2020,14 @@ impl ImageSidecar {
         Ok(())
     }
 
+    pub fn set_gps_override(&mut self, gps: Option<GpsOverride>) -> Result<(), SidecarError> {
+        if let Some(ref value) = gps {
+            value.validate()?;
+        }
+        self.metadata.gps_override = gps;
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), SidecarError> {
         if self.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(SidecarError::UnsupportedVersion(self.schema_version));
@@ -1964,6 +2045,9 @@ impl ImageSidecar {
             return Err(SidecarError::Invalid(
                 "rating must be between 0 and 5".to_string(),
             ));
+        }
+        if let Some(ref gps) = self.metadata.gps_override {
+            gps.validate()?;
         }
         let mut ids = std::collections::HashSet::with_capacity(self.edits.len());
         for edit in &self.edits {
@@ -2855,5 +2939,58 @@ mod tests {
             effects: EffectsState::default(),
         });
         assert!(sidecar.has_edits());
+    }
+
+    #[test]
+    fn round_trips_gps_override_set_cleared_and_omits_when_none() {
+        let directory = temp_dir();
+        let path = directory.join("geo.NEF.lowlab");
+
+        let mut sidecar = ImageSidecar::new();
+        write_sidecar(&path, &sidecar).unwrap();
+        let raw_none = fs::read_to_string(&path).unwrap();
+        assert!(!raw_none.contains("gps_override"));
+
+        let coords = GpsCoordinates::new(48.2082, 16.3738, Some(171.5));
+        sidecar
+            .set_gps_override(Some(GpsOverride::from_coords(coords)))
+            .unwrap();
+        assert!(
+            !sidecar.has_edits(),
+            "GPS override alone must not mark Develop as edited"
+        );
+        write_sidecar(&path, &sidecar).unwrap();
+        let (loaded, _) = read_sidecar(&path).unwrap();
+        assert_eq!(
+            loaded.metadata.gps_override,
+            Some(GpsOverride::Set {
+                latitude: 48.2082,
+                longitude: 16.3738,
+                altitude: Some(171.5),
+            })
+        );
+        assert_eq!(
+            resolve_effective_gps(None, loaded.metadata.gps_override.as_ref()),
+            Some(coords)
+        );
+
+        sidecar.set_gps_override(Some(GpsOverride::Cleared)).unwrap();
+        write_sidecar(&path, &sidecar).unwrap();
+        let (loaded_cleared, _) = read_sidecar(&path).unwrap();
+        assert_eq!(loaded_cleared.metadata.gps_override, Some(GpsOverride::Cleared));
+        assert_eq!(
+            resolve_effective_gps(Some(coords), loaded_cleared.metadata.gps_override.as_ref()),
+            None
+        );
+
+        assert!(sidecar
+            .set_gps_override(Some(GpsOverride::Set {
+                latitude: 95.0,
+                longitude: 0.0,
+                altitude: None,
+            }))
+            .is_err());
+
+        let _ = fs::remove_dir_all(directory);
     }
 }

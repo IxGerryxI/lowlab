@@ -23,6 +23,7 @@ use crate::core::export::{
     ExportFinishedDestination, ExportHandle, ExportUpdate,
 };
 use crate::core::export_presets::{self, ExportPresetDefinition};
+use crate::core::gps::GpsCoordinates;
 use crate::core::import::{
     plan_import, run_import_with_wake, summarize_import, ImportHandle, ImportMode, ImportUpdate,
 };
@@ -33,7 +34,7 @@ use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::preset_worker::{PresetUpdate, PresetWorker};
 use crate::core::presets::{self, PresetDefinition};
 use crate::core::settings::{AppPreferences, SettingsUpdate, SettingsWorker};
-use crate::core::sidecar::ImageSidecar;
+use crate::core::sidecar::{self, ImageSidecar};
 use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
 use crate::core::{AppState, LoadStatus, PollOutcome, PresetThumbJob, RenderMode};
 use crate::ui::crop_overlay::{self, CropOverlayState};
@@ -48,6 +49,7 @@ use crate::ui::export::{
 };
 use crate::ui::file_info::{self, FileInfo};
 use crate::ui::filmstrip::{self, FilmstripState};
+use crate::ui::gps::{GpsDataView, GpsOutcome, GpsWorkspace};
 use crate::ui::header::{self, HeaderJobProgress, Stage, Workspace};
 use crate::ui::histogram;
 use crate::ui::import::{
@@ -135,6 +137,9 @@ pub struct LowLabApp {
     /// Prevents auto-reopening Cull after the user trashes the final photo in
     /// the pass; cleared on next entry into Cull.
     cull_emptied_by_trash: bool,
+    /// Embedded GPS workspace; `Some` while on GPS. Dropped on stage exit so
+    /// its map tile worker threads and tile GPU textures are freed immediately.
+    gps: Option<GpsWorkspace>,
     /// Embedded Import workspace; `Some` while on Import. Dropped on stage
     /// exit so its thumbnail worker, mount watcher, and textures are freed.
     import: Option<ImportWorkspace>,
@@ -276,6 +281,7 @@ impl LowLabApp {
             file_info: None,
             cull: None,
             cull_emptied_by_trash: false,
+            gps: None,
             import: None,
             import_job: None,
             import_completion_dialog: None,
@@ -352,6 +358,14 @@ impl eframe::App for LowLabApp {
         if library_poll.listing_changed || library_poll.edits_changed {
             self.sync_export_working_set(false);
         }
+        if library_poll.listing_changed || library_poll.gps_changed {
+            if let Some(gps) = self.gps.as_mut() {
+                gps.mark_data_changed();
+            }
+        }
+        if let Some(ws) = self.gps.as_mut() {
+            ws.poll(ctx);
+        }
         self.poll_sidecars(ctx);
         self.poll_presets(ctx);
         if let Some(worker) = self.settings_worker.as_ref() {
@@ -385,7 +399,8 @@ impl eframe::App for LowLabApp {
         let modal_open = self.settings_open
             || self.preset_dialog.open
             || self.sidebar.is_add_root_open()
-            || self.import_completion_dialog.is_some();
+            || self.import_completion_dialog.is_some()
+            || self.gps.as_ref().is_some_and(GpsWorkspace::is_modal_open);
 
         if let Some(shortcut_target) = header::shortcut_workspace(root_ui.ctx(), modal_open) {
             self.navigate_to(shortcut_target, root_ui.ctx());
@@ -503,6 +518,10 @@ impl eframe::App for LowLabApp {
                 if self.workspace == Workspace::Stage(Stage::Cull) {
                     self.cull = None;
                     self.cull_emptied_by_trash = false;
+                } else if self.workspace == Workspace::Stage(Stage::Gps) {
+                    if let Some(ws) = self.gps.as_mut() {
+                        ws.mark_data_changed();
+                    }
                 } else {
                     self.navigate_to(Workspace::Library, root_ui.ctx());
                 }
@@ -512,6 +531,10 @@ impl eframe::App for LowLabApp {
                 if self.workspace == Workspace::Stage(Stage::Cull) {
                     self.cull = None;
                     self.cull_emptied_by_trash = false;
+                } else if self.workspace == Workspace::Stage(Stage::Gps) {
+                    if let Some(ws) = self.gps.as_mut() {
+                        ws.mark_data_changed();
+                    }
                 } else {
                     self.navigate_to(Workspace::Library, root_ui.ctx());
                 }
@@ -528,6 +551,13 @@ impl eframe::App for LowLabApp {
             .current_image_metadata()
             .and_then(|metadata| metadata.rating);
         let in_develop = self.workspace == Workspace::Stage(Stage::Develop);
+        let in_gps = self.workspace == Workspace::Stage(Stage::Gps);
+        let gps_working_set_files = if in_gps {
+            self.library.working_set_images()
+        } else {
+            Vec::new()
+        };
+        let mut gps_outcome = GpsOutcome::default();
         let develop_active_path = (in_develop && !self.develop_empty_working_set)
             .then(|| {
                 self.file_info
@@ -555,6 +585,7 @@ impl eframe::App for LowLabApp {
         let show_right_sidebar = self.workspace == Workspace::Library
             || (in_import && self.import.is_some())
             || (in_export && self.export.is_some())
+            || (in_gps && self.gps.is_some() && !gps_working_set_files.is_empty())
             || (in_develop && !self.develop_empty_working_set);
         if show_right_sidebar {
             egui::Panel::right("sidebar-right")
@@ -577,6 +608,23 @@ impl eframe::App for LowLabApp {
                                 ws,
                                 &self.export_presets,
                             ));
+                        }
+                        return;
+                    }
+                    if in_gps {
+                        if let Some(ws) = self.gps.as_mut() {
+                            let data_view = GpsDataView {
+                                files: &gps_working_set_files,
+                                thumbs: self.library.thumbs(),
+                                metadata: self.library.all_metadata(),
+                                gps_overrides: self.library.all_gps_overrides(),
+                            };
+                            ws.show_right_sidebar(
+                                ui,
+                                &data_view,
+                                self.library.folder(),
+                                &mut gps_outcome,
+                            );
                         }
                         return;
                     }
@@ -633,11 +681,13 @@ impl eframe::App for LowLabApp {
                                     })
                                     .show(ui, |ui| match self.workspace {
                                         Workspace::Library => {
+                                            let effective_gps = self.current_effective_gps();
                                             file_info::show(
                                                 ui,
                                                 &self.file_info,
                                                 self.current_image_metadata(),
                                                 self.current_raw_metadata(),
+                                                effective_gps,
                                             );
                                             let selected_image_path = self
                                                 .file_info
@@ -678,8 +728,15 @@ impl eframe::App for LowLabApp {
 
         let mut library_action = None;
         egui::CentralPanel::default().show(root_ui, |ui| {
-            library_action = self.main_area(ui, modal_open, &mut export_action);
+            library_action = self.main_area(
+                ui,
+                modal_open,
+                &mut export_action,
+                &gps_working_set_files,
+                &mut gps_outcome,
+            );
         });
+        self.handle_gps_outcome(gps_outcome, root_ui.ctx());
         match library_action {
             Some(LibraryAction::SelectFile(path)) => self.select_library_file(path),
             Some(LibraryAction::OpenFile(path)) => self.open_file(path),
@@ -1145,17 +1202,20 @@ impl LowLabApp {
         }
 
         let mut in_memory_adjustments = HashMap::new();
+        let mut in_memory_gps = self.library.snapshot_gps_overrides_for(&request.files);
         if let Some(active) = self.active_sidecar.as_ref() {
             if let ActiveSidecarState::Ready { sidecar, .. } = &active.state {
                 if let Some(edit) = sidecar.active_edit() {
                     in_memory_adjustments.insert(active.path.clone(), edit.adjustments.clone());
                 }
+                in_memory_gps.insert(active.path.clone(), sidecar.metadata.gps_override.clone());
             }
         }
         let context = ExportContext {
             lens_db: self.state.lens_db().cloned(),
             lensfun_extra_dir: self.preferences.lensfun_dir.clone(),
             in_memory_adjustments,
+            in_memory_gps,
         };
         let wake_ctx = ctx.clone();
         match run_export(plan, request.settings, context, move || {
@@ -1290,6 +1350,31 @@ impl LowLabApp {
         }
     }
 
+    fn current_effective_gps(&self) -> Option<(GpsCoordinates, bool)> {
+        let info = self.file_info.as_ref()?;
+        let embedded = self
+            .current_raw_metadata()
+            .and_then(|r| r.gps)
+            .and_then(|g| GpsCoordinates::from_libraw(&g))
+            .or_else(|| self.current_image_metadata().and_then(|m| m.gps));
+        let active_override = self
+            .active_sidecar
+            .as_ref()
+            .filter(|a| a.path == info.path)
+            .and_then(|a| match &a.state {
+                ActiveSidecarState::Ready { sidecar, .. } => Some(&sidecar.metadata.gps_override),
+                _ => None,
+            });
+        if let Some(override_opt) = active_override {
+            let coords = sidecar::resolve_effective_gps(embedded, override_opt.as_ref())?;
+            let is_override = matches!(override_opt, Some(sidecar::GpsOverride::Set { .. }));
+            return Some((coords, is_override));
+        }
+        self.library
+            .effective_gps(&info.path)
+            .or_else(|| embedded.map(|c| (c, false)))
+    }
+
     fn leave_develop_cleanup(&mut self) {
         if self.workspace == Workspace::Stage(Stage::Develop) {
             self.exit_technical_tools(true);
@@ -1323,7 +1408,11 @@ impl LowLabApp {
                 self.sync_export_preferences_from_workspace();
                 self.export = None;
             }
-            Workspace::Library | Workspace::Stage(Stage::Gps) => {}
+            Workspace::Stage(Stage::Gps) => {
+                // Immediately release MapTileWorker threads and tile GPU textures.
+                self.gps = None;
+            }
+            Workspace::Library => {}
         }
     }
 
@@ -1368,7 +1457,26 @@ impl LowLabApp {
                 }
             }
             Workspace::Stage(Stage::Gps) => {
-                // Muted placeholder until GPX tagging lands.
+                let entering = self.workspace != target;
+                self.leave_stage_cleanup(target);
+                self.workspace = target;
+                if entering {
+                    self.left_sidebar_open = false;
+                }
+                if self.gps.is_none() {
+                    let initial_selection = self
+                        .file_info
+                        .as_ref()
+                        .map(|info| info.path.clone())
+                        .or_else(|| self.state.current().map(|c| c.path().to_path_buf()))
+                        .filter(|path| loader::is_importable_image(path));
+                    let browse_dir = self.library.folder().map(Path::to_path_buf);
+                    self.gps = Some(GpsWorkspace::open(
+                        initial_selection,
+                        browse_dir,
+                        ctx.clone(),
+                    ));
+                }
             }
             Workspace::Stage(Stage::Develop) => {
                 let entering = self.workspace != target;
@@ -1505,17 +1613,50 @@ impl LowLabApp {
             }
         }
 
-        if cull.handoff_to_develop {
+        if cull.handoff_to_gps {
             // If the user entered Cull under `Flag: Unflagged` (e.g. from the
             // Readiness Strip) and flagged every photo, clear only the
-            // completed Unflagged filter so surviving photos enter Develop
-            // cleanly without auto-filtering to Green.
+            // completed Unflagged filter so surviving photos enter GPS cleanly
+            // without auto-filtering to Green.
             if self.library.cull_filter() == CullFlagFilter::Unflagged
                 && self.library.working_set_images().is_empty()
                 && self.library.has_any_images()
             {
                 self.library.clear_cull_filter();
             }
+            self.navigate_to(Workspace::Stage(Stage::Gps), ctx);
+        }
+    }
+
+    fn handle_gps_outcome(&mut self, outcome: GpsOutcome, ctx: &egui::Context) {
+        for (path, gps_override) in outcome.gps_updates {
+            self.library.apply_sidecar_gps(&path, gps_override.clone());
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    let _ = sidecar.set_gps_override(gps_override.clone());
+                }
+            }
+            if let Some(worker) = self.sidecar_worker.as_ref() {
+                worker.set_gps_override(path, gps_override);
+            } else {
+                self.footer_message =
+                    Some("GPS was not saved: sidecar worker unavailable".to_string());
+            }
+        }
+        if let Some(message) = outcome.status_message {
+            self.footer_message = Some(message);
+        }
+        if outcome.clear_filters {
+            self.library.clear_filters();
+            if let Some(ws) = self.gps.as_mut() {
+                ws.mark_data_changed();
+            }
+        }
+        if outcome.handoff_to_develop {
             self.navigate_to(Workspace::Stage(Stage::Develop), ctx);
         }
     }
@@ -1649,6 +1790,8 @@ impl LowLabApp {
                                 .apply_sidecar_rating(&image, sidecar.metadata.rating_override);
                             self.library
                                 .apply_sidecar_edited(&image, sidecar.has_edits());
+                            self.library
+                                .apply_sidecar_gps(&image, sidecar.metadata.gps_override.clone());
                             let adjustments = sidecar
                                 .active_edit()
                                 .map(|edit| edit.adjustments.clone())
@@ -2376,6 +2519,8 @@ impl LowLabApp {
         ui: &mut egui::Ui,
         modal_open: bool,
         export_action: &mut ExportAction,
+        gps_working_set_files: &[PathBuf],
+        gps_outcome: &mut GpsOutcome,
     ) -> Option<LibraryAction> {
         match self.workspace {
             Workspace::Library => {
@@ -2404,7 +2549,8 @@ impl LowLabApp {
                     self.try_open_cull_workspace(ui.ctx());
                 }
                 if let Some(ws) = self.cull.as_mut() {
-                    let outcome = ws.show(ui, self.library.thumbs(), &summary, modal_open);
+                    let has_gps = |path: &Path| self.library.has_effective_gps(path);
+                    let outcome = ws.show(ui, self.library.thumbs(), &summary, modal_open, has_gps);
                     self.handle_cull_outcome(outcome, ui.ctx());
                     return None;
                 }
@@ -2447,6 +2593,46 @@ impl LowLabApp {
                 return None;
             }
             Workspace::Stage(Stage::Gps) => {
+                let summary = self.library.working_set_summary();
+                if !gps_working_set_files.is_empty() {
+                    if let Some(ws) = self.gps.as_mut() {
+                        let data_view = GpsDataView {
+                            files: gps_working_set_files,
+                            thumbs: self.library.thumbs(),
+                            metadata: self.library.all_metadata(),
+                            gps_overrides: self.library.all_gps_overrides(),
+                        };
+                        ws.show_center(
+                            ui,
+                            &data_view,
+                            &summary,
+                            self.library.folder(),
+                            gps_outcome,
+                        );
+                    }
+                    return None;
+                }
+                if summary.source_label.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("GPS").strong());
+                        ui.add_space(6.0);
+                        if matches!(
+                            working_set_chip::show_chip(ui, &summary),
+                            Some(WorkingSetChipAction::ClearFilters)
+                        ) {
+                            self.library.clear_filters();
+                            if let Some(ws) = self.gps.as_mut() {
+                                ws.mark_data_changed();
+                            }
+                        }
+                    });
+                    ui.separator();
+                }
+                if let Some(action) =
+                    working_set_chip::show_empty_recovery(ui, Stage::Gps, &summary)
+                {
+                    self.handle_empty_recovery(Stage::Gps, action, ui.ctx());
+                }
                 return None;
             }
             Workspace::Stage(Stage::Develop) => {}
@@ -2521,11 +2707,14 @@ impl LowLabApp {
         );
 
         ui.separator();
-        let (files, thumbs) = self.library.filmstrip_items();
-        if let Some(clicked) = self
-            .filmstrip
-            .show(ui, files, thumbs, active_path.as_deref())
-        {
+        let filmstrip_items = self.library.filmstrip_items();
+        if let Some(clicked) = self.filmstrip.show(
+            ui,
+            filmstrip_items.files,
+            filmstrip_items.thumbs,
+            active_path.as_deref(),
+            |path| filmstrip_items.has_gps.get(path).copied().unwrap_or(false),
+        ) {
             if active_path.as_deref() != Some(clicked.as_path()) {
                 return Some(LibraryAction::OpenFile(clicked));
             }

@@ -37,6 +37,7 @@ use std::time::UNIX_EPOCH;
 use exif::{In, Reader as ExifReader, Tag, Value};
 use rsraw::{RawImage, BIT_DEPTH_16};
 
+use crate::core::gps::{self, GpsCoordinates};
 use crate::pipeline::{ColorMatrix, Histogram, LinearRgbImage};
 
 /// Camera/image metadata needed by the pipeline and the UI.
@@ -84,10 +85,15 @@ pub struct ImageMetadata {
     /// Unix seconds for ordering. EXIF's timezone-free local timestamps are
     /// interpreted as UTC; filesystem timestamps are absolute Unix time.
     pub sort_timestamp: Option<i64>,
+    /// EXIF `OffsetTimeOriginal` in seconds east of UTC when recorded by the
+    /// camera (e.g. `+7200` for `+02:00`), or `None` when absent.
+    pub capture_tz_offset_secs: Option<i64>,
     /// Camera rating from LibRaw maker notes only (not EXIF or XMP).
     pub rating: Option<u8>,
+    /// Embedded WGS-84 coordinates parsed from EXIF or LibRaw when valid.
+    pub gps: Option<GpsCoordinates>,
     /// True when valid non-zero GPS coordinates are present in EXIF/LibRaw
-    /// metadata (readiness hook for the upcoming GPS workflow stage).
+    /// metadata (mirrors `gps.is_some()`).
     pub has_gps: bool,
 }
 
@@ -107,6 +113,22 @@ impl ImageMetadata {
             || !self.lens_make.is_empty()
             || !self.lens_name.is_empty()
             || self.captured_at.is_some()
+            || self.gps.is_some()
+    }
+
+    /// Capture timestamp in seconds used as the base for GPX correlation:
+    /// when EXIF `OffsetTimeOriginal` was recorded, returns true UTC Unix
+    /// seconds; otherwise returns the camera's wall-clock time as naive Unix
+    /// seconds so the user's GPX offset adjusts cleanly from it.
+    pub fn gpx_base_timestamp_secs(&self) -> Option<i64> {
+        let naive = self
+            .captured_at
+            .as_deref()
+            .and_then(gps::parse_captured_at_secs)?;
+        match self.capture_tz_offset_secs {
+            Some(tz_offset) => Some(naive - tz_offset),
+            None => Some(naive),
+        }
     }
 }
 
@@ -425,7 +447,10 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
         .filter(|rating| (1..=5).contains(rating));
     // `Err` means LibRaw found no GPS EXIF block.
     let gps = rsraw::GpsInfo::try_from_raw(data.other.parsed_gps).ok();
-    let has_gps = exif.has_gps || gps.as_ref().is_some_and(has_gps_coordinates);
+    let gps_coords = exif
+        .gps
+        .or_else(|| gps.as_ref().and_then(GpsCoordinates::from_libraw));
+    let has_gps = gps_coords.is_some() || exif.has_gps || gps.as_ref().is_some_and(has_gps_coordinates);
     RawMetadata {
         image: ImageMetadata {
             make: first_nonempty(&raw.make(), &exif.make),
@@ -439,7 +464,9 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
             sort_timestamp: exif
                 .sort_timestamp
                 .or_else(|| datetime.map(|dt| dt.timestamp())),
+            capture_tz_offset_secs: exif.capture_tz_offset_secs,
             rating,
+            gps: gps_coords,
             has_gps,
         },
         sensor_width: raw.width(),
@@ -670,10 +697,11 @@ fn image_metadata_from_exif(exif: &exif::Exif) -> ImageMetadata {
         &[Tag::DateTimeOriginal, Tag::DateTimeDigitized, Tag::DateTime],
     )
     .and_then(|value| parse_exif_datetime(&value));
-    let offset = exif_text(exif, &[Tag::OffsetTimeOriginal])
-        .and_then(|value| parse_exif_offset(&value))
-        .unwrap_or(0);
-    let has_gps = exif_has_gps(exif);
+    let capture_tz_offset_secs =
+        exif_text(exif, &[Tag::OffsetTimeOriginal]).and_then(|value| parse_exif_offset(&value));
+    let offset = capture_tz_offset_secs.unwrap_or(0);
+    let gps = exif_gps_coordinates(exif);
+    let has_gps = gps.is_some();
     ImageMetadata {
         make,
         model,
@@ -682,25 +710,61 @@ fn image_metadata_from_exif(exif: &exif::Exif) -> ImageMetadata {
         lens_spec,
         captured_at: date.as_ref().map(|(formatted, _)| formatted.clone()),
         sort_timestamp: date.map(|(_, timestamp)| timestamp - offset),
+        capture_tz_offset_secs,
         rating: None,
+        gps,
         has_gps,
     }
 }
 
-fn exif_has_gps(exif: &exif::Exif) -> bool {
-    let Some(lat) = exif.get_field(Tag::GPSLatitude, In::PRIMARY) else {
-        return false;
+fn exif_gps_coordinates(exif: &exif::Exif) -> Option<GpsCoordinates> {
+    let lat_field = exif.get_field(Tag::GPSLatitude, In::PRIMARY)?;
+    let lon_field = exif.get_field(Tag::GPSLongitude, In::PRIMARY)?;
+    let lat_abs = exif_dms_rational(&lat_field.value)?;
+    let lon_abs = exif_dms_rational(&lon_field.value)?;
+    if lat_abs == 0.0 && lon_abs == 0.0 {
+        return None;
+    }
+    let lat_sign = match exif_text(exif, &[Tag::GPSLatitudeRef]).as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("S") => -1.0,
+        _ => 1.0,
     };
-    let Some(lon) = exif.get_field(Tag::GPSLongitude, In::PRIMARY) else {
-        return false;
+    let lon_sign = match exif_text(exif, &[Tag::GPSLongitudeRef]).as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("W") => -1.0,
+        _ => 1.0,
     };
-    let has_nonzero = |field: &exif::Field| match &field.value {
-        Value::Rational(values) => values
-            .iter()
-            .any(|r| r.denom != 0 && r.num != 0),
-        _ => false,
+    let altitude = exif
+        .get_field(Tag::GPSAltitude, In::PRIMARY)
+        .and_then(|field| match &field.value {
+            Value::Rational(values) => values.first().and_then(|r| {
+                (r.denom != 0).then(|| f64::from(r.num) / f64::from(r.denom))
+            }),
+            _ => None,
+        })
+        .map(|alt_abs| {
+            let below_sea = exif
+                .get_field(Tag::GPSAltitudeRef, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+                .is_some_and(|v| v == 1);
+            if below_sea { -alt_abs } else { alt_abs }
+        });
+    let coords = GpsCoordinates::new(lat_sign * lat_abs, lon_sign * lon_abs, altitude);
+    coords.validate().ok()?;
+    Some(coords)
+}
+
+fn exif_dms_rational(value: &Value) -> Option<f64> {
+    let Value::Rational(values) = value else {
+        return None;
     };
-    has_nonzero(lat) || has_nonzero(lon)
+    if values.len() < 3 || values[..3].iter().any(|r| r.denom == 0) {
+        return None;
+    }
+    let deg = f64::from(values[0].num) / f64::from(values[0].denom);
+    let min = f64::from(values[1].num) / f64::from(values[1].denom);
+    let sec = f64::from(values[2].num) / f64::from(values[2].denom);
+    let total = deg + min / 60.0 + sec / 3600.0;
+    total.is_finite().then_some(total)
 }
 
 fn exif_lens_spec(exif: &exif::Exif) -> Option<String> {

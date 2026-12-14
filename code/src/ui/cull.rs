@@ -60,7 +60,7 @@ pub struct CullOutcome {
     pub flagged: Vec<(PathBuf, CullFlag)>,
     pub trash_requested: Vec<PathBuf>,
     pub clear_filters: bool,
-    pub handoff_to_develop: bool,
+    pub handoff_to_gps: bool,
 }
 
 pub struct CullWorkspace {
@@ -212,6 +212,7 @@ impl CullWorkspace {
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
         working_set: &WorkingSetSummary,
         modal_open: bool,
+        has_gps: impl Fn(&Path) -> bool,
     ) -> CullOutcome {
         let ctx = ui.ctx().clone();
         self.drain_previews(&ctx);
@@ -237,7 +238,7 @@ impl CullWorkspace {
             self.show_summary(&ctx, ui, thumbs, modal_open, &mut outcome);
         } else {
             let was_summary = self.summary;
-            self.show_review(&ctx, ui, thumbs, modal_open, &mut outcome);
+            self.show_review(&ctx, ui, thumbs, modal_open, &has_gps, &mut outcome);
             if self.summary && !was_summary {
                 ctx.request_repaint();
             }
@@ -439,6 +440,7 @@ impl CullWorkspace {
         ui: &mut egui::Ui,
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
         modal_open: bool,
+        has_gps: &impl Fn(&Path) -> bool,
         outcome: &mut CullOutcome,
     ) {
         if self.files.is_empty() {
@@ -473,7 +475,7 @@ impl CullWorkspace {
         ui.separator();
         self.show_flags(ui, outcome);
         ui.separator();
-        self.show_filmstrip(ui, thumbs);
+        self.show_filmstrip(ui, thumbs, has_gps);
     }
 
     fn handle_review_keys(
@@ -624,6 +626,7 @@ impl CullWorkspace {
         &mut self,
         ui: &mut egui::Ui,
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
+        has_gps: &impl Fn(&Path) -> bool,
     ) {
         let mut go_to = None;
         let previous_index = self.last_filmstrip_index.replace(self.index);
@@ -694,12 +697,16 @@ impl CullWorkspace {
                                     egui::Color32::WHITE,
                                 );
                             }
+                            if has_gps(path) {
+                                icons::paint_gps_pin_badge(ui, rect, false);
+                            }
                             let stroke = if selected {
                                 egui::Stroke::new(2.5, ui.visuals().selection.stroke.color)
                             } else {
                                 egui::Stroke::new(2.0, flag_color(flag))
                             };
-                            painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Middle);
+                            ui.painter()
+                                .rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Middle);
                             if response.clicked() {
                                 go_to = Some(position);
                             }
@@ -791,7 +798,7 @@ impl CullWorkspace {
             .count();
 
         // Pinned bottom action bar: Delete selected (left) + highlighted
-        // [ Develop → ] handoff (right; shifts to [ GPS → ] once GPS lands).
+        // [ GPS → ] handoff (right, per ADR-0001).
         egui::Panel::bottom("cull-summary-footer")
             .exact_size(SUMMARY_FOOTER_HEIGHT)
             .resizable(false)
@@ -825,12 +832,12 @@ impl CullWorkspace {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let tooltip = if surviving_count > 0 {
-                            "Continue to Develop with surviving Working Set"
+                            "Continue to GPS with surviving Working Set"
                         } else {
-                            "No surviving photos to develop"
+                            "No surviving photos to geotag"
                         };
-                        if icons::handoff_button(ui, "Develop", surviving_count > 0, tooltip) {
-                            outcome.handoff_to_develop = true;
+                        if icons::handoff_button(ui, "GPS", surviving_count > 0, tooltip) {
+                            outcome.handoff_to_gps = true;
                         }
                     });
                 });
@@ -1401,7 +1408,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let _ = ws.show(ui, &thumbs, &summary_chip, false);
+                    let _ = ws.show(ui, &thumbs, &summary_chip, false, |_| false);
                 });
             });
             output.textures_delta.clear();
@@ -1432,7 +1439,7 @@ mod tests {
         // Esc in Review stays in Review with no side effects.
         let mut output = ctx.run_ui(esc_input.clone(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let outcome = ws.show(ui, &thumbs, &summary_chip, false);
+                let outcome = ws.show(ui, &thumbs, &summary_chip, false, |_| false);
                 assert_eq!(outcome, CullOutcome::default());
             });
         });
@@ -1443,7 +1450,7 @@ mod tests {
         ws.summary = true;
         let mut output = ctx.run_ui(esc_input.clone(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = ws.show(ui, &thumbs, &summary_chip, false);
+                let _ = ws.show(ui, &thumbs, &summary_chip, false, |_| false);
             });
         });
         output.textures_delta.clear();
@@ -1453,7 +1460,7 @@ mod tests {
         ws.summary = true;
         let mut output = ctx.run_ui(esc_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                let _ = ws.show(ui, &thumbs, &summary_chip, true);
+                let _ = ws.show(ui, &thumbs, &summary_chip, true, |_| false);
             });
         });
         output.textures_delta.clear();
@@ -1486,7 +1493,7 @@ mod tests {
         let mut outcome = CullOutcome::default();
         let mut output = ctx.run_ui(cmd_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                outcome = ws.show(ui, &thumbs, &summary_chip, false);
+                outcome = ws.show(ui, &thumbs, &summary_chip, false, |_| false);
             });
         });
         output.textures_delta.clear();
@@ -1505,7 +1512,7 @@ mod tests {
         };
         let mut output = ctx.run_ui(plain_input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                outcome = ws.show(ui, &thumbs, &summary_chip, false);
+                outcome = ws.show(ui, &thumbs, &summary_chip, false, |_| false);
             });
         });
         output.textures_delta.clear();

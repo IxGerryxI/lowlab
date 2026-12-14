@@ -30,6 +30,7 @@ const EYE_OFF: &[u8] = include_bytes!("../../assets/icons/eye-off.svg");
 const MASK_OP_ADD: &[u8] = include_bytes!("../../assets/icons/mask-op-add.svg");
 const MASK_OP_SUBTRACT: &[u8] = include_bytes!("../../assets/icons/mask-op-subtract.svg");
 const MASK_OP_INTERSECT: &[u8] = include_bytes!("../../assets/icons/mask-op-intersect.svg");
+const MAP_PIN: &[u8] = include_bytes!("../../assets/icons/map-pin.svg");
 
 fn svg_image(
     uri: &'static str,
@@ -475,4 +476,41 @@ pub fn icon_toggle_button(
     svg_image(uri, bytes, icon_size, tint).paint_at(ui, icon_rect);
 
     response
+}
+
+/// Monochrome location pin SVG image (used in filmstrip badges and GPS UI).
+pub fn map_pin_icon(size: f32, tint: egui::Color32) -> egui::Image<'static> {
+    svg_image("bytes://map-pin.svg", MAP_PIN, egui::vec2(size, size), tint)
+}
+
+/// Paints a compact, high-contrast location pin badge in the bottom-right
+/// corner of a thumbnail rect (avoiding Cull's top-right flag indicator).
+pub fn paint_gps_pin_badge(ui: &mut egui::Ui, thumb_rect: egui::Rect, preview_only: bool) {
+    let badge_size = 18.0;
+    let inset = 3.0;
+    let badge_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            thumb_rect.right() - badge_size - inset,
+            thumb_rect.bottom() - badge_size - inset,
+        ),
+        egui::vec2(badge_size, badge_size),
+    );
+    let (fill, stroke, tint) = if preview_only {
+        (
+            egui::Color32::from_rgba_unmultiplied(40, 32, 12, 210),
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(245, 195, 75)),
+            egui::Color32::from_rgb(255, 210, 95),
+        )
+    } else {
+        (
+            egui::Color32::from_rgba_unmultiplied(15, 28, 22, 205),
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(95, 210, 155)),
+            egui::Color32::from_rgb(135, 240, 185),
+        )
+    };
+    let painter = ui.painter();
+    painter.rect_filled(badge_rect, 4.0, fill);
+    painter.rect_stroke(badge_rect, 4.0, stroke, egui::StrokeKind::Inside);
+    let icon_rect = egui::Rect::from_center_size(badge_rect.center(), egui::vec2(12.0, 12.0));
+    map_pin_icon(12.0, tint).paint_at(ui, icon_rect);
 }

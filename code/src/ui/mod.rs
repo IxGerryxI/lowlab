@@ -10,6 +10,8 @@ mod export;
 mod file_info;
 mod filmstrip;
 mod folder_tree;
+mod gps;
+mod gps_map;
 mod header;
 mod histogram;
 mod icons;

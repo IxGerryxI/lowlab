@@ -98,10 +98,11 @@ pub enum ThumbResponse {
     Metadata {
         generation: u64,
         path: PathBuf,
-        metadata: Option<ImageMetadata>,
+        metadata: Option<Box<ImageMetadata>>,
         sidecar_rating_override: Option<Option<u8>>,
         sidecar_cull: Option<sidecar::CullFlag>,
         sidecar_has_edits: Option<bool>,
+        sidecar_gps_override: Option<Option<sidecar::GpsOverride>>,
         has_gps: bool,
         sidecar_error: Option<String>,
     },
@@ -222,10 +223,11 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
                         .send(ThumbResponse::Metadata {
                             generation: request.generation,
                             path,
-                            metadata: file_data.metadata,
+                            metadata: file_data.metadata.map(Box::new),
                             sidecar_rating_override: file_data.sidecar.rating_override,
                             sidecar_cull: file_data.sidecar.cull_flag,
                             sidecar_has_edits: file_data.sidecar.has_edits,
+                            sidecar_gps_override: file_data.sidecar.gps_override,
                             has_gps: file_data.has_gps,
                             sidecar_error: file_data.sidecar.error,
                         })
@@ -307,6 +309,7 @@ struct SidecarReadSummary {
     rating_override: Option<Option<u8>>,
     cull_flag: Option<sidecar::CullFlag>,
     has_edits: Option<bool>,
+    gps_override: Option<Option<sidecar::GpsOverride>>,
     error: Option<String>,
 }
 
@@ -333,8 +336,13 @@ fn generate_file_data(path: &Path, include_metadata: bool) -> FileThumbData {
         if let Some(metadata) = metadata.as_mut() {
             loader::apply_filesystem_date_fallback(path, metadata);
         }
-        let has_gps = metadata.as_ref().is_some_and(|meta| meta.has_gps);
         let sidecar = read_sidecar_summary(path, include_metadata);
+        let embedded_gps = metadata.as_ref().and_then(|meta| meta.gps);
+        let override_ref = sidecar
+            .gps_override
+            .as_ref()
+            .and_then(Option::as_ref);
+        let has_gps = sidecar::resolve_effective_gps(embedded_gps, override_ref).is_some();
         let thumbnail = image::RgbImage::from_raw(image.width, image.height, image.rgb8)
             .map(|rgb| downscale(image::DynamicImage::ImageRgb8(rgb)));
         return FileThumbData {
@@ -365,12 +373,14 @@ fn read_sidecar_summary(path: &Path, include_metadata: bool) -> SidecarReadSumma
             rating_override: Some(sidecar.metadata.rating_override),
             cull_flag: Some(sidecar.metadata.cull_flag),
             has_edits: Some(sidecar.has_edits()),
+            gps_override: Some(sidecar.metadata.gps_override),
             error: None,
         },
         Err(error) => SidecarReadSummary {
             rating_override: Some(None),
             cull_flag: Some(sidecar::CullFlag::None),
             has_edits: Some(false),
+            gps_override: Some(None),
             error: Some(error.to_string()),
         },
     }
@@ -400,7 +410,11 @@ fn raw_thumbnail(path: &Path, include_metadata: bool) -> FileThumbData {
         // dominates per-file cost) and stays on the full-decode path only.
         let mut metadata = loader::read_raw_metadata(&raw, ImageMetadata::default()).image;
         loader::apply_filesystem_date_fallback(path, &mut metadata);
-        let has_gps = metadata.has_gps;
+        let override_ref = sidecar
+            .gps_override
+            .as_ref()
+            .and_then(Option::as_ref);
+        let has_gps = sidecar::resolve_effective_gps(metadata.gps, override_ref).is_some();
         (Some(metadata), has_gps)
     } else {
         (None, false)
@@ -793,10 +807,18 @@ mod tests {
                 .save_with_format(path, image::ImageFormat::Png)
                 .unwrap();
         }
-        // Cull flag & rating alone should NOT set has_edits = true.
+        // Cull flag & rating alone should NOT set has_edits = true; GPS
+        // override sets has_gps = true without marking Develop as edited.
         let mut flag_only = sidecar::ImageSidecar::new();
         flag_only.set_cull_flag(sidecar::CullFlag::Green);
         flag_only.set_rating_override(Some(4)).unwrap();
+        flag_only
+            .set_gps_override(Some(sidecar::GpsOverride::Set {
+                latitude: 48.2,
+                longitude: 16.3,
+                altitude: None,
+            }))
+            .unwrap();
         sidecar::write_sidecar(&sidecar::sidecar_path(&unedited), &flag_only).unwrap();
 
         let mut with_edit = sidecar::ImageSidecar::new();
@@ -850,7 +872,7 @@ mod tests {
 
         assert_eq!(
             seen.get(&unedited),
-            Some(&(Some(sidecar::CullFlag::Green), Some(false), false))
+            Some(&(Some(sidecar::CullFlag::Green), Some(false), true))
         );
         assert_eq!(
             seen.get(&edited),

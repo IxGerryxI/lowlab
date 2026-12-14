@@ -24,7 +24,7 @@ use crate::core::export_metadata;
 use crate::core::import::is_safe_subfolder;
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader;
-use crate::core::sidecar::{self, AdjustmentState};
+use crate::core::sidecar::{self, AdjustmentState, GpsOverride};
 use crate::pipeline;
 
 pub const MIN_JPEG_QUALITY: u8 = 1;
@@ -213,6 +213,9 @@ pub struct ExportContext {
     /// In-memory active sidecar adjustments overriding disk (avoids reading a
     /// stale sidecar while `SidecarWorker`'s 300 ms debounce is pending).
     pub in_memory_adjustments: HashMap<PathBuf, AdjustmentState>,
+    /// In-memory sidecar GPS overrides overriding disk (covers recent GPS
+    /// Space edits while `SidecarWorker`'s debounce is pending).
+    pub in_memory_gps: HashMap<PathBuf, Option<GpsOverride>>,
 }
 
 /// Live updates from the export thread.
@@ -458,6 +461,7 @@ fn execute_export(
             &mut lens_db,
             context.lensfun_extra_dir.as_deref(),
             &context.in_memory_adjustments,
+            &context.in_memory_gps,
         ) {
             Ok(SingleExportOutcome::Exported) => {
                 exported += 1;
@@ -510,6 +514,7 @@ fn export_single_job(
     lens_db: &mut Option<Arc<LensDatabase>>,
     lensfun_extra_dir: Option<&Path>,
     in_memory_adjustments: &HashMap<PathBuf, AdjustmentState>,
+    in_memory_gps: &HashMap<PathBuf, Option<GpsOverride>>,
 ) -> Result<SingleExportOutcome, String> {
     let base_target = destination_folder.join(format!("{}.jpg", job.target_stem));
 
@@ -566,10 +571,12 @@ fn export_single_job(
         return Err("decoded image has zero dimensions".to_string());
     }
 
+    let gps_override = resolve_gps_override(&job.source, in_memory_gps)?;
     let dpi = settings.clamped_dpi();
     let exif_bytes = export_metadata::build_export_exif(
         &job.source,
         raw_metadata.as_ref(),
+        gps_override.as_ref(),
         width,
         height,
         dpi,
@@ -627,6 +634,18 @@ fn resize_rgb8_if_needed(
         .ok_or_else(|| "decoded display buffer size mismatch".to_string())?;
     let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Lanczos3);
     Ok((resized.into_raw(), target_w, target_h))
+}
+
+fn resolve_gps_override(
+    source: &Path,
+    in_memory_gps: &HashMap<PathBuf, Option<GpsOverride>>,
+) -> Result<Option<GpsOverride>, String> {
+    if let Some(override_) = in_memory_gps.get(source) {
+        return Ok(override_.clone());
+    }
+    let (sidecar, _exists) = sidecar::read_for_image(source)
+        .map_err(|error| format!("failed to read sidecar: {error}"))?;
+    Ok(sidecar.metadata.gps_override)
 }
 
 fn resolve_adjustments(
@@ -1389,5 +1408,69 @@ mod tests {
             ),
             "Exported 2 files to original folders (subfolder 'web') — 1 skipped"
         );
+    }
+
+    #[test]
+    fn export_embeds_sidecar_and_in_memory_gps_into_jpeg_exif() {
+        let src = temp_dir("gps-src");
+        let dst = temp_dir("gps-dst");
+        let png = src.join("tagged.png");
+        image::RgbImage::from_pixel(32, 24, image::Rgb([80u8, 140, 200]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+
+        let mut in_memory_gps = HashMap::new();
+        in_memory_gps.insert(
+            png.clone(),
+            Some(GpsOverride::Set {
+                latitude: 47.2692,
+                longitude: 11.4041,
+                altitude: Some(574.0),
+            }),
+        );
+        let settings = ExportSettings {
+            destination: ExportDestination::Folder { path: dst.clone() },
+            subfolder: None,
+            jpeg_quality: 90,
+            max_long_edge: None,
+            dpi: Some(300),
+            remove_metadata: false,
+            remove_gps: false,
+            collision: ExportCollisionPolicy::Overwrite,
+        };
+        let plan = plan_export(std::slice::from_ref(&png), &settings);
+        let handle = run_export(
+            plan,
+            settings,
+            ExportContext {
+                in_memory_gps,
+                ..ExportContext::default()
+            },
+            || {},
+        )
+        .unwrap();
+        let mut done = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done {
+            for update in handle.drain_updates() {
+                if let ExportUpdate::Finished { exported, failed, .. } = update {
+                    assert_eq!(exported, 1);
+                    assert_eq!(failed, 0);
+                    done = true;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let exported_jpg = dst.join("tagged.jpg");
+        let meta = loader::read_embedded_metadata(&exported_jpg);
+        let coords = meta.gps.expect("exported JPEG must carry embedded EXIF GPS");
+        assert!((coords.latitude - 47.2692).abs() < 1e-4);
+        assert!((coords.longitude - 11.4041).abs() < 1e-4);
+        assert!((coords.altitude.expect("altitude") - 574.0).abs() < 0.1);
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 }

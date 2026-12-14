@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::core::sidecar::{self, CullFlag, ImageSidecar};
+use crate::core::sidecar::{self, CullFlag, GpsOverride, ImageSidecar};
 use crate::core::trash;
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -28,6 +28,10 @@ enum Request {
     SetCullFlag {
         image: PathBuf,
         flag: CullFlag,
+    },
+    SetGpsOverride {
+        image: PathBuf,
+        gps: Option<GpsOverride>,
     },
     TrashImages {
         images: Vec<PathBuf>,
@@ -107,6 +111,10 @@ impl SidecarWorker {
 
     pub fn set_cull_flag(&self, image: PathBuf, flag: CullFlag) {
         let _ = self.requests.send(Request::SetCullFlag { image, flag });
+    }
+
+    pub fn set_gps_override(&self, image: PathBuf, gps: Option<GpsOverride>) {
+        let _ = self.requests.send(Request::SetGpsOverride { image, gps });
     }
 
     pub fn trash_images(&self, images: Vec<PathBuf>) {
@@ -194,6 +202,42 @@ where
                             self.pending.insert(image, sidecar);
                             self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
                         }
+                        Err(error) => {
+                            self.send_update(SidecarUpdate::Saved {
+                                image,
+                                result: Err(error.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+            Request::SetGpsOverride { image, gps } => {
+                if let Some(sidecar) = self.pending.get_mut(&image) {
+                    match sidecar.set_gps_override(gps) {
+                        Ok(()) => {
+                            self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                        }
+                        Err(error) => {
+                            self.send_update(SidecarUpdate::Saved {
+                                image,
+                                result: Err(error.to_string()),
+                            });
+                        }
+                    }
+                } else {
+                    match sidecar::read_for_image(&image) {
+                        Ok((mut sidecar, _)) => match sidecar.set_gps_override(gps) {
+                            Ok(()) => {
+                                self.pending.insert(image, sidecar);
+                                self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                            }
+                            Err(error) => {
+                                self.send_update(SidecarUpdate::Saved {
+                                    image,
+                                    result: Err(error.to_string()),
+                                });
+                            }
+                        },
                         Err(error) => {
                             self.send_update(SidecarUpdate::Saved {
                                 image,
@@ -563,6 +607,38 @@ mod tests {
             sidecar::read_for_image(&image).unwrap_or_else(|e| panic!("read failed: {e}"));
         assert!(exists);
         assert_eq!(saved.metadata.cull_flag, CullFlag::Yellow);
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn set_gps_override_coalesces_with_pending_save_and_flushes() {
+        let folder = make_temp_folder("gps-coalesce");
+        let image = folder.join("hike.nef");
+        let worker = SidecarWorker::spawn().unwrap_or_else(|e| panic!("spawn failed: {e}"));
+
+        worker.set_cull_flag(image.clone(), CullFlag::Green);
+        worker.set_gps_override(
+            image.clone(),
+            Some(GpsOverride::Set {
+                latitude: 47.2692,
+                longitude: 11.4041,
+                altitude: Some(574.0),
+            }),
+        );
+        drop(worker);
+
+        let (saved, exists) =
+            sidecar::read_for_image(&image).unwrap_or_else(|e| panic!("read failed: {e}"));
+        assert!(exists);
+        assert_eq!(saved.metadata.cull_flag, CullFlag::Green);
+        assert_eq!(
+            saved.metadata.gps_override,
+            Some(GpsOverride::Set {
+                latitude: 47.2692,
+                longitude: 11.4041,
+                altitude: Some(574.0),
+            })
+        );
         let _ = fs::remove_dir_all(folder);
     }
 }

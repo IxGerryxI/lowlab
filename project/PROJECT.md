@@ -1,6 +1,6 @@
 # LowLab
 
-**Status:** In active development (synced 2026-12-02) — Phase 1 + Library/Import/Culling/Sidecar foundation implemented; Phase 2 (Adjustments pipeline) next
+**Status:** In active development (synced 2026-12-21) — Core 5-stage workflow, 5-step Develop pipeline, HDR/Focus Stacking, Scanned Negative Inversion, and Rebuildable Library Index implemented; Phase 7 (Pre-v1.0 features) & Phase 8 (v1.0 packaging/compliance) next. See [ROADMAP.md](ROADMAP.md).
 
 ## Destination
 
@@ -43,7 +43,7 @@ Full-spectrum cameras decode like normal RAWs; the issue is color. Standard came
 - Fully non-destructive pipeline; `f32` linear RGB working format
 - Background worker threads; egui update loop never blocks
 - Sidecar persistence (`image.<ext>.lowlab`), TOML + serde, mandatory `schema_version`, multiple edits per sidecar
-- Global app preferences persisted in bundled SQLite (`rusqlite`, `settings.sqlite3` under XDG config) — never an image catalog database
+- Two-database persistence split ([ADR-0004](adr/0004-disposable-library-index-and-smart-collections.md)): canonical app preferences, library roots, recent import history, static Collections, and Smart Collection queries live in `$XDG_CONFIG_HOME/lowlab/settings.sqlite3`; a strictly disposable, rebuildable local SQLite Library Index (`$XDG_CACHE_HOME/lowlab/index.sqlite3`) caches derived EXIF/sidecar summaries and LRU thumbnails with Sidecar Supremacy (zero mandatory import; deleting the cache loses zero user work).
 
 ## Current Scope
 
@@ -53,10 +53,8 @@ Confirmed and updated (2026-12-02). See [MVP.md](MVP.md): multi-root folder brow
 
 - Being a Lightroom / Capture One / Darktable replacement
 - Photoshop-style layer stacks, blend-mode graphs, compositing systems (LowLab is mask-centric, not layer-centric)
-- Image catalog/library database and general EXIF/IPTC/XMP metadata editing (global SQLite holds app preferences only; star ratings and cull flags live in per-file `.lowlab` sidecars)
-- Masking UI and multiple-edits UI in the MVP (backend/schema prepared)
-- Crop/rotate in MVP — deferred to early post-MVP (Phase 5.5)
-- Windows/macOS (Linux-first)
+- Mandatory-import, database-canonical DAM catalogs (like Lightroom Classic / digiKam) and general IPTC/XMP DAM metadata suites — per-image state remains canonical in `.lowlab` sidecars, with SQLite limited to user config (`settings.sqlite3`) and a strictly disposable local index cache (`index.sqlite3`)
+- Windows/macOS (Linux-first; deferred)
 
 ## Success Criteria
 

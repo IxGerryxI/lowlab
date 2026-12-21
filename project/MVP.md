@@ -1,6 +1,6 @@
 # LowLab MVP
 
-**Status:** CONFIRMED (2026-08-26); Library/Import/Culling/Ratings scope additions recorded in DECISIONS.md + CHANGELOG.md (2026-12-02). Further scope changes go through DECISIONS.md + CHANGELOG.md.
+**Status:** CONFIRMED (2026-08-26); historical MVP baseline now fulfilled and superseded by post-MVP workflow, stacking, and Library Index milestones ([ADR-0001](adr/0001-embedded-workflow-stages-and-shared-working-set.md)–[ADR-0004](adr/0004-disposable-library-index-and-smart-collections.md)). Active v1.0 release planning lives in [ROADMAP.md](ROADMAP.md) and [TASKS.md](TASKS.md).
 
 ## MVP Goal
 

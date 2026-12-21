@@ -6,41 +6,34 @@
 
 ## Ready
 
-- **Phase 6 (In progress) — Export, shell polish & packaging:**
-  - [x] Full-resolution RAW decode (`src/core/loader.rs`) and ownership-taking 5-step export render stage (`src/pipeline/preview.rs`, `src/pipeline/mod.rs`) dropping intermediate buffers immediately for 45–60 MP RAM efficiency.
-  - [x] Background export planner & worker (`src/core/export.rs`): full-res sRGB JPEG encoding (`image::codecs::jpeg::JpegEncoder`, zero new crates), quality `1–100`, configurable collision policy (`AutoRename` default / `Skip` / `Overwrite` with source-overwrite protection), atomic temp-file writes, Lensfun DB reuse, and in-memory active sidecar override.
-  - [x] Settings schema v3 migration (`src/core/settings.rs`): persists `export_dir`, `export_quality`, and `export_collision` with v1/v2 → v3 migrations.
-  - [x] Export modal & sidebar inline progress button (`src/ui/export_dialog.rs`, `src/ui/sidebar.rs`, `src/ui/library.rs`, `src/ui/app.rs`): Export button directly below Import, 3-column 90%-viewport modal (Library folders tree, multi-folder thumbnail grid with Select all / Deselect folder / Clear all, JPEG quality/collision/mounted-drives destination panel), immediate close on Export click with disabled Export button showing live progress bar + current-file tooltip, and completion summary in footer.
-  - [x] Automated verification (WSL Ubuntu): `cargo build` (0 warnings), `cargo test` (185 passed, 0 failed, 2 ignored), `cargo clippy --all-targets` (0 warnings in touched/new files).
-  - [x] Manual GUI check on real RAW images (2026-12-08: multi-folder selection, dialog close + disabled progress bar button, full-res edit parity, collision policies, preference persistence).
-  - [x] Export presets, metadata/GPS stripping & same-as-original destination (2026-12-10): built-in `Web` (`2048 px`, `72 DPI`, Q82, Remove GPS) & `Print` (Full res, `300 DPI`, Q95, Keep EXIF) + user `.toml` presets in `$XDG_CONFIG_HOME/lowlab/export-presets/` via `PresetWorker` (`src/core/export_presets.rs`, `src/core/preset_worker.rs`); parallel linear downscaling & Lanczos3 non-RAW resize (`src/pipeline/downsample.rs`, `src/pipeline/preview.rs`, `src/core/export.rs`); pure-Rust EXIF preservation + LibRaw fallback + Remove Metadata / Remove GPS (`src/core/export_metadata.rs`); `ExportDestination::SameAsOriginal` + optional per-source subfolder; settings schema v5 persistence (`src/core/settings.rs`); Export dialog UI (`src/ui/export_dialog.rs`, `src/ui/app.rs`); verified in WSL Ubuntu (`cargo build` 0 warnings, `cargo test` 212 passed, 0 failed, 2 ignored, `cargo clippy --all-targets` 0 warnings in touched files).
-  - [x] Async culling flag & OS-trash I/O (2026-12-11): extracted pure `src/core/trash.rs`, extended `SidecarWorker` (`src/core/sidecar_worker.rs`) with wake callbacks and serialized `SetCullFlag` / `TrashImages` (preventing debounced sidecar resurrection races and preserving corrupt sidecars), converted `CullDialog` (`src/ui/cull_dialog.rs`) to pure UI emitting `CullDialogOutcome` with dimmed cards + `"Moving N to trash…"` spinner, and wired `SidebarState`, `LibraryState`, and `LowLabApp`; verified in WSL Ubuntu (`cargo build` 0 warnings, `cargo test` 217 passed, 0 failed, 2 ignored, `cargo clippy --all-targets` 0 warnings in touched/new files).
-  - [ ] Remaining Phase 6 items: complete Settings dialog polish, standalone binary / AppImage packaging, pre-release LibRaw license review.
-- **Phase 6.5 (In progress) — Workflow Shaping (Soft-Rail Stages, Embedded Workspaces & Readiness Strip)** ([CONTEXT.md](CONTEXT.md), [ADR-0001](adr/0001-embedded-workflow-stages-and-shared-working-set.md), [ADR-0002](adr/0002-sidecar-only-readiness-without-export-tracking.md)):
-  - **Slice 1 — Shell, Header Rail, Working Set Filters & Readiness Strip (Done 2026-12-11):**
-    - [x] Replace 2-tab header (`src/ui/header.rs`, `src/ui/app.rs`) with `[ Library ] │ Import › Cull › GPS › Develop › Export` (`GPS` muted/disabled with `"Coming soon"` tooltip), `Ctrl+0..5` shortcuts, and live `Export` (and background-switched `Import`) progress indicator on header tabs; remove stacked Import/Export buttons from `src/ui/sidebar.rs`.
-    - [x] Add `Cull Flag` (`Any / Unflagged / Green / Yellow / Red / Green+Yellow`) and `Edited` (`Any / Edited / Unedited`) filters in `src/ui/library.rs`, plus `has_edits` (and `has_gps` readiness hook) on `ThumbResponse::Metadata` in `src/core/thumb_worker.rs`.
-    - [x] Add 1-line `Readiness Strip` at top of `Library` (source-level totals + `Showing X of Y` when filtered, clickable filter segments, adaptive right-aligned suggested next action).
-    - [x] Auto-collapse Left Folder Sidebar in `Cull` and `Develop` with a 1-click toggle to reopen; add Working Set chip (`source · filter · X/Y [× Clear]`) and empty-Working-Set recovery states across `Cull`, `Develop`, and `Export`.
-    - [x] Wire `Develop` Step 5 (`Effects`) bottom-bar `[ Next photo → ]` button (advances in `Working Set` and resets to Step 1 `Technical`; disabled on last photo; filmstrip clicks keep current `Develop Step`).
-    - [x] Automated verification (WSL Ubuntu): `cargo build` (0 warnings), `cargo test` (226 passed, 0 failed, 2 ignored), `cargo clippy --all-targets` (0 warnings).
-  - **Slice 2 — Embedded `Cull` & `Import` Workspaces + Handoffs (Done 2026-12-11):**
-    - [x] Embed `Cull` (`src/ui/cull_dialog.rs` → `src/ui/cull.rs`) in the central shell with `Review | Summary` top-bar toggle, session-frozen file list under `Flag: Unflagged`, `Esc` (`Summary → Review`, no-op in `Review`), silent preservation of untrashed `Red` flags on exit, and transient worker/texture teardown on stage switch.
-    - [x] Remove `Done` from `Cull Summary`; add bottom-right `[ Develop → ]` handoff (no auto-filtering by flag; shifts to `[ GPS → ]` once `GPS` is built).
-    - [x] Embed `Import` (`src/ui/import_dialog.rs` → `src/ui/import.rs`) using shell Left (Mounted Drives) / Center (Source Grid) / Right (Destination & Mode) panels; stay on `Import` after completion with highlighted bottom-right `[ Cull → ]` button (sets `Working Set` to `Recently Imported` and enters `Cull`); drop workers/textures on stage exit (blocking concurrent imports while running).
-    - [x] Automated verification (WSL Ubuntu): `cargo build` (0 warnings), `cargo test` (234 passed, 0 failed, 2 ignored), `cargo clippy --all-targets` (0 warnings).
-  - **Slice 3 — Embedded `Export` Workspace & Verification (Implemented 2026-12-11; awaiting manual GUI check):**
-    - [x] Embed `Export` (`src/ui/export_dialog.rs` → `src/ui/export.rs`) using shell Left (Quick Scope: `Edited in Working Set`, `All in Working Set`, `Current photo`, plus collapsible `+ Add from other folders`) / Center (Preview Grid reusing `LibraryState` thumbnails + Working Set chip + empty recovery) / Right (Presets & Settings); default pre-check `Edited in Working Set` when `edited > 0`, else `All in Working Set` (with `Current photo` fallback and CLI relative-path normalization).
-    - [x] Stay on `Export` showing live job status / completion summary (+ `Show in folder` for single-folder exports) after starting background export (freely switchable via header rail with live progress on `Export` tab); preserve export defaults and drop lazy extra-folder preview worker, mount watcher, and textures on stage exit.
-    - [x] Automated verification (WSL Ubuntu): `cargo build` (0 warnings), `cargo test` (238 passed, 0 failed, 2 ignored), `cargo clippy --all-targets` (0 warnings).
-    - [ ] Manual GUI verification of the full `Import → Cull → Develop → Export` flow and CLI single-file launch.
+- **Phase 7 — Pre-v1.0 Feature Completion (in priority order):**
+  - [ ] **Phase 7.1 — Full-Spectrum / IR Built-in Presets & Preset Cleanup (`src/core/presets.rs`, `src/ui/preset_dialog.rs`):**
+    - [ ] Design & implement curated built-in presets for full-spectrum / IR photography (false-color channel-swap grades, high-contrast IR B&W, Aerochrome-inspired looks).
+    - [ ] **After** full-spectrum presets land, review every existing built-in preset one by one with the user and decide whether each preset stays, gets refined, or gets removed.
+  - [ ] **Phase 7.2 — Multiple Edits (`VirtualEdit`) UI (Library & Develop):**
+    - [ ] Expose LowLab's UUID-keyed `VirtualEdit` sidecar backend in **Library** (displaying, selecting, and managing virtual edits in the grid and Library Index) and **Develop** (creating, duplicating, switching, renaming, and deleting virtual edits).
+  - [ ] **Phase 7.3 — Additional Export Formats (`src/core/export.rs`, `src/core/export_presets.rs`, `src/ui/export.rs`):**
+    - [ ] Extend export pipeline, UI, and export presets beyond sRGB JPEG (e.g., 16-bit TIFF, PNG, WebP).
+  - [ ] **Phase 7.4 — Library Index Phase C (`src/core/library_index.rs`, `src/core/sidecar.rs`, `src/ui/library.rs`, `src/ui/gps_map.rs`):**
+    - [ ] Sidecar-canonical Keywords/Tags (`metadata.tags`) mirrored into an indexed `image_tags` table.
+    - [ ] Timeline (Year/Month) navigation & Global Photo Map view across all library roots.
+    - [ ] Partial content fingerprinting for cross-folder duplicate-import detection and auto-healing externally moved `Collection` paths.
+  - [ ] **Phase 7.5 — Settings Dialog Polish (`src/ui/settings.rs`):**
+    - [ ] Review and polish Settings sections (app defaults, Library Index & thumbnail cache controls, map tile cache/provider controls, Lensfun XML config).
+- **Phase 8 — v1.0 Release Packaging & Compliance (after Phase 7):**
+  - [ ] **Phase 8.1 — Pre-release License & Attribution Compliance:**
+    - [ ] Pick LibRaw dual-license compliance route (LGPL-2.1 vs. CDDL-1.0; CDDL-1.0 is the common choice for static bundling).
+    - [ ] Bundle third-party license and attribution notices (LibRaw, Lensfun CC-BY-SA-3.0, Rust crate dependencies).
+  - [ ] **Phase 8.2 — Standalone Linux Binary & AppImage Packaging:**
+    - [ ] Add `.desktop` entry, app icon, and AppImage build script/recipe.
+    - [ ] Verify static linking / glibc-only runtime dependencies and run a clean-machine v1.0 smoke test (full `Import → Cull → GPS → Develop → Export` workflow + CLI single-file launch).
 
 ## Open design items (for their phases, not actionable yet)
 
-- **License review before public release:** LibRaw dual license (LGPL-2.1/CDDL-1.0); pick compliance route (CDDL is the common choice for proprietary static bundling). Not blocking development.
-- **Full-spectrum presets (Later):** Decide whether full-spectrum/IR built-in presets remain strictly Step 3 & Step 5 (Channel Mixer / HSL / Split Toning / Curves / Effects) or can optionally apply/hint Step 2 `ColorProfile` (`RawSensorIdentity`), preserving neutral-slider preset layering.
-- **Image Stacking — Exposure / HDR & Focus Stacking (post-Phase 6 / Later):** Evaluate pure-Rust Linear DNG writer (`gamut_dng` / `dng` vs. minimal in-house TIFF/EP+DNG writer), add direct LibRaw `rawdata.float3_image` read path in `loader.rs` to preserve HDR float headroom above `1.0`, verify Step 2 `Highlights`/`Whites` rolloff on unbounded linear HDR values, and evaluate implementing a **depth mask** from focus-stacking depth maps (format/storage and Step 4 `Masks` integration — to be evaluated).
-- **Scanned Negative Inversion (Develop Step 1 — Technical, Later):** Add non-destructive color inversion in Step 1 (`Technical`) so users can develop scanned film negatives into positives before Steps 2–5 (`Exposure & WB`, `Color Grading`, `Masks`, `Effects`); decide linear vs. log/density inversion model, optional film-base / orange-mask sampling, `TechnicalState` sidecar schema fields, and post-Step-1 worker cache integration.
+- **Full-spectrum presets (Phase 7.1):** Decide whether full-spectrum/IR built-in presets remain strictly Step 3 & Step 5 (Channel Mixer / HSL / Split Toning / Curves / Effects) or can optionally apply/hint Step 2 `ColorProfile` (`RawSensorIdentity`), preserving neutral-slider preset layering.
+- **License review before v1.0 release (Phase 8.1):** LibRaw dual license (LGPL-2.1/CDDL-1.0); confirm compliance route (CDDL-1.0 is the common choice for static bundling).
+- **Focus-stack depth mask (Backlog / To be evaluated):** Evaluate persisting focus-stacking depth maps alongside stacked Linear DNGs and integrating them as a mask source in Develop Step 4 (`Masks`).
+- **Optional AI Subject/Sky masking add-on (Backlog / Later):** Evaluate on-demand model packaging without bloating the core self-contained binary.
 
 ## Deferred until phases begin
 
@@ -103,6 +96,14 @@
   - [x] Step 4 Develop UI, icons & interactive viewport overlay (`assets/icons/mask-*.svg`, `eye*.svg`, `src/ui/icons.rs`, `src/ui/workflow_bar.rs`, `src/ui/mask_overlay.rs`, `src/ui/develop.rs`, `src/ui/app.rs`): enabled Step 4 in 5-chevron bar, mask & component lists (`+ Add`/`− Sub`/`∩ Int`), inline mask renaming, interactive Luminance Range bar, 14 local sliders, draggable Linear/Radial handles, live dual-ring Brush cursor (`[`/`]` & `Shift+Scroll`, `Ctrl+Z`), and ruby-lith overlay (`O` + Auto while editing).
   - [x] Automated verification (WSL Ubuntu): `cargo build` (0 warnings), `cargo test` (172 passed, 0 failed, 2 ignored), `cargo clippy --all-targets` (0 warnings in touched/new files).
   - [x] Manual GUI check on real RAW images (2026-12-08: Linear/Radial/Brush/Luminance masks, Add/Subtract/Intersect composition, `O`/Auto red overlay, preset isolation, sidecar reload persistence).
+- **Phase 6 (Core Export & Async Culling) (2026-12-08 – 2026-12-11):**
+  - [x] Full-resolution RAW decode (`src/core/loader.rs`) and ownership-taking 5-step export render stage (`src/pipeline/preview.rs`, `src/pipeline/mod.rs`), background sRGB JPEG export worker (`src/core/export.rs`), collision policies, atomic temp writes, and settings v3 persistence (GUI-verified 2026-12-08).
+  - [x] Export presets (built-in `Web` & `Print` + user TOML presets via `PresetWorker`), linear downscaling & DPI, pure-Rust EXIF preservation + Remove Metadata / Remove GPS (`src/core/export_metadata.rs`), `SameAsOriginal` destination + subfolder, and settings v5 persistence (2026-12-10).
+  - [x] Async culling flag writes & OS-trash deletion off the UI thread (`src/core/trash.rs`, serialized `SidecarWorker` `SetCullFlag` / `TrashImages`, pure-UI `CullDialog` feedback) (2026-12-11).
+- **Phase 6.5 — Workflow Shaping (Soft-Rail Stages, Embedded Workspaces & Readiness Strip) (2026-12-11):**
+  - [x] Slice 1: Directional header rail (`[ Library ] │ Import › Cull › GPS › Develop › Export`, `Ctrl+0..5`), `Cull Flag` & `Edited` Library filters, 1-line `Readiness Strip`, auto-collapsed left sidebar in `Cull`/`Develop`, Working Set chip & recovery states, and Develop Step 5 `[ Next photo → ]`.
+  - [x] Slice 2: Embedded `Cull` (`src/ui/cull.rs`) & `Import` (`src/ui/import.rs`) workspaces, `Import → Cull` and `Cull Summary → Develop` (later `GPS`) handoffs, and stage worker/texture teardown.
+  - [x] Slice 3: Embedded `Export` (`src/ui/export.rs`) workspace with smart Quick Scope defaults, live job status / completion summary, and CLI relative-path normalization.
 - **Geo-tagging & Embedded `GPS` Stage (2026-12-14, commit `1985797`):**
   - [x] Pure-Rust GPX 1.0/1.1 parsing (`roxmltree`), timestamp interpolation with timezone/clock-offset & max-gap controls, and Web Mercator projection math (`src/core/gps.rs`).
   - [x] Background slippy-map tile fetcher (`src/core/map_tiles.rs`, `ureq` + pure-Rust `rustls`, OpenStreetMap & OpenTopoMap, 2-worker cap, 14-day XDG disk cache) and interactive map widget with draggable pins (`src/ui/gps_map.rs`).
@@ -113,3 +114,10 @@
   - [x] Fixed `OpenFile` / `RenderAdjustments` generation race in `src/core/worker.rs` and `src/core/app_state.rs`; added centered 0–5★ rating row, `0`–`5` shortcuts, and Develop filmstrip star badges (`src/ui/sidecar_controls.rs`, `src/ui/filmstrip.rs`, `src/ui/app.rs`).
 - **Library Module Expansion — Manual Image Groups, Collections & Batch Workflows (2026-12-14):**
   - [x] User-created manual `Image Group`s in `.lowlab` sidecar v1 (`src/core/library_groups.rs`, `src/core/sidecar.rs`, [ADR-0003](adr/0003-sidecar-groups-and-sqlite-collections.md)), flat static `Collection`s in `settings.sqlite3` v7 (`src/core/collections.rs`, `src/core/settings.rs`), serialized batch sidecar ops & copy/paste step picker (`src/core/sidecar_worker.rs`, `src/ui/library_dialogs.rs`, `src/ui/library_inspector.rs`), and Library grid badges, wrapping filter/sort toolbar, context menu, keyboard nav, and Export `"Library selection"` Quick Scope (`src/ui/library.rs`, `src/ui/export.rs`).
+- **Image Stacking (HDR & Focus Stacking) & Scanned Negative Inversion (2026-12-21, commit `0dd821f`):**
+  - [x] Pure-Rust Adobe DNG 1.4 floating-point LinearRaw writer & fast-path reader (`src/core/dng.rs`, `f16`/`f32` Deflate with IEEE FP predictor, embedded sRGB thumbnail & JPEG preview, preserving unbounded `f32` HDR headroom above `1.0`).
+  - [x] Background stacking worker & pipeline (`src/core/stack_worker.rs`, `src/pipeline/stack_align.rs`, `src/pipeline/stack_hdr.rs`, `src/pipeline/stack_focus.rs`, `src/ui/stack_dialog.rs`): Ward MTB + affine/scale focus-breathing alignment, HDR exposure/radiance merge + deghosting, Laplacian-pyramid focus stacking with visual depth-map preview, and Library multi-select integration.
+  - [x] Step 1 (`Technical`) non-destructive scanned film negative inversion (`src/pipeline/negative.rs`, `src/core/sidecar.rs`, `src/ui/develop.rs`, `src/core/worker.rs`): Beer-Lambert / Hurter-Driffield optical-density inversion, film-base / orange-mask sampling, automatic frame analysis, and post-Step-1 cache integration.
+- **Rebuildable Library Index & Smart Collections (2026-12-21, commit `120574a`):**
+  - [x] Disposable local SQLite cache (`$XDG_CACHE_HOME/lowlab/index.sqlite3`, 512 MiB LRU 256 px JPEG thumbnails, Sidecar Supremacy, offline-root preservation) and background `IndexWorker` (`src/core/library_index.rs`, `src/core/index_worker.rs`, `src/core/library_query.rs`, [ADR-0004](adr/0004-disposable-library-index-and-smart-collections.md)).
+  - [x] File-backed `rsraw::RawImage::open_file` (`vendor/rsraw/src/raw.rs`), live `RootWatcher` + startup `stat()` diff, `"All Photos"` cross-folder view, `Smart Collection`s in `settings.sqlite3` v8, footer indexing progress/pause controls, Settings `Rebuild Index` & cache stats, and post-import `"Go to Library"` → `Recently Imported` handoff.

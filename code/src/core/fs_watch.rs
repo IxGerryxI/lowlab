@@ -38,12 +38,36 @@ impl RootWatcher {
     /// `Err` on watcher-thread/initialization failure; the caller keeps the
     /// app alive without live updates (sidebar still refreshes on any
     /// interaction-driven repaint).
+    #[allow(dead_code)]
     pub fn new(ctx: egui::Context) -> Result<Self, Error> {
-        let debouncer = new_debouncer(DEBOUNCE_WINDOW, move |_events| {
-            // Any event under any root: repaint. The next frame re-scans the
-            // expanded tree — errors are logged by the debouncer loop itself.
-            ctx.request_repaint();
-        })?;
+        Self::new_with_callback(ctx, |_| {})
+    }
+
+    /// Watches root folders and forwards deduplicated debounced filesystem
+    /// event paths to `on_paths` (used by `IndexWorker`) before requesting a
+    /// repaint.
+    pub fn new_with_callback<F>(ctx: egui::Context, on_paths: F) -> Result<Self, Error>
+    where
+        F: Fn(Vec<PathBuf>) + Send + 'static,
+    {
+        let debouncer = new_debouncer(
+            DEBOUNCE_WINDOW,
+            move |events: notify_debouncer_mini::DebounceEventResult| {
+                if let Ok(events) = events {
+                    let mut seen = HashSet::new();
+                    let mut paths = Vec::new();
+                    for event in events {
+                        if seen.insert(event.path.clone()) {
+                            paths.push(event.path);
+                        }
+                    }
+                    if !paths.is_empty() {
+                        on_paths(paths);
+                    }
+                }
+                ctx.request_repaint();
+            },
+        )?;
         Ok(Self { debouncer })
     }
 

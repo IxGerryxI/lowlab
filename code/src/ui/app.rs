@@ -14,12 +14,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use uuid::Uuid;
 
-use crate::core::collections::CollectionRecord;
+use crate::core::collections::{CollectionRecord, SmartCollectionRecord};
 use crate::core::export::{
     plan_export, run_export, summarize_export, ExportContext, ExportDestination,
     ExportFinishedDestination, ExportHandle, ExportUpdate,
@@ -32,7 +32,9 @@ use crate::core::import::{
 use crate::core::import_history::{
     current_unix_secs, prune_entries_in_memory, select_recent_imports, ImportHistoryEntry,
 };
+use crate::core::index_worker::{IndexPhase, IndexProgress, IndexUpdate, IndexWorker};
 use crate::core::library_groups::{self, GroupMutation};
+use crate::core::library_index::IndexStats;
 use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::preset_worker::{PresetUpdate, PresetWorker};
 use crate::core::presets::{self, PresetDefinition};
@@ -129,9 +131,15 @@ pub struct LowLabApp {
     preferences: AppPreferences,
     import_history: Vec<ImportHistoryEntry>,
     collections: Vec<CollectionRecord>,
+    smart_collections: Vec<SmartCollectionRecord>,
     recent_import_files: Vec<PathBuf>,
     recent_imports_next_expiry: Option<i64>,
     settings_error: Option<String>,
+    index_worker: Option<IndexWorker>,
+    index_progress: IndexProgress,
+    index_activity_started: Option<Instant>,
+    index_stats: Option<IndexStats>,
+    index_busy_throttled: bool,
     sidecar_worker: Option<SidecarWorker>,
     sidecar_generation: u64,
     active_sidecar: Option<ActiveSidecar>,
@@ -227,6 +235,7 @@ impl LowLabApp {
             preferences,
             import_history,
             collections,
+            smart_collections,
         } = loaded_settings;
         egui_extras::install_image_loaders(&ctx);
         ctx.all_styles_mut(|style| {
@@ -234,20 +243,46 @@ impl LowLabApp {
             style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         });
         let initial_recent = select_recent_imports(&import_history, current_unix_secs());
-        let mut sidebar = SidebarState::new(
-            ctx.clone(),
-            preferences.library_roots.clone(),
-            preferences.folders_only,
-        );
+        let index_wake_ctx = ctx.clone();
+        let index_worker = match IndexWorker::spawn_with_wake(move || {
+            index_wake_ctx.request_repaint();
+        }) {
+            Ok(worker) => {
+                worker.sync_roots(preferences.library_roots.clone(), true);
+                Some(worker)
+            }
+            Err(error) => {
+                eprintln!("[lowlab] library index worker unavailable: {error}");
+                None
+            }
+        };
+        let mut sidebar = if let Some(ref worker) = index_worker {
+            SidebarState::new_with_watch_callback(
+                ctx.clone(),
+                preferences.library_roots.clone(),
+                preferences.folders_only,
+                worker.path_change_callback(),
+            )
+        } else {
+            SidebarState::new(
+                ctx.clone(),
+                preferences.library_roots.clone(),
+                preferences.folders_only,
+            )
+        };
         sidebar.set_recent_imports_count(initial_recent.files.len());
         sidebar.set_collections(collections.clone());
-        let library = LibraryState::new(
+        sidebar.set_smart_collections(smart_collections.clone());
+        let mut library = LibraryState::new(
             preferences.include_subfolders,
             preferences.separate_by_folder,
             preferences.show_only_images,
             preferences.library_sort,
             preferences.library_sort_asc,
         );
+        if let Some(ref worker) = index_worker {
+            library.attach_index(worker.handle());
+        }
         let sidecar_wake_ctx = ctx.clone();
         let sidecar_worker = match SidecarWorker::spawn_with_wake(move || {
             sidecar_wake_ctx.request_repaint();
@@ -308,8 +343,14 @@ impl LowLabApp {
             preferences,
             import_history,
             collections,
+            smart_collections,
             recent_import_files: initial_recent.files,
             recent_imports_next_expiry: initial_recent.next_expiry_at,
+            index_worker,
+            index_progress: IndexProgress::default(),
+            index_activity_started: None,
+            index_stats: None,
+            index_busy_throttled: false,
             sidecar_worker,
             sidecar_generation: 0,
             active_sidecar: None,
@@ -463,6 +504,18 @@ impl eframe::App for LowLabApp {
         if let Some(ws) = self.gps.as_mut() {
             ws.poll(ctx);
         }
+        self.poll_index(ctx);
+        self.library.tick_debounced_query(ctx);
+        let index_busy = matches!(self.state.status(), LoadStatus::Loading { .. })
+            || self.state.is_rendering()
+            || self.import_job.is_some()
+            || self.export_job.is_some();
+        if index_busy != self.index_busy_throttled {
+            self.index_busy_throttled = index_busy;
+            if let Some(worker) = self.index_worker.as_ref() {
+                worker.set_busy_throttle(index_busy);
+            }
+        }
         self.poll_sidecars(ctx);
         self.poll_presets(ctx);
         if let Some(worker) = self.settings_worker.as_ref() {
@@ -495,6 +548,33 @@ impl eframe::App for LowLabApp {
                         self.footer_message = Some(format!("Collection error: {error}"));
                         ctx.request_repaint();
                     }
+                    SettingsUpdate::SmartCollectionsUpdated {
+                        smart_collections,
+                        created_id,
+                    } => {
+                        self.smart_collections = smart_collections.clone();
+                        self.sidebar
+                            .set_smart_collections(smart_collections.clone());
+                        self.library.sync_smart_collections(&smart_collections);
+                        if let Some(new_id) = created_id {
+                            if let Some(sc) = self
+                                .smart_collections
+                                .iter()
+                                .find(|c| c.id == new_id)
+                                .cloned()
+                            {
+                                self.footer_message =
+                                    Some(format!("Smart Collection \"{}\" saved", sc.name));
+                                self.sidebar.select_smart_collection(sc.id);
+                                self.library.request_smart_collection(sc);
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                    SettingsUpdate::SmartCollectionError(error) => {
+                        self.footer_message = Some(format!("Smart Collection error: {error}"));
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -524,6 +604,7 @@ impl eframe::App for LowLabApp {
         let modal_open = self.settings_open
             || self.preset_dialog.open
             || self.sidebar.is_modal_open()
+            || self.library.is_modal_open()
             || self.library_dialog.is_open()
             || self.stack_dialog.is_open()
             || self.import_completion_dialog.is_some()
@@ -561,6 +642,11 @@ impl eframe::App for LowLabApp {
         }
         if header_outcome.toggle_settings {
             self.settings_open = !self.settings_open;
+            if self.settings_open {
+                if let Some(worker) = self.index_worker.as_ref() {
+                    worker.request_stats();
+                }
+            }
         }
         if let Some(target) = header_outcome.select_workspace {
             self.navigate_to(target, root_ui.ctx());
@@ -587,6 +673,72 @@ impl eframe::App for LowLabApp {
                             job.handle.cancel();
                         }
                         ui.separator();
+                    }
+                    // Unobtrusive background Library Index feedback (delayed
+                    // 400 ms so fast no-op startup checks never flicker).
+                    let show_index_footer = self.index_progress.is_active()
+                        && (self.index_progress.paused
+                            || self
+                                .index_activity_started
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(400)));
+                    if show_index_footer {
+                        match &self.index_progress.phase {
+                            IndexPhase::Checking { root } => {
+                                if !self.index_progress.paused {
+                                    ui.add(egui::Spinner::new().size(12.0));
+                                }
+                                ui.label(
+                                    egui::RichText::new(if self.index_progress.paused {
+                                        "Folder check paused"
+                                    } else {
+                                        "Checking folders…"
+                                    })
+                                    .weak()
+                                    .small(),
+                                )
+                                .on_hover_text(format!("Checking {}", root.display()));
+                            }
+                            IndexPhase::Indexing { done, total } => {
+                                if !self.index_progress.paused {
+                                    ui.add(egui::Spinner::new().size(12.0));
+                                }
+                                let frac = if *total > 0 {
+                                    (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let label = if self.index_progress.paused {
+                                    format!("Indexing paused ({done} / {total})")
+                                } else {
+                                    format!("Indexing {done} / {total}")
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(170.0)
+                                        .text(label),
+                                );
+                            }
+                            IndexPhase::Idle => {}
+                        }
+                        let toggle_label = if self.index_progress.paused {
+                            "Resume"
+                        } else {
+                            "Pause"
+                        };
+                        if ui.small_button(toggle_label).clicked() {
+                            let next = !self.index_progress.paused;
+                            self.index_progress.paused = next;
+                            if let Some(worker) = self.index_worker.as_ref() {
+                                worker.set_paused(next);
+                            }
+                        }
+                        ui.separator();
+                    } else if self.index_progress.is_active() {
+                        if let Some(started) = self.index_activity_started {
+                            let remaining = Duration::from_millis(400)
+                                .saturating_sub(started.elapsed());
+                            ui.ctx().request_repaint_after(remaining);
+                        }
                     }
                     if let Some(message) = self.footer_message.as_ref() {
                         ui.label(egui::RichText::new(message).weak().small());
@@ -660,6 +812,19 @@ impl eframe::App for LowLabApp {
                     self.open_file(path);
                 }
             }
+            Some(SidebarAction::NavigateAllPhotos) => {
+                if self.workspace == Workspace::Stage(Stage::Cull) {
+                    self.cull = None;
+                    self.cull_emptied_by_trash = false;
+                } else if self.workspace == Workspace::Stage(Stage::Gps) {
+                    if let Some(ws) = self.gps.as_mut() {
+                        ws.mark_data_changed();
+                    }
+                } else {
+                    self.navigate_to(Workspace::Library, root_ui.ctx());
+                }
+                self.library.request_all_photos();
+            }
             Some(SidebarAction::NavigateFolder(path)) => {
                 if self.workspace == Workspace::Stage(Stage::Cull) {
                     self.cull = None;
@@ -703,6 +868,21 @@ impl eframe::App for LowLabApp {
                         .request_collection(col.id, col.name, col.paths);
                 }
             }
+            Some(SidebarAction::NavigateSmartCollection(id)) => {
+                if let Some(sc) = self.smart_collections.iter().find(|c| c.id == id).cloned() {
+                    if self.workspace == Workspace::Stage(Stage::Cull) {
+                        self.cull = None;
+                        self.cull_emptied_by_trash = false;
+                    } else if self.workspace == Workspace::Stage(Stage::Gps) {
+                        if let Some(ws) = self.gps.as_mut() {
+                            ws.mark_data_changed();
+                        }
+                    } else {
+                        self.navigate_to(Workspace::Library, root_ui.ctx());
+                    }
+                    self.library.request_smart_collection(sc);
+                }
+            }
             Some(SidebarAction::CreateCollection(name)) => {
                 if let Some(worker) = self.settings_worker.as_ref() {
                     worker.create_collection(name, Vec::new());
@@ -728,6 +908,34 @@ impl eframe::App for LowLabApp {
                 } else {
                     self.footer_message =
                         Some("Could not delete collection: settings database unavailable".to_string());
+                }
+            }
+            Some(SidebarAction::RenameSmartCollection { id, name }) => {
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.rename_smart_collection(id, name);
+                    root_ui.ctx().request_repaint_after(Duration::from_millis(40));
+                } else {
+                    self.footer_message = Some(
+                        "Could not rename Smart Collection: settings database unavailable"
+                            .to_string(),
+                    );
+                }
+            }
+            Some(SidebarAction::DeleteSmartCollection(id)) => {
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.delete_smart_collection(id);
+                    root_ui.ctx().request_repaint_after(Duration::from_millis(40));
+                } else {
+                    self.footer_message = Some(
+                        "Could not delete Smart Collection: settings database unavailable"
+                            .to_string(),
+                    );
+                }
+            }
+            Some(SidebarAction::RescanFolder(path)) => {
+                if let Some(worker) = self.index_worker.as_ref() {
+                    worker.rescan_folder(path.clone());
+                    self.footer_message = Some(format!("Rescanning {}…", path.display()));
                 }
             }
             Some(SidebarAction::ShowInFileManager(path)) => {
@@ -1020,7 +1228,7 @@ impl eframe::App for LowLabApp {
         if let Some(request) = import_action.start_import {
             self.start_import(request, root_ui.ctx());
         } else if import_action.handoff_to_cull {
-            self.handoff_recent_imports_to_cull(root_ui.ctx());
+            self.handoff_recent_imports(Workspace::Stage(Stage::Cull), root_ui.ctx());
         } else if import_action.go_to_library {
             self.navigate_to(Workspace::Library, root_ui.ctx());
         }
@@ -1036,8 +1244,11 @@ impl eframe::App for LowLabApp {
                             self.navigate_to(Workspace::Stage(Stage::Import), root_ui.ctx());
                         }
                     }
+                    ImportCompletionDialogAction::GoToLibrary => {
+                        self.handoff_recent_imports(Workspace::Library, root_ui.ctx());
+                    }
                     ImportCompletionDialogAction::GoToCulling => {
-                        self.handoff_recent_imports_to_cull(root_ui.ctx());
+                        self.handoff_recent_imports(Workspace::Stage(Stage::Cull), root_ui.ctx());
                     }
                     ImportCompletionDialogAction::Dismiss => {}
                 }
@@ -1051,7 +1262,14 @@ impl eframe::App for LowLabApp {
                 &mut self.settings_dialog,
                 self.preferences.lensfun_dir.as_deref(),
                 self.state.lens_db().map(std::sync::Arc::as_ref),
+                self.index_stats.as_ref(),
             );
+            if settings_res.rebuild_index {
+                if let Some(worker) = self.index_worker.as_ref() {
+                    worker.rebuild_all();
+                    self.footer_message = Some("Rebuilding Library Index…".to_string());
+                }
+            }
             if let Some(next_dir) = settings_res.lensfun_dir_changed {
                 self.preferences.lensfun_dir = next_dir.clone();
                 if let Some(worker) = self.settings_worker.as_ref() {
@@ -1117,6 +1335,9 @@ impl LowLabApp {
         if let Some(worker) = self.settings_worker.as_ref() {
             worker.record_import(batch_id.clone(), imported_at, paths.clone());
         }
+        if let Some(worker) = self.index_worker.as_ref() {
+            worker.files_imported(paths.clone());
+        }
         for path in paths {
             self.import_history.push(ImportHistoryEntry {
                 batch_id: batch_id.clone(),
@@ -1169,12 +1390,114 @@ impl LowLabApp {
         }
     }
 
-    fn handoff_recent_imports_to_cull(&mut self, ctx: &egui::Context) {
+    fn handoff_recent_imports(&mut self, target: Workspace, ctx: &egui::Context) {
         self.sidebar.select_recent_imports();
         self.library.clear_filters();
         self.library
             .request_recent_imports(self.recent_import_files.clone());
-        self.navigate_to(Workspace::Stage(Stage::Cull), ctx);
+        self.navigate_to(target, ctx);
+    }
+
+    fn poll_index(&mut self, ctx: &egui::Context) {
+        let Some(worker) = self.index_worker.as_ref() else {
+            return;
+        };
+        let updates = worker.drain_updates();
+        if updates.is_empty() {
+            return;
+        }
+        let mut library_outcome = crate::ui::library::LibraryPollOutcome::default();
+        for update in updates {
+            match update {
+                IndexUpdate::QueryResult {
+                    generation,
+                    rows,
+                    non_image_files,
+                    missing_files,
+                    offline_paths,
+                    readiness,
+                    camera_choices,
+                    lens_choices,
+                    total_indexed_count,
+                    error,
+                } => {
+                    self.sidebar.set_total_indexed_count(total_indexed_count);
+                    let res = self.library.apply_index_query(
+                        generation,
+                        rows,
+                        non_image_files,
+                        missing_files,
+                        offline_paths,
+                        readiness,
+                        camera_choices,
+                        lens_choices,
+                        error,
+                    );
+                    library_outcome.listing_changed |= res.listing_changed;
+                    library_outcome.cull_flags_changed |= res.cull_flags_changed;
+                    library_outcome.edits_changed |= res.edits_changed;
+                    library_outcome.gps_changed |= res.gps_changed;
+                }
+                IndexUpdate::ThumbnailReady {
+                    generation,
+                    path,
+                    image,
+                } => {
+                    self.library.apply_index_thumb(ctx, generation, path, image);
+                }
+                IndexUpdate::Progress(progress) => {
+                    if progress.is_active() {
+                        if self.index_activity_started.is_none() {
+                            self.index_activity_started = Some(Instant::now());
+                        }
+                    } else {
+                        self.index_activity_started = None;
+                        if let Some(added) = progress.completed_added {
+                            self.footer_message = Some(format!(
+                                "Indexed {added} {}",
+                                if added == 1 { "photo" } else { "photos" }
+                            ));
+                        }
+                    }
+                    self.library.set_index_scanning(progress.is_active());
+                    self.sidebar.set_index_status(
+                        progress.total_indexed,
+                        progress.scanning_roots.clone(),
+                        progress.offline_roots.clone(),
+                    );
+                    self.index_progress = progress;
+                    if self.settings_open {
+                        if let Some(worker) = self.index_worker.as_ref() {
+                            worker.request_stats();
+                        }
+                    }
+                }
+                IndexUpdate::IndexMutated {
+                    affected_dirs,
+                    total_indexed,
+                } => {
+                    self.sidebar.set_total_indexed_count(total_indexed);
+                    self.library.on_index_mutated(&affected_dirs);
+                }
+                IndexUpdate::Stats(stats) => {
+                    self.index_stats = Some(stats);
+                }
+                IndexUpdate::Error(msg) => {
+                    eprintln!("[lowlab] index worker: {msg}");
+                    self.footer_message = Some(msg);
+                }
+            }
+        }
+        if library_outcome.listing_changed
+            || library_outcome.cull_flags_changed
+            || library_outcome.edits_changed
+            || library_outcome.gps_changed
+        {
+            if let Some(gps) = self.gps.as_mut() {
+                gps.mark_data_changed();
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn start_import(&mut self, request: ImportStartRequest, ctx: &egui::Context) {
@@ -1709,7 +2032,13 @@ impl LowLabApp {
             export_collision: self.preferences.export_collision,
         };
         if preferences != self.preferences {
+            let roots_changed = preferences.library_roots != self.preferences.library_roots;
             self.preferences = preferences.clone();
+            if roots_changed {
+                if let Some(worker) = self.index_worker.as_ref() {
+                    worker.sync_roots(preferences.library_roots.clone(), true);
+                }
+            }
             if let Some(worker) = self.settings_worker.as_ref() {
                 worker.save(preferences);
             } else if self.settings_error.is_none() {
@@ -2247,6 +2576,29 @@ impl LowLabApp {
                     ctx.request_repaint_after(Duration::from_millis(40));
                 }
             }
+            LibraryAction::CreateSmartCollection { name, query } => {
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.create_smart_collection(name, query);
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                } else {
+                    self.footer_message = Some(
+                        "Could not save Smart Collection: settings database unavailable"
+                            .to_string(),
+                    );
+                }
+            }
+            LibraryAction::UpdateSmartCollection { id, query } => {
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.update_smart_collection(id, query);
+                    self.footer_message = Some("Updated Smart Collection".to_string());
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                } else {
+                    self.footer_message = Some(
+                        "Could not update Smart Collection: settings database unavailable"
+                            .to_string(),
+                    );
+                }
+            }
             LibraryAction::ShowInFileManager(path) => open_in_file_manager(&path),
             LibraryAction::RequestTrash {
                 paths,
@@ -2600,6 +2952,13 @@ impl LowLabApp {
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        if self.library.is_path_offline(&path) || !path.is_file() {
+            self.footer_message = Some(format!(
+                "Original file is offline — reconnect its drive to open {} in Develop.",
+                file_label(&path)
+            ));
+            return;
+        }
         let entering_develop = self.workspace != Workspace::Stage(Stage::Develop);
         self.leave_stage_cleanup(Workspace::Stage(Stage::Develop));
         self.workspace = Workspace::Stage(Stage::Develop);
@@ -2720,7 +3079,18 @@ impl LowLabApp {
                     }
                     ctx.request_repaint();
                 }
-                SidecarUpdate::Saved { image, result } => {
+                SidecarUpdate::Saved {
+                    image,
+                    summary,
+                    result,
+                } => {
+                    if result.is_ok() {
+                        if let (Some(worker), Some(summary)) =
+                            (self.index_worker.as_ref(), summary)
+                        {
+                            worker.sidecar_saved(image.clone(), summary);
+                        }
+                    }
                     let mut handled_active = false;
                     if let Some(active) = self.active_sidecar.as_mut() {
                         if active.path == image {
@@ -2782,6 +3152,9 @@ impl LowLabApp {
                     }
                     match result {
                         Ok(()) => {
+                            if let Some(worker) = self.index_worker.as_ref() {
+                                worker.paths_trashed(vec![image.clone()]);
+                            }
                             self.sidebar.clear_selected_file_if(&image);
                             if self
                                 .file_info
@@ -3532,6 +3905,7 @@ impl LowLabApp {
                 return self.library.show(
                     ui,
                     &self.collections,
+                    &self.smart_collections,
                     self.adjustment_clipboard.is_some(),
                     modal_open,
                     self.export_job.is_some(),

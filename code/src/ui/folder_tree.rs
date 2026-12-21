@@ -81,9 +81,18 @@ pub enum FolderTreeAction {
     SelectDestination(PathBuf),
     /// "Show in explorer" was picked from a folder's context menu.
     ShowInFileManager(PathBuf),
+    /// "Rescan folder" was picked from a folder's context menu (Library only).
+    RescanFolder(PathBuf),
     /// "Remove" was picked from a root's context menu (Library only). The
     /// consumer removes the root and its expansion/watch state.
     RemoveRoot(PathBuf),
+}
+
+/// Optional status indicators for top-level Library roots.
+#[derive(Clone, Copy, Default)]
+pub struct RootStatusHints<'a> {
+    pub scanning: Option<&'a HashSet<PathBuf>>,
+    pub offline: Option<&'a HashSet<PathBuf>>,
 }
 
 /// Current folder and file rows to highlight in one tree.
@@ -92,6 +101,7 @@ pub struct TreeSelection<'a> {
     pub folder: Option<&'a Path>,
     pub file: Option<&'a Path>,
     pub show_files: bool,
+    pub root_status: RootStatusHints<'a>,
 }
 
 /// Renders one folder node — chevron and clickable name — and its children
@@ -140,6 +150,10 @@ pub fn folder_node(
         }
         if kind == TreeKind::Library {
             name.context_menu(|ui| {
+                if ui.button("Rescan folder").clicked() {
+                    action = Some(FolderTreeAction::RescanFolder(path.to_path_buf()));
+                    ui.close();
+                }
                 if ui.button("Show in explorer").clicked() {
                     action = Some(FolderTreeAction::ShowInFileManager(path.to_path_buf()));
                     ui.close();
@@ -149,6 +163,34 @@ pub fn folder_node(
                     ui.close();
                 }
             });
+            if depth == 0 {
+                let is_scanning = selection
+                    .root_status
+                    .scanning
+                    .is_some_and(|set| set.contains(path));
+                let is_offline = selection
+                    .root_status
+                    .offline
+                    .is_some_and(|set| set.contains(path));
+                if is_scanning || is_offline {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_offline {
+                            ui.label(
+                                egui::RichText::new("offline")
+                                    .small()
+                                    .weak()
+                                    .italics(),
+                            )
+                            .on_hover_text(
+                                "Drive or folder is currently disconnected — cached photos remain browsable",
+                            );
+                        } else if is_scanning {
+                            ui.add(egui::Spinner::new().size(11.0))
+                                .on_hover_text("Checking folder for new or updated photos…");
+                        }
+                    });
+                }
+            }
         }
     });
 

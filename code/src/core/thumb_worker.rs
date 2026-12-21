@@ -283,7 +283,7 @@ fn matches_file_filter(path: &Path, options: ListingOptions) -> bool {
     }
 }
 
-fn list_files(folder: &Path, options: ListingOptions) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn list_files(folder: &Path, options: ListingOptions) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     let mut pending = vec![folder.to_path_buf()];
     let mut root_error = None;
@@ -321,22 +321,28 @@ fn list_files(folder: &Path, options: ListingOptions) -> Result<Vec<PathBuf>, St
 }
 
 #[derive(Default)]
-struct SidecarReadSummary {
-    rating_override: Option<Option<u8>>,
-    cull_flag: Option<sidecar::CullFlag>,
-    has_edits: Option<bool>,
-    gps_override: Option<Option<sidecar::GpsOverride>>,
-    group_id: Option<Option<Uuid>>,
-    group_cover: Option<bool>,
-    error: Option<String>,
+pub(crate) struct SidecarReadSummary {
+    pub(crate) rating_override: Option<Option<u8>>,
+    pub(crate) cull_flag: Option<sidecar::CullFlag>,
+    pub(crate) has_edits: Option<bool>,
+    pub(crate) gps_override: Option<Option<sidecar::GpsOverride>>,
+    pub(crate) group_id: Option<Option<Uuid>>,
+    pub(crate) group_cover: Option<bool>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Default)]
-struct FileThumbData {
-    image: Option<ThumbImage>,
-    metadata: Option<ImageMetadata>,
-    sidecar: SidecarReadSummary,
-    has_gps: bool,
+pub(crate) struct FileThumbData {
+    pub(crate) image: Option<ThumbImage>,
+    pub(crate) metadata: Option<ImageMetadata>,
+    pub(crate) sidecar: SidecarReadSummary,
+    pub(crate) has_gps: bool,
+}
+
+/// Produces the thumbnail and optional metadata/sidecar summary for one file.
+/// Shared by `ThumbWorker` (Import) and `IndexWorker` (Library Index).
+pub(crate) fn extract_file_data(path: &Path, include_metadata: bool) -> FileThumbData {
+    generate_file_data(path, include_metadata)
 }
 
 /// Produces the thumbnail for one file. RAWs read their embedded preview
@@ -414,15 +420,11 @@ fn read_sidecar_summary(path: &Path, include_metadata: bool) -> SidecarReadSumma
 /// fills a cell — decoding a camera's full-size embedded JPEG for every
 /// grid cell would dominate generation time.
 ///
-/// ponytail: rsraw opens from an in-memory buffer, so each RAW is read
-/// whole (10–100 MB); the read, not the thumb decode, is the per-file
-/// cost. A memory-mapped open or byte-range thumb reader is the upgrade
-/// path if huge cards feel slow.
+/// Opens via `RawImage::open_file` (`libraw_open_file`) so LibRaw seeks
+/// straight to headers and embedded previews without reading the full
+/// 10–100 MB RAW pixel payload into RAM.
 fn raw_thumbnail(path: &Path, include_metadata: bool) -> FileThumbData {
-    let Ok(file_bytes) = fs::read(path) else {
-        return FileThumbData::default();
-    };
-    let Ok(mut raw) = rsraw::RawImage::open(&file_bytes) else {
+    let Ok(mut raw) = rsraw::RawImage::open_file(path) else {
         return FileThumbData::default();
     };
     let sidecar = read_sidecar_summary(path, include_metadata);

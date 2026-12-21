@@ -25,10 +25,41 @@ unsafe impl Send for RawImage {}
 impl RawImage {
     pub fn open(buf: &[u8]) -> Result<Self> {
         let raw_data = unsafe { sys::libraw_init(0) };
-        Error::check(unsafe {
-            sys::libraw_open_buffer(raw_data, buf.as_ptr() as *const _, buf.len())
-        })?;
+        if raw_data.is_null() {
+            return Err(Error::UnsufficientMemory);
+        }
+        // LowLab vendor patch: release libraw handle on open error.
+        let rc = unsafe { sys::libraw_open_buffer(raw_data, buf.as_ptr() as *const _, buf.len()) };
+        if let Err(err) = Error::check(rc) {
+            unsafe { sys::libraw_close(raw_data) };
+            return Err(err);
+        }
         Ok(Self { raw_data })
+    }
+
+    /// LowLab vendor patch: open directly from a filesystem path via
+    /// `libraw_open_file`, letting LibRaw seek to EXIF/IFD headers and
+    /// embedded thumbnails without reading the entire 10-100 MB RAW payload.
+    pub fn open_file(path: &std::path::Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+                let raw_data = unsafe { sys::libraw_init(0) };
+                if raw_data.is_null() {
+                    return Err(Error::UnsufficientMemory);
+                }
+                let rc = unsafe { sys::libraw_open_file(raw_data, c_path.as_ptr()) };
+                if let Err(err) = Error::check(rc) {
+                    unsafe { sys::libraw_close(raw_data) };
+                    return Err(err);
+                }
+                return Ok(Self { raw_data });
+            }
+        }
+        let bytes = std::fs::read(path).map_err(|_| Error::Io)?;
+        Self::open(&bytes)
     }
 
     pub fn unpack(&mut self) -> Result<()> {

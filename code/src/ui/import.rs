@@ -84,6 +84,7 @@ pub struct ImportAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportCompletionDialogAction {
     KeepImporting,
+    GoToLibrary,
     GoToCulling,
     Dismiss,
 }
@@ -444,6 +445,7 @@ pub fn show_sources(ui: &mut egui::Ui, ws: &mut ImportWorkspace) {
                         folder: ws.current_folder.as_deref(),
                         file: None,
                         show_files: false,
+                        ..Default::default()
                     },
                 ) {
                     navigated = Some(path);
@@ -734,6 +736,7 @@ pub fn show_destination(ui: &mut egui::Ui, ws: &mut ImportWorkspace) -> bool {
                                     folder: ws.dest_folder.as_deref(),
                                     file: None,
                                     show_files: false,
+                                    ..Default::default()
                                 },
                             )
                         {
@@ -873,7 +876,7 @@ pub fn show_completion_dialog(
 ) -> Option<ImportCompletionDialogAction> {
     let mut action = None;
     let modal = egui::Modal::new(egui::Id::new("lowlab-import-complete")).show(ctx, |ui| {
-        ui.set_min_width(360.0);
+        ui.set_min_width(400.0);
         let heading = if completion.imported > 0 {
             "Import complete"
         } else {
@@ -942,6 +945,20 @@ pub fn show_completion_dialog(
                 .clicked()
             {
                 action = Some(ImportCompletionDialogAction::GoToCulling);
+                ui.close();
+            }
+            let library_tooltip = if can_cull {
+                "Open Library on Recently Imported"
+            } else {
+                "No images were imported"
+            };
+            if ui
+                .add_enabled(can_cull, egui::Button::new("Go to Library"))
+                .on_hover_text(library_tooltip)
+                .on_disabled_hover_text(library_tooltip)
+                .clicked()
+            {
+                action = Some(ImportCompletionDialogAction::GoToLibrary);
                 ui.close();
             }
             if ui
@@ -1147,6 +1164,32 @@ mod tests {
         });
         output.textures_delta.clear();
         assert_eq!(action, Some(ImportCompletionDialogAction::Dismiss));
+    }
+
+    #[test]
+    fn completion_dialog_offers_go_to_library_and_disables_when_nothing_imported() {
+        let ctx = test_ctx();
+        let zero_completion = ImportCompletion {
+            imported: 0,
+            skipped: 2,
+            failed: 0,
+            destination: Some(PathBuf::from("/photos/2026")),
+            summary: "2 skipped".to_string(),
+            imported_paths: Vec::new(),
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut action = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            action = show_completion_dialog(ui.ctx(), &zero_completion);
+        });
+        output.textures_delta.clear();
+        assert_eq!(action, None);
     }
 
     #[test]

@@ -15,25 +15,33 @@
 //! Root folders live in memory this phase; persistence arrives with the
 //! Phase 4 files/config story.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
-use crate::core::collections::{self, CollectionRecord};
+use crate::core::collections::{self, CollectionRecord, SmartCollectionRecord};
 use crate::core::fs_watch::RootWatcher;
-use crate::ui::folder_tree::{self, FolderTreeAction, TreeKind, TreeSelection, TreeState};
+use crate::ui::folder_tree::{
+    self, FolderTreeAction, RootStatusHints, TreeKind, TreeSelection, TreeState,
+};
 use crate::ui::icons;
 
 /// A command routed out of the sidebar to the application shell.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SidebarAction {
     OpenFile(PathBuf),
+    NavigateAllPhotos,
     NavigateFolder(PathBuf),
     NavigateRecentImports,
     NavigateCollection(i64),
+    NavigateSmartCollection(i64),
     CreateCollection(String),
     RenameCollection { id: i64, name: String },
     DeleteCollection(i64),
+    RenameSmartCollection { id: i64, name: String },
+    DeleteSmartCollection(i64),
+    RescanFolder(PathBuf),
     ShowInFileManager(PathBuf),
 }
 
@@ -46,12 +54,14 @@ enum CollectionDialog {
     },
     Rename {
         id: i64,
+        is_smart: bool,
         input: String,
         error: Option<String>,
         focus: bool,
     },
     ConfirmDelete {
         id: i64,
+        is_smart: bool,
         name: String,
     },
 }
@@ -76,21 +86,40 @@ pub struct SidebarState {
     /// Current file/folder paths are independently highlighted in the tree.
     selected: Option<PathBuf>,
     selected_folder: Option<PathBuf>,
+    all_photos_selected: bool,
+    total_indexed_count: usize,
+    scanning_roots: HashSet<PathBuf>,
+    offline_roots: HashSet<PathBuf>,
     folders_only: bool,
     folders_open: bool,
     recent_imports_count: usize,
     recent_imports_selected: bool,
     collections_open: bool,
     collections: Vec<CollectionRecord>,
+    smart_collections: Vec<SmartCollectionRecord>,
     selected_collection: Option<i64>,
+    selected_smart_collection: Option<i64>,
     collection_dialog: CollectionDialog,
 }
 
 impl SidebarState {
+    #[allow(dead_code)]
     pub fn new(ctx: egui::Context, roots: Vec<PathBuf>, folders_only: bool) -> Self {
+        Self::new_with_watch_callback(ctx, roots, folders_only, |_| {})
+    }
+
+    pub fn new_with_watch_callback<F>(
+        ctx: egui::Context,
+        roots: Vec<PathBuf>,
+        folders_only: bool,
+        on_paths: F,
+    ) -> Self
+    where
+        F: Fn(Vec<PathBuf>) + Send + 'static,
+    {
         // ponytail: watcher start failure degrades to interaction-driven
         // updates only — not fatal, reported once.
-        let mut watcher = match RootWatcher::new(ctx) {
+        let mut watcher = match RootWatcher::new_with_callback(ctx, on_paths) {
             Ok(watcher) => Some(watcher),
             Err(error) => {
                 eprintln!("[lowlab] live folder updates disabled: {error}");
@@ -112,15 +141,36 @@ impl SidebarState {
             focus_add_input: false,
             selected: None,
             selected_folder: None,
+            all_photos_selected: false,
+            total_indexed_count: 0,
+            scanning_roots: HashSet::new(),
+            offline_roots: HashSet::new(),
             folders_only,
             folders_open: true,
             recent_imports_count: 0,
             recent_imports_selected: false,
             collections_open: true,
             collections: Vec::new(),
+            smart_collections: Vec::new(),
             selected_collection: None,
+            selected_smart_collection: None,
             collection_dialog: CollectionDialog::None,
         }
+    }
+
+    pub fn set_index_status(
+        &mut self,
+        total_indexed: usize,
+        scanning_roots: HashSet<PathBuf>,
+        offline_roots: HashSet<PathBuf>,
+    ) {
+        self.total_indexed_count = total_indexed;
+        self.scanning_roots = scanning_roots;
+        self.offline_roots = offline_roots;
+    }
+
+    pub fn set_total_indexed_count(&mut self, count: usize) {
+        self.total_indexed_count = count;
     }
 
     pub fn set_recent_imports_count(&mut self, count: usize) {
@@ -136,16 +186,45 @@ impl SidebarState {
         self.collections = collections;
     }
 
+    pub fn set_smart_collections(&mut self, smart_collections: Vec<SmartCollectionRecord>) {
+        if let Some(active) = self.selected_smart_collection {
+            if !smart_collections.iter().any(|c| c.id == active) {
+                self.selected_smart_collection = None;
+            }
+        }
+        self.smart_collections = smart_collections;
+    }
+
+    pub fn select_all_photos(&mut self) {
+        self.selected_folder = None;
+        self.selected_collection = None;
+        self.selected_smart_collection = None;
+        self.recent_imports_selected = false;
+        self.all_photos_selected = true;
+    }
+
     pub fn select_recent_imports(&mut self) {
         self.selected_folder = None;
         self.selected_collection = None;
+        self.selected_smart_collection = None;
+        self.all_photos_selected = false;
         self.recent_imports_selected = true;
     }
 
     pub fn select_collection(&mut self, id: i64) {
         self.selected_folder = None;
+        self.selected_smart_collection = None;
         self.recent_imports_selected = false;
+        self.all_photos_selected = false;
         self.selected_collection = Some(id);
+    }
+
+    pub fn select_smart_collection(&mut self, id: i64) {
+        self.selected_folder = None;
+        self.selected_collection = None;
+        self.recent_imports_selected = false;
+        self.all_photos_selected = false;
+        self.selected_smart_collection = Some(id);
     }
 
     /// Root folders, for the import dialog's destination list.
@@ -189,6 +268,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAction
         .show(ui, |ui| {
             let mut scrolled_action = None;
             ui.add_space(4.0);
+
+            if all_photos_row(ui, state) {
+                state.select_all_photos();
+                scrolled_action = scrolled_action.or(Some(SidebarAction::NavigateAllPhotos));
+            }
+
+            ui.separator();
 
             if folders_header(ui, state) {
                 state.add_root_open = true;
@@ -262,6 +348,34 @@ fn folders_header(ui: &mut egui::Ui, state: &mut SidebarState) -> bool {
     plus_clicked
 }
 
+fn all_photos_row(ui: &mut egui::Ui, state: &SidebarState) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        let title = ui
+            .add(
+                egui::Button::selectable(
+                    state.all_photos_selected,
+                    egui::RichText::new("All Photos").strong(),
+                )
+                .truncate(),
+            )
+            .on_hover_text("Browse and search all indexed photos across every library root");
+        if title.clicked() {
+            clicked = true;
+        }
+        if state.total_indexed_count > 0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(state.total_indexed_count.to_string())
+                        .weak()
+                        .small(),
+                );
+            });
+        }
+    });
+    clicked
+}
+
 fn recent_imports_row(ui: &mut egui::Ui, state: &SidebarState) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
@@ -307,17 +421,22 @@ fn panel_header(ui: &mut egui::Ui, title: &str, open: &mut bool, plus_enabled: b
 }
 
 fn collections_body(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAction> {
-    if state.collections.is_empty() {
+    if state.collections.is_empty() && state.smart_collections.is_empty() {
         ui.label(egui::RichText::new("No collections yet — click + to create one.").weak());
         return None;
     }
     let mut action = None;
-    let mut open_rename: Option<(i64, String)> = None;
-    let mut open_delete: Option<(i64, String)> = None;
+    let mut open_rename: Option<(i64, bool, String)> = None;
+    let mut open_delete: Option<(i64, bool, String)> = None;
     let snapshot: Vec<(i64, String, usize)> = state
         .collections
         .iter()
         .map(|c| (c.id, c.name.clone(), c.paths.len()))
+        .collect();
+    let smart_snapshot: Vec<(i64, String)> = state
+        .smart_collections
+        .iter()
+        .map(|c| (c.id, c.name.clone()))
         .collect();
 
     for (id, name, count) in snapshot {
@@ -332,14 +451,14 @@ fn collections_body(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<Sideb
             }
             row.context_menu(|ui| {
                 if ui.button("Rename…").clicked() {
-                    open_rename = Some((id, name.clone()));
+                    open_rename = Some((id, false, name.clone()));
                     ui.close();
                 }
                 if ui
                     .button(egui::RichText::new("Delete…").color(egui::Color32::LIGHT_RED))
                     .clicked()
                 {
-                    open_delete = Some((id, name.clone()));
+                    open_delete = Some((id, false, name.clone()));
                     ui.close();
                 }
             });
@@ -349,15 +468,45 @@ fn collections_body(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<Sideb
         });
     }
 
-    if let Some((id, name)) = open_rename {
+    for (id, name) in smart_snapshot {
+        let is_selected = state.selected_smart_collection == Some(id);
+        ui.horizontal(|ui| {
+            let row = ui
+                .add(egui::Button::selectable(is_selected, &name).truncate())
+                .on_hover_text(format!("{name} (Smart Collection)"));
+            if row.clicked() {
+                state.select_smart_collection(id);
+                action = Some(SidebarAction::NavigateSmartCollection(id));
+            }
+            row.context_menu(|ui| {
+                if ui.button("Rename…").clicked() {
+                    open_rename = Some((id, true, name.clone()));
+                    ui.close();
+                }
+                if ui
+                    .button(egui::RichText::new("Delete…").color(egui::Color32::LIGHT_RED))
+                    .clicked()
+                {
+                    open_delete = Some((id, true, name.clone()));
+                    ui.close();
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new("Smart").weak().small().italics());
+            });
+        });
+    }
+
+    if let Some((id, is_smart, name)) = open_rename {
         state.collection_dialog = CollectionDialog::Rename {
             id,
+            is_smart,
             input: name,
             error: None,
             focus: true,
         };
-    } else if let Some((id, name)) = open_delete {
-        state.collection_dialog = CollectionDialog::ConfirmDelete { id, name };
+    } else if let Some((id, is_smart, name)) = open_delete {
+        state.collection_dialog = CollectionDialog::ConfirmDelete { id, is_smart, name };
     }
     action
 }
@@ -407,8 +556,13 @@ fn show_collection_dialog(
                         }
                     });
                     if commit {
-                        match collections::validate_collection_name(input, &state.collections, None)
-                        {
+                        match collections::validate_collection_or_smart_name(
+                            input,
+                            &state.collections,
+                            &state.smart_collections,
+                            None,
+                            None,
+                        ) {
                             Ok(valid) => {
                                 emitted = Some(SidebarAction::CreateCollection(valid));
                                 ui.close();
@@ -425,15 +579,22 @@ fn show_collection_dialog(
         }
         CollectionDialog::Rename {
             id,
+            is_smart,
             input,
             error,
             focus,
         } => {
             let target_id = *id;
+            let smart = *is_smart;
+            let title = if smart {
+                "Rename Smart Collection"
+            } else {
+                "Rename Collection"
+            };
             let modal =
                 egui::Modal::new(egui::Id::new("lowlab-sidebar-rename-collection")).show(ctx, |ui| {
                     ui.set_min_width(340.0);
-                    ui.heading("Rename Collection");
+                    ui.heading(title);
                     ui.add_space(6.0);
                     let mut commit = false;
                     let response = ui.add(
@@ -461,15 +622,26 @@ fn show_collection_dialog(
                         }
                     });
                     if commit {
-                        match collections::validate_collection_name(
+                        let ignore_static = (!smart).then_some(target_id);
+                        let ignore_smart = smart.then_some(target_id);
+                        match collections::validate_collection_or_smart_name(
                             input,
                             &state.collections,
-                            Some(target_id),
+                            &state.smart_collections,
+                            ignore_static,
+                            ignore_smart,
                         ) {
                             Ok(valid) => {
-                                emitted = Some(SidebarAction::RenameCollection {
-                                    id: target_id,
-                                    name: valid,
+                                emitted = Some(if smart {
+                                    SidebarAction::RenameSmartCollection {
+                                        id: target_id,
+                                        name: valid,
+                                    }
+                                } else {
+                                    SidebarAction::RenameCollection {
+                                        id: target_id,
+                                        name: valid,
+                                    }
                                 });
                                 ui.close();
                             }
@@ -483,15 +655,25 @@ fn show_collection_dialog(
                 close_dialog = true;
             }
         }
-        CollectionDialog::ConfirmDelete { id, name } => {
+        CollectionDialog::ConfirmDelete {
+            id,
+            is_smart,
+            name,
+        } => {
             let target_id = *id;
+            let smart = *is_smart;
             let label = name.clone();
+            let heading = if smart {
+                "Delete Smart Collection"
+            } else {
+                "Delete Collection"
+            };
             let modal =
                 egui::Modal::new(egui::Id::new("lowlab-sidebar-delete-collection")).show(ctx, |ui| {
                     ui.set_min_width(340.0);
-                    ui.heading("Delete Collection");
+                    ui.heading(heading);
                     ui.add_space(4.0);
-                    ui.label(format!("Delete collection \"{label}\"?"));
+                    ui.label(format!("Delete \"{label}\"?"));
                     ui.label(
                         egui::RichText::new("Image files on disk will not be modified or deleted.")
                             .weak()
@@ -503,7 +685,11 @@ fn show_collection_dialog(
                             .button(egui::RichText::new("Delete").color(egui::Color32::LIGHT_RED))
                             .clicked()
                         {
-                            emitted = Some(SidebarAction::DeleteCollection(target_id));
+                            emitted = Some(if smart {
+                                SidebarAction::DeleteSmartCollection(target_id)
+                            } else {
+                                SidebarAction::DeleteCollection(target_id)
+                            });
                             ui.close();
                         }
                         if ui.button("Cancel").clicked() {
@@ -542,6 +728,10 @@ fn folders_body(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAc
                 folder: state.selected_folder.as_deref(),
                 file: state.selected.as_deref(),
                 show_files: !state.folders_only,
+                root_status: RootStatusHints {
+                    scanning: Some(&state.scanning_roots),
+                    offline: Some(&state.offline_roots),
+                },
             },
         );
         action =
@@ -557,10 +747,13 @@ fn apply_tree_action(state: &mut SidebarState, action: FolderTreeAction) -> Opti
     match action {
         FolderTreeAction::OpenFile(path) => Some(SidebarAction::OpenFile(path)),
         FolderTreeAction::ShowInFileManager(path) => Some(SidebarAction::ShowInFileManager(path)),
+        FolderTreeAction::RescanFolder(path) => Some(SidebarAction::RescanFolder(path)),
         FolderTreeAction::Navigate(path) => {
             state.selected_folder = Some(path.clone());
+            state.all_photos_selected = false;
             state.recent_imports_selected = false;
             state.selected_collection = None;
+            state.selected_smart_collection = None;
             Some(SidebarAction::NavigateFolder(path))
         }
         FolderTreeAction::SelectDestination(_) => None, // only used by Import

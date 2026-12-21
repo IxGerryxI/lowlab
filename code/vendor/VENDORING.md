@@ -35,7 +35,13 @@ these two crates.
    transitive libc declarations (`memcpy`, `memmove`, `memset`, `memcmp`,
    `strlen`, `bcmp`) emitted by bindgen in `src/bindings.rs`.
 
-No changes were made to the LibRaw sources or to any Rust API surface.
+5. **`rsraw/src/raw.rs` — file-backed `RawImage::open_file` and error-path cleanup.**
+   Adds `RawImage::open_file(&Path)` wrapping `rsraw_sys::libraw_open_file` so
+   thumbnail and metadata indexing can seek directly to headers/previews without
+   reading full 10–100 MB RAW payloads into RAM, and calls `libraw_close` when
+   `libraw_open_buffer` / `libraw_open_file` fails.
+
+No changes were made to the LibRaw sources.
 
 ## Licenses
 

@@ -6,20 +6,29 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use uuid::Uuid;
 
-use crate::core::collections::CollectionRecord;
+use crate::core::collections::{self, CollectionRecord, SmartCollectionRecord};
 use crate::core::gps::GpsCoordinates;
+use crate::core::index_worker::IndexHandle;
 use crate::core::library_groups::{
     self, DisplaySlot, GroupMembership, LibrarySelection,
+};
+use crate::core::library_index::{
+    self, IndexReadinessCounts, IndexedImageRow,
+};
+pub use crate::core::library_query::{
+    CullFlagFilter, DateRangeFilter, EditedFilter, FileTypeFilter, GpsFilter, IndexScope,
+    LibraryFilter, SmartCollectionQuery,
 };
 use crate::core::loader::{self, ImageMetadata};
 use crate::core::settings::LibrarySort;
 use crate::core::sidecar::{self, CullFlag, GpsOverride};
 use crate::core::stack_worker::StackMode;
-use crate::core::thumb_worker::{ListingOptions, ThumbResponse, ThumbWorker};
+use crate::core::thumb_worker::{ListingOptions, ThumbImage, ThumbResponse, ThumbWorker};
 use crate::ui::icons;
 use crate::ui::library_dialogs::CollapsedTrashGroup;
 use crate::ui::working_set_chip::WorkingSetSummary;
@@ -28,6 +37,7 @@ const MIN_CELL_EDGE: f32 = 148.0;
 const MAX_CELL_EDGE: f32 = 210.0;
 const LABEL_HEIGHT: f32 = 34.0;
 const STAR_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xB4, 0x00);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
 enum ListingState {
@@ -77,134 +87,6 @@ impl SortBy {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FileTypeFilter {
-    #[default]
-    Any,
-    RawOnly,
-    NonRawOnly,
-}
-
-impl FileTypeFilter {
-    pub const ALL: [Self; 3] = [Self::Any, Self::RawOnly, Self::NonRawOnly];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Any => "Any",
-            Self::RawOnly => "RAW",
-            Self::NonRawOnly => "Non-RAW",
-        }
-    }
-
-    pub fn matches(self, path: &Path) -> bool {
-        match self {
-            Self::Any => true,
-            Self::RawOnly => loader::is_raw_path(path),
-            Self::NonRawOnly => !loader::is_raw_path(path),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CullFlagFilter {
-    #[default]
-    Any,
-    Unflagged,
-    Green,
-    Yellow,
-    Red,
-    GreenOrYellow,
-}
-
-impl CullFlagFilter {
-    pub const ALL: [Self; 6] = [
-        Self::Any,
-        Self::Unflagged,
-        Self::Green,
-        Self::Yellow,
-        Self::Red,
-        Self::GreenOrYellow,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Any => "Any",
-            Self::Unflagged => "Unflagged",
-            Self::Green => "Green",
-            Self::Yellow => "Yellow",
-            Self::Red => "Red",
-            Self::GreenOrYellow => "Green + Yellow",
-        }
-    }
-
-    pub fn matches(self, flag: Option<CullFlag>) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Unflagged => flag == Some(CullFlag::None),
-            Self::Green => flag == Some(CullFlag::Green),
-            Self::Yellow => flag == Some(CullFlag::Yellow),
-            Self::Red => flag == Some(CullFlag::Red),
-            Self::GreenOrYellow => matches!(flag, Some(CullFlag::Green | CullFlag::Yellow)),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EditedFilter {
-    #[default]
-    Any,
-    Edited,
-    Unedited,
-}
-
-impl EditedFilter {
-    pub const ALL: [Self; 3] = [Self::Any, Self::Edited, Self::Unedited];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Any => "Any",
-            Self::Edited => "Edited",
-            Self::Unedited => "Unedited",
-        }
-    }
-
-    pub fn matches(self, has_edits: Option<bool>) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Edited => has_edits == Some(true),
-            Self::Unedited => has_edits == Some(false),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GpsFilter {
-    #[default]
-    Any,
-    Tagged,
-    Untagged,
-}
-
-impl GpsFilter {
-    pub const ALL: [Self; 3] = [Self::Any, Self::Tagged, Self::Untagged];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Any => "Any",
-            Self::Tagged => "Tagged",
-            Self::Untagged => "Untagged",
-        }
-    }
-
-    pub fn matches(self, has_gps: Option<bool>) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Tagged => has_gps == Some(true),
-            Self::Untagged => has_gps == Some(false),
-        }
-    }
-}
-
 /// Source-level shoot readiness counts computed purely from EXIF and sidecar
 /// data over the whole active Library Source (never narrowed by filters).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -217,6 +99,21 @@ pub struct ReadinessCounts {
     pub red: usize,
     pub edited: usize,
     pub with_gps: usize,
+}
+
+impl From<IndexReadinessCounts> for ReadinessCounts {
+    fn from(value: IndexReadinessCounts) -> Self {
+        Self {
+            total_images: value.total_images,
+            scanned: value.scanned,
+            unflagged: value.unflagged,
+            green: value.green,
+            yellow: value.yellow,
+            red: value.red,
+            edited: value.edited,
+            with_gps: value.with_gps,
+        }
+    }
 }
 
 /// Adaptive suggested next workflow action shown on the right of the
@@ -249,6 +146,7 @@ pub fn suggested_next_action(counts: &ReadinessCounts) -> Option<ReadinessNextAc
 enum LibrarySource {
     #[default]
     None,
+    AllPhotos,
     Folder(PathBuf),
     RecentImports(Vec<PathBuf>),
     Collection {
@@ -256,6 +154,17 @@ enum LibrarySource {
         name: String,
         files: Vec<PathBuf>,
     },
+    SmartCollection {
+        id: i64,
+        name: String,
+        query: SmartCollectionQuery,
+    },
+}
+
+struct SaveSmartDialog {
+    input: String,
+    error: Option<String>,
+    focus: bool,
 }
 
 /// Commands emitted by the Library workbench to `LowLabApp`.
@@ -301,6 +210,14 @@ pub enum LibraryAction {
     RemoveMissingFromCollection {
         collection_id: i64,
         paths: Vec<PathBuf>,
+    },
+    CreateSmartCollection {
+        name: String,
+        query: SmartCollectionQuery,
+    },
+    UpdateSmartCollection {
+        id: i64,
+        query: SmartCollectionQuery,
     },
     ShowInFileManager(PathBuf),
     RequestTrash {
@@ -356,12 +273,17 @@ pub struct LibraryPollOutcome {
 
 pub struct LibraryState {
     worker: Option<ThumbWorker>,
+    index_handle: Option<IndexHandle>,
     source: LibrarySource,
     generation: u64,
     status: ListingState,
     metadata_complete: bool,
     files: Vec<PathBuf>,
     missing_collection_files: Vec<PathBuf>,
+    offline_paths: HashSet<PathBuf>,
+    /// Source-level readiness counts provided directly by SQLite for
+    /// server-filtered sources (`AllPhotos`, `SmartCollection`).
+    index_readiness: Option<ReadinessCounts>,
     metadata: HashMap<PathBuf, ImageMetadata>,
     sidecar_rating_overrides: HashMap<PathBuf, Option<u8>>,
     sidecar_cull_overrides: HashMap<PathBuf, CullFlag>,
@@ -387,6 +309,10 @@ pub struct LibraryState {
     show_only_images: bool,
     sort_by: SortBy,
     sort_asc: bool,
+    filename_query: String,
+    date_range_filter: DateRangeFilter,
+    custom_date_from: String,
+    custom_date_to: String,
     file_type_filter: FileTypeFilter,
     cull_filter: CullFlagFilter,
     edited_filter: EditedFilter,
@@ -394,6 +320,9 @@ pub struct LibraryState {
     camera_filter: Option<String>,
     lens_filter: Option<String>,
     minimum_rating: Option<u8>,
+    debounced_requery_at: Option<Instant>,
+    save_smart_dialog: Option<SaveSmartDialog>,
+    index_scanning: bool,
 }
 
 impl LibraryState {
@@ -413,12 +342,15 @@ impl LibraryState {
         };
         Self {
             worker,
+            index_handle: None,
             source: LibrarySource::None,
             generation: 0,
             status: ListingState::NoFolder,
             metadata_complete: true,
             files: Vec::new(),
             missing_collection_files: Vec::new(),
+            offline_paths: HashSet::new(),
+            index_readiness: None,
             metadata: HashMap::new(),
             sidecar_rating_overrides: HashMap::new(),
             sidecar_cull_overrides: HashMap::new(),
@@ -444,6 +376,10 @@ impl LibraryState {
             show_only_images,
             sort_by: SortBy::from_pref(sort_by),
             sort_asc,
+            filename_query: String::new(),
+            date_range_filter: DateRangeFilter::Any,
+            custom_date_from: String::new(),
+            custom_date_to: String::new(),
             file_type_filter: FileTypeFilter::Any,
             cull_filter: CullFlagFilter::Any,
             edited_filter: EditedFilter::Any,
@@ -451,7 +387,130 @@ impl LibraryState {
             camera_filter: None,
             lens_filter: None,
             minimum_rating: None,
+            debounced_requery_at: None,
+            save_smart_dialog: None,
+            index_scanning: false,
         }
+    }
+
+    pub fn attach_index(&mut self, handle: IndexHandle) {
+        self.index_handle = Some(handle);
+        // Drop the redundant fallback ThumbWorker once the SQLite IndexWorker
+        // is attached.
+        self.worker = None;
+    }
+
+    pub fn set_index_scanning(&mut self, scanning: bool) {
+        self.index_scanning = scanning;
+    }
+
+    pub fn is_modal_open(&self) -> bool {
+        self.save_smart_dialog.is_some()
+    }
+
+    pub fn is_path_offline(&self, path: &Path) -> bool {
+        self.offline_paths.contains(path)
+    }
+
+    pub fn request_all_photos(&mut self) {
+        self.source = LibrarySource::AllPhotos;
+        self.selection.clear();
+        self.expanded_groups.clear();
+        self.request_listing();
+    }
+
+    pub fn request_smart_collection(&mut self, record: SmartCollectionRecord) {
+        self.apply_filter_struct(&record.query.filter);
+        self.source = LibrarySource::SmartCollection {
+            id: record.id,
+            name: record.name,
+            query: record.query,
+        };
+        self.selection.clear();
+        self.expanded_groups.clear();
+        self.request_listing();
+    }
+
+    pub fn sync_smart_collections(&mut self, smart_collections: &[SmartCollectionRecord]) {
+        let LibrarySource::SmartCollection {
+            id,
+            name: current_name,
+            query: current_query,
+        } = &self.source
+        else {
+            return;
+        };
+        let active_id = *id;
+        match smart_collections.iter().find(|sc| sc.id == active_id) {
+            Some(updated) => {
+                let query_changed = updated.query != *current_query;
+                let name_changed = updated.name != *current_name;
+                if query_changed {
+                    self.apply_filter_struct(&updated.query.filter);
+                    self.source = LibrarySource::SmartCollection {
+                        id: updated.id,
+                        name: updated.name.clone(),
+                        query: updated.query.clone(),
+                    };
+                    self.request_listing();
+                } else if name_changed {
+                    self.source = LibrarySource::SmartCollection {
+                        id: updated.id,
+                        name: updated.name.clone(),
+                        query: updated.query.clone(),
+                    };
+                }
+            }
+            None => {
+                self.source = LibrarySource::None;
+                self.selection.clear();
+                self.request_listing();
+            }
+        }
+    }
+
+    pub fn current_filter(&self) -> LibraryFilter {
+        LibraryFilter {
+            filename_query: self.filename_query.clone(),
+            file_type: self.file_type_filter,
+            cull_flag: self.cull_filter,
+            edited: self.edited_filter,
+            gps: self.gps_filter,
+            camera: self.camera_filter.clone(),
+            lens: self.lens_filter.clone(),
+            minimum_rating: self.minimum_rating,
+            date_range: self.date_range_filter.clone(),
+        }
+    }
+
+    fn apply_filter_struct(&mut self, filter: &LibraryFilter) {
+        self.filename_query = filter.filename_query.clone();
+        self.file_type_filter = filter.file_type;
+        self.cull_filter = filter.cull_flag;
+        self.edited_filter = filter.edited;
+        self.gps_filter = filter.gps;
+        self.camera_filter = filter.camera.clone();
+        self.lens_filter = filter.lens.clone();
+        self.minimum_rating = filter.minimum_rating;
+        self.date_range_filter = filter.date_range.clone();
+        match &filter.date_range {
+            DateRangeFilter::Custom { from, to } => {
+                self.custom_date_from = from.clone().unwrap_or_default();
+                self.custom_date_to = to.clone().unwrap_or_default();
+            }
+            _ => {
+                self.custom_date_from.clear();
+                self.custom_date_to.clear();
+            }
+        }
+        self.files_dirty = true;
+    }
+
+    fn is_server_filtered_source(&self) -> bool {
+        matches!(
+            self.source,
+            LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. }
+        )
     }
 
     pub fn request_folder(&mut self, folder: PathBuf) {
@@ -670,17 +729,15 @@ impl LibraryState {
     }
 
     pub fn has_active_filters(&self) -> bool {
-        self.file_type_filter != FileTypeFilter::Any
-            || self.cull_filter != CullFlagFilter::Any
-            || self.edited_filter != EditedFilter::Any
-            || self.gps_filter != GpsFilter::Any
-            || self.camera_filter.is_some()
-            || self.lens_filter.is_some()
-            || self.minimum_rating.is_some()
+        !self.current_filter().is_empty()
     }
 
     pub fn clear_filters(&mut self) {
         if self.has_active_filters() {
+            self.filename_query.clear();
+            self.date_range_filter = DateRangeFilter::Any;
+            self.custom_date_from.clear();
+            self.custom_date_to.clear();
             self.file_type_filter = FileTypeFilter::Any;
             self.cull_filter = CullFlagFilter::Any;
             self.edited_filter = EditedFilter::Any;
@@ -689,12 +746,19 @@ impl LibraryState {
             self.lens_filter = None;
             self.minimum_rating = None;
             self.files_dirty = true;
+            if self.is_server_filtered_source() {
+                self.request_index_requery_silent();
+            }
         }
     }
 
     /// Applies `Flag: Unflagged` cleanly (clearing competing filters so the
     /// resulting Working Set matches the Readiness Strip's unflagged count).
     pub fn apply_unflagged_cull_filter(&mut self) {
+        self.filename_query.clear();
+        self.date_range_filter = DateRangeFilter::Any;
+        self.custom_date_from.clear();
+        self.custom_date_to.clear();
         self.file_type_filter = FileTypeFilter::Any;
         self.cull_filter = CullFlagFilter::Unflagged;
         self.edited_filter = EditedFilter::Any;
@@ -703,11 +767,20 @@ impl LibraryState {
         self.lens_filter = None;
         self.minimum_rating = None;
         self.files_dirty = true;
+        if self.is_server_filtered_source() {
+            self.request_index_requery_silent();
+        }
         self.ensure_visible_fresh();
     }
 
     fn filter_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
+        if let Some(q) = self.current_filter().normalized_filename_query() {
+            parts.push(format!("\"{q}\""));
+        }
+        if !self.date_range_filter.is_any() {
+            parts.push(self.date_range_filter.label());
+        }
         if self.file_type_filter != FileTypeFilter::Any {
             parts.push(self.file_type_filter.label().to_string());
         }
@@ -772,7 +845,10 @@ impl LibraryState {
                     }
                 }
             }
-            LibrarySource::RecentImports(_) | LibrarySource::Collection { .. } => {
+            LibrarySource::AllPhotos
+            | LibrarySource::RecentImports(_)
+            | LibrarySource::Collection { .. }
+            | LibrarySource::SmartCollection { .. } => {
                 let sections = library_groups::partition_slots_by_parent(&self.display_slots);
                 for (_, section) in sections {
                     for slot in section {
@@ -828,6 +904,12 @@ impl LibraryState {
         self.ensure_visible_fresh();
         let (source_label, source_tooltip, is_recent_imports, is_collection) = match &self.source {
             LibrarySource::None => (None, None, false, false),
+            LibrarySource::AllPhotos => (
+                Some("All Photos".to_string()),
+                Some("All indexed photos across configured library roots".to_string()),
+                false,
+                false,
+            ),
             LibrarySource::Folder(folder) => {
                 let label = folder
                     .file_name()
@@ -848,12 +930,21 @@ impl LibraryState {
                 false,
                 true,
             ),
+            LibrarySource::SmartCollection { name, .. } => (
+                Some(name.clone()),
+                Some(format!("Smart Collection: {name}")),
+                false,
+                true,
+            ),
         };
-        let total_count = self
-            .files
-            .iter()
-            .filter(|path| loader::is_importable_image(path))
-            .count();
+        let total_count = if let Some(readiness) = self.index_readiness {
+            readiness.total_images
+        } else {
+            self.files
+                .iter()
+                .filter(|path| loader::is_importable_image(path))
+                .count()
+        };
         let visible_count = self
             .visible_files
             .iter()
@@ -877,6 +968,9 @@ impl LibraryState {
     /// Source-level readiness counts across all importable images in the
     /// active Library Source (never narrowed by active filters).
     pub fn readiness_counts(&self) -> ReadinessCounts {
+        if let Some(counts) = self.index_readiness {
+            return counts;
+        }
         let mut counts = ReadinessCounts::default();
         for path in &self.files {
             if !loader::is_importable_image(path) {
@@ -906,8 +1000,10 @@ impl LibraryState {
         match &self.source {
             LibrarySource::Folder(folder) => Some(folder.as_path()),
             LibrarySource::None
+            | LibrarySource::AllPhotos
             | LibrarySource::RecentImports(_)
-            | LibrarySource::Collection { .. } => None,
+            | LibrarySource::Collection { .. }
+            | LibrarySource::SmartCollection { .. } => None,
         }
     }
 
@@ -920,6 +1016,9 @@ impl LibraryState {
         };
         let covered = match &self.source {
             LibrarySource::None => false,
+            LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. } => {
+                self.files.iter().any(|path| path == file)
+            }
             LibrarySource::Folder(folder) => {
                 if self.include_subfolders {
                     file.starts_with(folder)
@@ -1087,6 +1186,167 @@ impl LibraryState {
         self.thumbs.get(path).and_then(Clone::clone)
     }
 
+    /// Applies an `IndexUpdate::QueryResult` produced by `IndexWorker`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_index_query(
+        &mut self,
+        generation: u64,
+        rows: Vec<IndexedImageRow>,
+        non_image_files: Vec<PathBuf>,
+        missing_files: Vec<PathBuf>,
+        offline_paths: HashSet<PathBuf>,
+        readiness: IndexReadinessCounts,
+        camera_choices: BTreeSet<String>,
+        lens_choices: BTreeSet<String>,
+        error: Option<String>,
+    ) -> LibraryPollOutcome {
+        if generation != self.generation {
+            return LibraryPollOutcome::default();
+        }
+        if let Some(error) = error {
+            self.status = ListingState::Failed(error);
+            self.metadata_complete = true;
+            return LibraryPollOutcome {
+                listing_changed: true,
+                ..LibraryPollOutcome::default()
+            };
+        }
+
+        self.files.clear();
+        self.metadata.clear();
+        self.sidecar_rating_overrides.clear();
+        self.sidecar_cull_overrides.clear();
+        self.sidecar_has_edits.clear();
+        self.sidecar_gps_overrides.clear();
+        self.sidecar_groups.clear();
+        self.has_gps.clear();
+        self.sidecar_errors.clear();
+        self.offline_paths = offline_paths;
+        self.missing_collection_files =
+            if matches!(self.source, LibrarySource::Collection { .. }) {
+                missing_files
+            } else {
+                Vec::new()
+            };
+        self.camera_choices = camera_choices;
+        self.lens_choices = lens_choices;
+        self.index_readiness = if self.is_server_filtered_source() {
+            Some(ReadinessCounts::from(readiness))
+        } else {
+            None
+        };
+
+        let mut thumbs_to_fetch = Vec::new();
+        for row in rows {
+            let path = row.path;
+            if !self.thumbs.contains_key(&path) {
+                thumbs_to_fetch.push(path.clone());
+            }
+            self.files.push(path.clone());
+            self.metadata.insert(path.clone(), row.metadata);
+            self.sidecar_rating_overrides
+                .insert(path.clone(), row.rating_override);
+            self.sidecar_cull_overrides
+                .insert(path.clone(), row.cull_flag);
+            self.sidecar_has_edits.insert(path.clone(), row.has_edits);
+            self.sidecar_gps_overrides
+                .insert(path.clone(), row.gps_override);
+            if let Some(gid) = row.group_id {
+                self.sidecar_groups.insert(
+                    path.clone(),
+                    GroupMembership {
+                        group_id: gid,
+                        is_cover: row.group_cover,
+                    },
+                );
+            }
+            self.has_gps.insert(path, row.has_gps);
+        }
+        for path in non_image_files {
+            self.files.push(path);
+        }
+
+        self.status = ListingState::Ready;
+        self.metadata_complete = true;
+        self.files_dirty = true;
+        self.ensure_visible_fresh();
+
+        if !thumbs_to_fetch.is_empty() {
+            if let Some(handle) = self.index_handle.as_ref() {
+                handle.request_thumbnails(self.generation, thumbs_to_fetch);
+            }
+        }
+
+        LibraryPollOutcome {
+            listing_changed: true,
+            cull_flags_changed: true,
+            edits_changed: true,
+            gps_changed: true,
+        }
+    }
+
+    /// Applies one `IndexUpdate::ThumbnailReady` streamed from `IndexWorker`.
+    pub fn apply_index_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        generation: u64,
+        path: PathBuf,
+        image: Option<ThumbImage>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
+        self.thumbs.insert(
+            path.clone(),
+            image.map(|image| {
+                ctx.load_texture(
+                    format!("lowlab-library-thumb:{}", path.display()),
+                    egui::ColorImage::from_rgb(image.size, &image.rgb8),
+                    egui::TextureOptions::LINEAR,
+                )
+            }),
+        );
+        ctx.request_repaint();
+    }
+
+    /// Called when `IndexWorker` commits new/updated/pruned rows. Silently
+    /// re-queries if the active Library Source could be affected.
+    pub fn on_index_mutated(&mut self, affected_dirs: &[PathBuf]) {
+        let relevant = match &self.source {
+            LibrarySource::None => false,
+            LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. } => true,
+            LibrarySource::Folder(folder) => affected_dirs.iter().any(|dir| {
+                if self.include_subfolders {
+                    dir.starts_with(folder) || folder.starts_with(dir)
+                } else {
+                    dir == folder
+                }
+            }),
+            LibrarySource::RecentImports(paths)
+            | LibrarySource::Collection { files: paths, .. } => affected_dirs.iter().any(|dir| {
+                paths
+                    .iter()
+                    .any(|p| p.parent().is_some_and(|parent| parent == dir))
+            }),
+        };
+        if relevant {
+            self.request_index_requery_silent();
+        }
+    }
+
+    /// Flushes any debounced filename/date re-query when due.
+    pub fn tick_debounced_query(&mut self, ctx: &egui::Context) {
+        if let Some(due) = self.debounced_requery_at {
+            let now = Instant::now();
+            if now >= due {
+                self.debounced_requery_at = None;
+                self.request_index_requery_silent();
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
+            }
+        }
+    }
+
     /// Drains pending thumbnail and metadata responses, reporting which
     /// Working Set facets updated so embedded stages can stay in sync.
     pub fn poll(&mut self, ctx: &egui::Context) -> LibraryPollOutcome {
@@ -1241,12 +1501,16 @@ impl LibraryState {
         &mut self,
         ui: &mut egui::Ui,
         collections: &[CollectionRecord],
+        smart_collections: &[SmartCollectionRecord],
         has_clipboard: bool,
         modal_open: bool,
         export_running: bool,
     ) -> Option<LibraryAction> {
         let mut action = None;
         match &self.source {
+            LibrarySource::AllPhotos => {
+                ui.heading("All Photos");
+            }
             LibrarySource::Folder(folder) => {
                 ui.heading(folder.display().to_string());
             }
@@ -1256,7 +1520,29 @@ impl LibraryState {
             LibrarySource::Collection { name, .. } => {
                 ui.heading(name);
             }
+            LibrarySource::SmartCollection { name, .. } => {
+                ui.horizontal(|ui| {
+                    ui.heading(name);
+                    ui.label(
+                        egui::RichText::new("Smart Collection")
+                            .small()
+                            .weak()
+                            .italics(),
+                    );
+                });
+            }
             LibrarySource::None => {}
+        }
+
+        if self.index_scanning && self.is_server_filtered_source() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0));
+                ui.label(
+                    egui::RichText::new("Indexing library folders — results are updating…")
+                        .small()
+                        .weak(),
+                );
+            });
         }
 
         if matches!(self.status, ListingState::Ready) {
@@ -1311,6 +1597,8 @@ impl LibraryState {
         let old_include_subfolders = self.include_subfolders;
         let old_separate_by_folder = self.separate_by_folder;
         let old_show_only_images = self.show_only_images;
+        let old_filename = self.filename_query.clone();
+        let old_date_range = self.date_range_filter.clone();
         let old_filters = (
             self.sort_by,
             self.sort_asc,
@@ -1322,22 +1610,37 @@ impl LibraryState {
             self.lens_filter.clone(),
             self.minimum_rating,
         );
-        self.toolbar(ui);
+        if let Some(toolbar_action) = self.toolbar(ui) {
+            action = Some(toolbar_action);
+        }
+        let text_filter_changed =
+            old_filename != self.filename_query || old_date_range != self.date_range_filter;
+        let discrete_filter_changed = old_filters
+            != (
+                self.sort_by,
+                self.sort_asc,
+                self.file_type_filter,
+                self.cull_filter,
+                self.edited_filter,
+                self.gps_filter,
+                self.camera_filter.clone(),
+                self.lens_filter.clone(),
+                self.minimum_rating,
+            );
         if old_separate_by_folder != self.separate_by_folder
-            || old_filters
-                != (
-                    self.sort_by,
-                    self.sort_asc,
-                    self.file_type_filter,
-                    self.cull_filter,
-                    self.edited_filter,
-                    self.gps_filter,
-                    self.camera_filter.clone(),
-                    self.lens_filter.clone(),
-                    self.minimum_rating,
-                )
+            || text_filter_changed
+            || discrete_filter_changed
         {
             self.files_dirty = true;
+            if self.is_server_filtered_source() {
+                if text_filter_changed {
+                    self.debounced_requery_at = Some(Instant::now() + SEARCH_DEBOUNCE);
+                    ui.ctx().request_repaint_after(SEARCH_DEBOUNCE);
+                } else if discrete_filter_changed {
+                    self.debounced_requery_at = None;
+                    self.request_index_requery_silent();
+                }
+            }
         }
         let needs_relist = match &self.source {
             LibrarySource::Folder(_) => {
@@ -1347,12 +1650,20 @@ impl LibraryState {
             LibrarySource::RecentImports(_) | LibrarySource::Collection { .. } => {
                 old_show_only_images != self.show_only_images
             }
-            LibrarySource::None => false,
+            LibrarySource::AllPhotos
+            | LibrarySource::SmartCollection { .. }
+            | LibrarySource::None => false,
         };
         if needs_relist {
             self.request_listing();
         }
         ui.separator();
+
+        if let Some(dialog_action) =
+            self.show_save_smart_dialog(ui.ctx(), collections, smart_collections)
+        {
+            action = Some(dialog_action);
+        }
 
         match &self.status {
             ListingState::NoFolder => {
@@ -1363,8 +1674,10 @@ impl LibraryState {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     let message = match &self.source {
+                        LibrarySource::AllPhotos => "Loading indexed photos…",
                         LibrarySource::RecentImports(_) => "Loading recently imported files…",
                         LibrarySource::Collection { .. } => "Loading Collection…",
+                        LibrarySource::SmartCollection { .. } => "Evaluating Smart Collection…",
                         _ => "Scanning folder…",
                     };
                     ui.label(message);
@@ -1388,11 +1701,17 @@ impl LibraryState {
         }
         if self.visible_files.is_empty() {
             let hint = match &self.source {
+                LibrarySource::AllPhotos if !self.has_active_filters() => {
+                    "No indexed photos yet. Add a root folder in the sidebar."
+                }
                 LibrarySource::RecentImports(_) if self.files.is_empty() => {
                     "No files imported in the last 24 hours."
                 }
                 LibrarySource::Collection { .. } if self.files.is_empty() => {
                     "This Collection has no images yet. Right-click photos in a folder to add them."
+                }
+                LibrarySource::SmartCollection { .. } => {
+                    "No indexed photos match this Smart Collection."
                 }
                 _ => "No files match these filters.",
             };
@@ -1456,7 +1775,10 @@ impl LibraryState {
                                 self.show_slot_section(ui, &section, &mut ctx_ops);
                             }
                         }
-                        LibrarySource::RecentImports(_) | LibrarySource::Collection { .. } => {
+                        LibrarySource::AllPhotos
+                        | LibrarySource::RecentImports(_)
+                        | LibrarySource::Collection { .. }
+                        | LibrarySource::SmartCollection { .. } => {
                             let slots = self.display_slots.clone();
                             let sections = library_groups::partition_slots_by_parent(&slots);
                             for (index, (parent, section)) in sections.into_iter().enumerate() {
@@ -1943,7 +2265,8 @@ impl LibraryState {
         self.files_dirty = true;
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
+    fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<LibraryAction> {
+        let mut action = None;
         let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
         ui.with_layout(
@@ -1955,6 +2278,32 @@ impl LibraryState {
                         ui.checkbox(&mut self.include_subfolders, "Include subfolders");
                         ui.checkbox(&mut self.separate_by_folder, "Separate by folder");
                         ui.checkbox(&mut self.show_only_images, "Show only images");
+                    });
+                });
+
+                // Filename search input.
+                toolbar_field(ui, 168.0, |ui| {
+                    ui.label("Search");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let width = if self.filename_query.is_empty() {
+                            164.0
+                        } else {
+                            140.0
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.filename_query)
+                                .hint_text("Filename…")
+                                .desired_width(width),
+                        );
+                        if !self.filename_query.is_empty()
+                            && ui
+                                .small_button("×")
+                                .on_hover_text("Clear search")
+                                .clicked()
+                        {
+                            self.filename_query.clear();
+                        }
                     });
                 });
 
@@ -2082,7 +2431,109 @@ impl LibraryState {
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                 });
 
+                // Date range filter.
+                toolbar_field(ui, 114.0, |ui| {
+                    ui.label("Date");
+                    egui::ComboBox::from_id_salt("library-date-range")
+                        .width(110.0)
+                        .selected_text(self.date_range_filter.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.date_range_filter,
+                                DateRangeFilter::Any,
+                                "Any",
+                            );
+                            ui.selectable_value(
+                                &mut self.date_range_filter,
+                                DateRangeFilter::LastDays { days: 7 },
+                                "Last 7 days",
+                            );
+                            ui.selectable_value(
+                                &mut self.date_range_filter,
+                                DateRangeFilter::LastDays { days: 30 },
+                                "Last 30 days",
+                            );
+                            ui.selectable_value(
+                                &mut self.date_range_filter,
+                                DateRangeFilter::CurrentYear,
+                                "This year",
+                            );
+                            let is_custom =
+                                matches!(self.date_range_filter, DateRangeFilter::Custom { .. });
+                            if ui.selectable_label(is_custom, "Custom…").clicked() && !is_custom {
+                                self.date_range_filter = DateRangeFilter::Custom {
+                                    from: (!self.custom_date_from.trim().is_empty())
+                                        .then(|| self.custom_date_from.clone()),
+                                    to: (!self.custom_date_to.trim().is_empty())
+                                        .then(|| self.custom_date_to.clone()),
+                                };
+                            }
+                        })
+                        .response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                });
+
+                if matches!(self.date_range_filter, DateRangeFilter::Custom { .. }) {
+                    toolbar_field(ui, 198.0, |ui| {
+                        ui.label("From / To (YYYY-MM-DD)");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let r1 = ui.add(
+                                egui::TextEdit::singleline(&mut self.custom_date_from)
+                                    .hint_text("2026-01-01")
+                                    .desired_width(92.0),
+                            );
+                            let r2 = ui.add(
+                                egui::TextEdit::singleline(&mut self.custom_date_to)
+                                    .hint_text("2026-12-31")
+                                    .desired_width(92.0),
+                            );
+                            if r1.changed() || r2.changed() {
+                                self.date_range_filter = DateRangeFilter::Custom {
+                                    from: (!self.custom_date_from.trim().is_empty())
+                                        .then(|| self.custom_date_from.trim().to_string()),
+                                    to: (!self.custom_date_to.trim().is_empty())
+                                        .then(|| self.custom_date_to.trim().to_string()),
+                                };
+                            }
+                        });
+                    });
+                }
+
+                if let LibrarySource::SmartCollection { id, query, .. } = &self.source {
+                    if self.current_filter() != query.filter {
+                        let smart_id = *id;
+                        toolbar_field(ui, 108.0, |ui| {
+                            ui.label(" ");
+                            if ui
+                                .button("Update Smart")
+                                .on_hover_text("Save current filters back to this Smart Collection")
+                                .clicked()
+                            {
+                                action = Some(LibraryAction::UpdateSmartCollection {
+                                    id: smart_id,
+                                    query: SmartCollectionQuery::new(self.current_filter()),
+                                });
+                            }
+                        });
+                    }
+                }
+
                 if self.has_active_filters() {
+                    toolbar_field(ui, 102.0, |ui| {
+                        ui.label(" ");
+                        if ui
+                            .button("Save Smart…")
+                            .on_hover_text("Save current filters as a dynamic Smart Collection")
+                            .clicked()
+                        {
+                            self.save_smart_dialog = Some(SaveSmartDialog {
+                                input: String::new(),
+                                error: None,
+                                focus: true,
+                            });
+                        }
+                    });
                     toolbar_field(ui, 96.0, |ui| {
                         ui.label(" ");
                         if ui
@@ -2097,6 +2548,78 @@ impl LibraryState {
             },
         );
         ui.spacing_mut().item_spacing = prev_spacing;
+        action
+    }
+
+    fn show_save_smart_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        collections: &[CollectionRecord],
+        smart_collections: &[SmartCollectionRecord],
+    ) -> Option<LibraryAction> {
+        let current_filter = self.current_filter();
+        let dialog = self.save_smart_dialog.as_mut()?;
+        let mut emitted = None;
+        let mut close = false;
+
+        let modal =
+            egui::Modal::new(egui::Id::new("lowlab-save-smart-collection")).show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.heading("Save Smart Collection");
+                ui.add_space(6.0);
+                let mut commit = false;
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut dialog.input)
+                        .hint_text("Smart Collection name")
+                        .desired_width(ui.available_width()),
+                );
+                if dialog.focus {
+                    response.request_focus();
+                    dialog.focus = false;
+                }
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                if let Some(err) = dialog.error.as_deref() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                }
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Save").clicked() {
+                        commit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        ui.close();
+                    }
+                });
+                if commit {
+                    match collections::validate_collection_or_smart_name(
+                        &dialog.input,
+                        collections,
+                        smart_collections,
+                        None,
+                        None,
+                    ) {
+                        Ok(valid) => {
+                            emitted = Some(LibraryAction::CreateSmartCollection {
+                                name: valid,
+                                query: SmartCollectionQuery::new(current_filter),
+                            });
+                            ui.close();
+                        }
+                        Err(msg) => {
+                            dialog.error = Some(msg);
+                        }
+                    }
+                }
+            });
+        if modal.should_close() || emitted.is_some() {
+            close = true;
+        }
+        if close {
+            self.save_smart_dialog = None;
+        }
+        emitted
     }
 
     pub fn cull_flag_override(&self, path: &Path) -> Option<CullFlag> {
@@ -2136,11 +2659,20 @@ impl LibraryState {
     }
 
     fn filtered_sorted_files(&self) -> Vec<PathBuf> {
+        let name_query = self.current_filter().normalized_filename_query();
+        let now_secs = library_index::current_unix_secs();
         let mut files: Vec<PathBuf> = self
             .files
             .iter()
             .filter(|path| {
-                self.file_type_filter.matches(path)
+                name_query
+                    .as_deref()
+                    .is_none_or(|q| file_name_lower(path).contains(q))
+                    && self.date_range_filter.matches_timestamp(
+                        self.metadata.get(*path).and_then(|m| m.sort_timestamp),
+                        now_secs,
+                    )
+                    && self.file_type_filter.matches(path)
                     && self
                         .cull_filter
                         .matches(self.sidecar_cull_overrides.get(*path).copied())
@@ -2447,6 +2979,34 @@ impl LibraryState {
                             pill_clicked = true;
                             *ops.toggle_group = Some(gid);
                         }
+                    }
+
+                    // Offline badge (for cached photos on disconnected roots).
+                    if self.offline_paths.contains(&path) {
+                        let painter = ui.painter();
+                        let galley = painter.layout_no_wrap(
+                            "Offline".to_string(),
+                            egui::FontId::proportional(10.0),
+                            egui::Color32::from_rgb(235, 195, 110),
+                        );
+                        let pill_size = egui::vec2(galley.size().x + 8.0, 16.0);
+                        let pill_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + 5.0, rect.top() + 20.0),
+                            pill_size,
+                        );
+                        painter.rect_filled(
+                            pill_rect,
+                            3.0,
+                            egui::Color32::from_black_alpha(185),
+                        );
+                        painter.galley(
+                            egui::pos2(
+                                pill_rect.left() + 4.0,
+                                pill_rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            egui::Color32::from_rgb(235, 195, 110),
+                        );
                     }
 
                     // Bottom-left: icon-only Edited SVG badge. Bottom-right: compact star pill.
@@ -2832,10 +3392,53 @@ impl LibraryState {
         }
     }
 
+    fn active_index_scope(&self) -> Option<IndexScope> {
+        match &self.source {
+            LibrarySource::None => None,
+            LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. } => {
+                Some(IndexScope::AllPhotos)
+            }
+            LibrarySource::Folder(folder) => Some(IndexScope::Folder {
+                path: folder.clone(),
+                include_subfolders: self.include_subfolders,
+            }),
+            LibrarySource::RecentImports(files) | LibrarySource::Collection { files, .. } => {
+                Some(IndexScope::ExplicitFiles(files.clone()))
+            }
+        }
+    }
+
+    fn request_index_requery_silent(&mut self) {
+        let Some(handle) = self.index_handle.as_ref() else {
+            return;
+        };
+        let Some(scope) = self.active_index_scope() else {
+            return;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        let filter = if self.is_server_filtered_source() {
+            self.current_filter()
+        } else {
+            LibraryFilter::default()
+        };
+        let include_non_images =
+            matches!(self.source, LibrarySource::Folder(_)) && !self.show_only_images;
+        handle.query(
+            self.generation,
+            scope,
+            filter,
+            self.sort_by.to_pref(),
+            self.sort_asc,
+            include_non_images,
+        );
+    }
+
     fn request_listing(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.files.clear();
         self.missing_collection_files.clear();
+        self.offline_paths.clear();
+        self.index_readiness = None;
         self.metadata.clear();
         self.sidecar_rating_overrides.clear();
         self.sidecar_cull_overrides.clear();
@@ -2850,7 +3453,53 @@ impl LibraryState {
         self.files_dirty = false;
         self.camera_choices.clear();
         self.lens_choices.clear();
+        self.debounced_requery_at = None;
 
+        if matches!(self.source, LibrarySource::None) {
+            self.status = ListingState::NoFolder;
+            self.metadata_complete = true;
+            return;
+        }
+        if let LibrarySource::RecentImports(files) | LibrarySource::Collection { files, .. } =
+            &self.source
+        {
+            if files.is_empty() {
+                self.status = ListingState::Ready;
+                self.metadata_complete = true;
+                return;
+            }
+        }
+
+        // Primary path: query the persistent SQLite LibraryIndex (instant
+        // cached rows + thumbnails), plus non-blocking on-open `VerifyFolder`
+        // for Folder sources so externally dropped files appear immediately.
+        if let Some(handle) = self.index_handle.as_ref() {
+            if let Some(scope) = self.active_index_scope() {
+                self.status = ListingState::Loading;
+                self.metadata_complete = false;
+                let filter = if self.is_server_filtered_source() {
+                    self.current_filter()
+                } else {
+                    LibraryFilter::default()
+                };
+                let include_non_images =
+                    matches!(self.source, LibrarySource::Folder(_)) && !self.show_only_images;
+                handle.query(
+                    self.generation,
+                    scope,
+                    filter,
+                    self.sort_by.to_pref(),
+                    self.sort_asc,
+                    include_non_images,
+                );
+                if let LibrarySource::Folder(folder) = &self.source {
+                    handle.verify_folder(folder.clone(), self.include_subfolders);
+                }
+                return;
+            }
+        }
+
+        // Fallback path (tests or if IndexWorker failed to spawn).
         let options = ListingOptions {
             include_subfolders: self.include_subfolders,
             images_only: self.show_only_images,
@@ -2858,16 +3507,6 @@ impl LibraryState {
             include_metadata: true,
         };
         match &self.source {
-            LibrarySource::None => {
-                self.status = ListingState::NoFolder;
-                self.metadata_complete = true;
-            }
-            LibrarySource::RecentImports(files) | LibrarySource::Collection { files, .. }
-                if files.is_empty() =>
-            {
-                self.status = ListingState::Ready;
-                self.metadata_complete = true;
-            }
             LibrarySource::Folder(folder) => {
                 self.status = ListingState::Loading;
                 self.metadata_complete = false;
@@ -2886,6 +3525,11 @@ impl LibraryState {
                     self.status = ListingState::Failed("Library worker unavailable".to_string());
                 }
             }
+            LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. } => {
+                self.status = ListingState::Failed("Library index unavailable".to_string());
+                self.metadata_complete = true;
+            }
+            LibrarySource::None => {}
         }
     }
 
@@ -3231,7 +3875,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = context.run_ui(input, |ui| {
-            let _ = library.show(ui, &[], false, false, false);
+            let _ = library.show(ui, &[], &[], false, false, false);
         });
         output.textures_delta.clear();
         assert_eq!(library.visible_files, vec![image_path.clone()]);

@@ -11,7 +11,7 @@ The home workbench where the user selects a Library Source, filters images into 
 _Avoid_: Catalog, gallery, browser tab
 
 **Library Source**:
-The unfiltered backing scope selected in Library — a single folder (optionally including subfolders), the active Recent Import Session, or a Collection.
+The unfiltered backing scope selected in Library — All Photos, a single folder (optionally including subfolders), the active Recent Import Session, a Collection, or a Smart Collection.
 _Avoid_: Root, working set, active folder
 
 **Working Set**:
@@ -39,6 +39,14 @@ _Avoid_: Import history, recent folder
 **Collection**:
 A named, flat, user-curated list of images from any folder that can be browsed as a Library Source.
 _Avoid_: Album, smart folder, tag, catalog set
+
+**Smart Collection**:
+A named, saved dynamic Library filter query evaluated live against the Library Index and browsable as a Library Source.
+_Avoid_: Smart album, virtual folder, saved search tab
+
+**Library Index**:
+The disposable, rebuildable local SQLite cache (`$XDG_CACHE_HOME/lowlab/index.sqlite3`) storing derived EXIF metadata, sidecar summaries, and LRU thumbnails across configured library roots; sidecars always remain canonical.
+_Avoid_: Catalog database, primary store
 
 **Image Group**:
 A flat, user-created visual bundle of related images in Library (such as a RAW+JPEG pair, bracket, or burst) that collapses behind a single Group Cover.

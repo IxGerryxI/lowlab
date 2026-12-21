@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+use crate::core::library_index::SidecarIndexSummary;
 use crate::core::sidecar::{
     self, AdjustmentPasteMask, AdjustmentState, AppliedPreset, CullFlag, GpsOverride, ImageSidecar,
     SidecarError,
@@ -77,6 +78,7 @@ pub enum SidecarUpdate {
     },
     Saved {
         image: PathBuf,
+        summary: Option<SidecarIndexSummary>,
         result: Result<(), String>,
     },
     CopiedAdjustments {
@@ -257,6 +259,7 @@ where
                 Err(error) => {
                     self.send_update(SidecarUpdate::Saved {
                         image,
+                        summary: None,
                         result: Err(error.to_string()),
                     });
                 }
@@ -272,6 +275,7 @@ where
                 Err(error) => {
                     self.send_update(SidecarUpdate::Saved {
                         image,
+                        summary: None,
                         result: Err(error.to_string()),
                     });
                 }
@@ -279,6 +283,7 @@ where
             Err(error) => {
                 self.send_update(SidecarUpdate::Saved {
                     image,
+                    summary: None,
                     result: Err(error.to_string()),
                 });
             }
@@ -397,7 +402,14 @@ where
             if let Some(sidecar) = self.pending.remove(&image) {
                 let result = sidecar::write_sidecar(&sidecar::sidecar_path(&image), &sidecar)
                     .map_err(|error| error.to_string());
-                self.send_update(SidecarUpdate::Saved { image, result });
+                let summary = result
+                    .is_ok()
+                    .then(|| SidecarIndexSummary::from_sidecar(&sidecar));
+                self.send_update(SidecarUpdate::Saved {
+                    image,
+                    summary,
+                    result,
+                });
             }
         }
         self.deadline = if self.pending.is_empty() {
@@ -621,6 +633,7 @@ mod tests {
                 if let SidecarUpdate::Saved {
                     image: updated,
                     result,
+                    ..
                 } = update
                 {
                     assert_eq!(updated, image);

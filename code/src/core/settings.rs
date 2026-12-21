@@ -9,15 +9,16 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use crate::core::collections::{self, CollectionRecord};
+use crate::core::collections::{self, CollectionRecord, SmartCollectionRecord};
 use crate::core::export::{
     ExportCollisionPolicy, DEFAULT_JPEG_QUALITY, MAX_EXPORT_DPI, MAX_JPEG_QUALITY,
     MAX_MAX_LONG_EDGE, MIN_EXPORT_DPI, MIN_JPEG_QUALITY, MIN_MAX_LONG_EDGE,
 };
 use crate::core::import::ImportMode;
 use crate::core::import_history::{current_unix_secs, ImportHistoryEntry, RECENT_WINDOW_SECS};
+use crate::core::library_query::SmartCollectionQuery;
 
-const DATABASE_SCHEMA_VERSION: i64 = 7;
+const DATABASE_SCHEMA_VERSION: i64 = 8;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 const IMPORT_HISTORY_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS import_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -40,6 +41,12 @@ const COLLECTIONS_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS collections (
     );
     CREATE INDEX IF NOT EXISTS idx_collection_items_path
         ON collection_items (path);";
+const SMART_COLLECTIONS_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS smart_collections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        query_toml TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LibrarySort {
@@ -136,6 +143,7 @@ pub struct LoadedSettings {
     pub preferences: AppPreferences,
     pub import_history: Vec<ImportHistoryEntry>,
     pub collections: Vec<CollectionRecord>,
+    pub smart_collections: Vec<SmartCollectionRecord>,
 }
 
 enum Request {
@@ -170,6 +178,22 @@ enum Request {
         id: i64,
         paths: Vec<PathBuf>,
     },
+    CreateSmartCollection {
+        name: String,
+        query: SmartCollectionQuery,
+        created_at: i64,
+    },
+    UpdateSmartCollection {
+        id: i64,
+        query: SmartCollectionQuery,
+    },
+    RenameSmartCollection {
+        id: i64,
+        name: String,
+    },
+    DeleteSmartCollection {
+        id: i64,
+    },
     Shutdown,
 }
 
@@ -181,6 +205,11 @@ pub enum SettingsUpdate {
         created_id: Option<i64>,
     },
     CollectionError(String),
+    SmartCollectionsUpdated {
+        smart_collections: Vec<SmartCollectionRecord>,
+        created_id: Option<i64>,
+    },
+    SmartCollectionError(String),
 }
 
 /// A SQLite connection owned by a background thread. UI preference mutations
@@ -218,6 +247,7 @@ impl SettingsWorker {
         let preferences = load_preferences(&connection)?;
         let import_history = load_import_history(&connection, now_secs)?;
         let collections = load_collections(&connection)?;
+        let smart_collections = load_smart_collections(&connection)?;
         let (requests, request_rx) = mpsc::channel();
         let (update_tx, updates) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -233,6 +263,7 @@ impl SettingsWorker {
                 preferences,
                 import_history,
                 collections,
+                smart_collections,
             },
         ))
     }
@@ -302,6 +333,30 @@ impl SettingsWorker {
         let _ = self
             .requests
             .send(Request::RemoveFromCollection { id, paths });
+    }
+
+    pub fn create_smart_collection(&self, name: String, query: SmartCollectionQuery) {
+        let _ = self.requests.send(Request::CreateSmartCollection {
+            name,
+            query,
+            created_at: current_unix_secs(),
+        });
+    }
+
+    pub fn update_smart_collection(&self, id: i64, query: SmartCollectionQuery) {
+        let _ = self
+            .requests
+            .send(Request::UpdateSmartCollection { id, query });
+    }
+
+    pub fn rename_smart_collection(&self, id: i64, name: String) {
+        let _ = self
+            .requests
+            .send(Request::RenameSmartCollection { id, name });
+    }
+
+    pub fn delete_smart_collection(&self, id: i64) {
+        let _ = self.requests.send(Request::DeleteSmartCollection { id });
     }
 
     pub fn drain_updates(&self) -> Vec<SettingsUpdate> {
@@ -403,7 +458,8 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
         )?;
         transaction.execute_batch(IMPORT_HISTORY_SCHEMA_SQL)?;
         transaction.execute_batch(COLLECTIONS_SCHEMA_SQL)?;
-        transaction.execute_batch("PRAGMA user_version = 7;")?;
+        transaction.execute_batch(SMART_COLLECTIONS_SCHEMA_SQL)?;
+        transaction.execute_batch("PRAGMA user_version = 8;")?;
     } else {
         if version < 2 {
             transaction.execute_batch("ALTER TABLE app_preferences ADD COLUMN lensfun_dir BLOB;")?;
@@ -439,7 +495,10 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
             )?;
             transaction.execute_batch(COLLECTIONS_SCHEMA_SQL)?;
         }
-        transaction.execute_batch("PRAGMA user_version = 7;")?;
+        if version < 8 {
+            transaction.execute_batch(SMART_COLLECTIONS_SCHEMA_SQL)?;
+        }
+        transaction.execute_batch("PRAGMA user_version = 8;")?;
     }
     transaction.commit()?;
     Ok(())
@@ -568,8 +627,15 @@ fn create_collection_tx(
     created_at: i64,
 ) -> Result<(i64, Vec<CollectionRecord>), SettingsError> {
     let existing = load_collections(connection)?;
-    let name = collections::validate_collection_name(raw_name, &existing, None)
-        .map_err(SettingsError::Invalid)?;
+    let existing_smart = load_smart_collections(connection)?;
+    let name = collections::validate_collection_or_smart_name(
+        raw_name,
+        &existing,
+        &existing_smart,
+        None,
+        None,
+    )
+    .map_err(SettingsError::Invalid)?;
     let transaction = connection.transaction()?;
     transaction.execute(
         "INSERT INTO collections (name, created_at) VALUES (?1, ?2)",
@@ -595,14 +661,23 @@ fn rename_collection_tx(
     raw_name: &str,
 ) -> Result<Vec<CollectionRecord>, SettingsError> {
     let existing = load_collections(connection)?;
-    let name = collections::validate_collection_name(raw_name, &existing, Some(id))
-        .map_err(SettingsError::Invalid)?;
+    let existing_smart = load_smart_collections(connection)?;
+    let name = collections::validate_collection_or_smart_name(
+        raw_name,
+        &existing,
+        &existing_smart,
+        Some(id),
+        None,
+    )
+    .map_err(SettingsError::Invalid)?;
     let updated = connection.execute(
         "UPDATE collections SET name = ?1 WHERE id = ?2",
         params![name, id],
     )?;
     if updated == 0 {
-        return Err(SettingsError::Invalid("Collection no longer exists".to_string()));
+        return Err(SettingsError::Invalid(
+            "Collection no longer exists".to_string(),
+        ));
     }
     load_collections(connection)
 }
@@ -651,6 +726,111 @@ fn remove_from_collection_tx(
     }
     transaction.commit()?;
     load_collections(connection)
+}
+
+fn load_smart_collections(
+    connection: &Connection,
+) -> Result<Vec<SmartCollectionRecord>, SettingsError> {
+    let mut stmt = connection.prepare(
+        "SELECT id, name, query_toml FROM smart_collections ORDER BY name COLLATE NOCASE ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut records = Vec::with_capacity(rows.len());
+    for (id, name, query_toml) in rows {
+        match SmartCollectionQuery::from_toml(&query_toml) {
+            Ok(query) => records.push(SmartCollectionRecord { id, name, query }),
+            Err(error) => {
+                eprintln!("[lowlab] skipping unreadable Smart Collection \"{name}\" ({id}): {error}");
+            }
+        }
+    }
+    Ok(records)
+}
+
+fn create_smart_collection_tx(
+    connection: &mut Connection,
+    raw_name: &str,
+    query: &SmartCollectionQuery,
+    created_at: i64,
+) -> Result<(i64, Vec<SmartCollectionRecord>), SettingsError> {
+    let existing_static = load_collections(connection)?;
+    let existing_smart = load_smart_collections(connection)?;
+    let name = collections::validate_collection_or_smart_name(
+        raw_name,
+        &existing_static,
+        &existing_smart,
+        None,
+        None,
+    )
+    .map_err(SettingsError::Invalid)?;
+    let query_toml = query.to_toml().map_err(SettingsError::Invalid)?;
+    connection.execute(
+        "INSERT INTO smart_collections (name, query_toml, created_at) VALUES (?1, ?2, ?3)",
+        params![name, query_toml, created_at],
+    )?;
+    let id = connection.last_insert_rowid();
+    Ok((id, load_smart_collections(connection)?))
+}
+
+fn update_smart_collection_tx(
+    connection: &mut Connection,
+    id: i64,
+    query: &SmartCollectionQuery,
+) -> Result<Vec<SmartCollectionRecord>, SettingsError> {
+    let query_toml = query.to_toml().map_err(SettingsError::Invalid)?;
+    let updated = connection.execute(
+        "UPDATE smart_collections SET query_toml = ?1 WHERE id = ?2",
+        params![query_toml, id],
+    )?;
+    if updated == 0 {
+        return Err(SettingsError::Invalid(
+            "Smart Collection no longer exists".to_string(),
+        ));
+    }
+    load_smart_collections(connection)
+}
+
+fn rename_smart_collection_tx(
+    connection: &mut Connection,
+    id: i64,
+    raw_name: &str,
+) -> Result<Vec<SmartCollectionRecord>, SettingsError> {
+    let existing_static = load_collections(connection)?;
+    let existing_smart = load_smart_collections(connection)?;
+    let name = collections::validate_collection_or_smart_name(
+        raw_name,
+        &existing_static,
+        &existing_smart,
+        None,
+        Some(id),
+    )
+    .map_err(SettingsError::Invalid)?;
+    let updated = connection.execute(
+        "UPDATE smart_collections SET name = ?1 WHERE id = ?2",
+        params![name, id],
+    )?;
+    if updated == 0 {
+        return Err(SettingsError::Invalid(
+            "Smart Collection no longer exists".to_string(),
+        ));
+    }
+    load_smart_collections(connection)
+}
+
+fn delete_smart_collection_tx(
+    connection: &mut Connection,
+    id: i64,
+) -> Result<Vec<SmartCollectionRecord>, SettingsError> {
+    connection.execute("DELETE FROM smart_collections WHERE id = ?1", params![id])?;
+    load_smart_collections(connection)
 }
 
 fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsError> {
@@ -991,6 +1171,63 @@ fn settings_worker(
                     }
                 }
             }
+            Request::CreateSmartCollection {
+                name,
+                query,
+                created_at,
+            } => match create_smart_collection_tx(&mut connection, &name, &query, created_at) {
+                Ok((id, smart_collections)) => {
+                    let _ = updates.send(SettingsUpdate::SmartCollectionsUpdated {
+                        smart_collections,
+                        created_id: Some(id),
+                    });
+                }
+                Err(error) => {
+                    let _ = updates.send(SettingsUpdate::SmartCollectionError(error.to_string()));
+                }
+            },
+            Request::UpdateSmartCollection { id, query } => {
+                match update_smart_collection_tx(&mut connection, id, &query) {
+                    Ok(smart_collections) => {
+                        let _ = updates.send(SettingsUpdate::SmartCollectionsUpdated {
+                            smart_collections,
+                            created_id: None,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = updates
+                            .send(SettingsUpdate::SmartCollectionError(error.to_string()));
+                    }
+                }
+            }
+            Request::RenameSmartCollection { id, name } => {
+                match rename_smart_collection_tx(&mut connection, id, &name) {
+                    Ok(smart_collections) => {
+                        let _ = updates.send(SettingsUpdate::SmartCollectionsUpdated {
+                            smart_collections,
+                            created_id: None,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = updates
+                            .send(SettingsUpdate::SmartCollectionError(error.to_string()));
+                    }
+                }
+            }
+            Request::DeleteSmartCollection { id } => {
+                match delete_smart_collection_tx(&mut connection, id) {
+                    Ok(smart_collections) => {
+                        let _ = updates.send(SettingsUpdate::SmartCollectionsUpdated {
+                            smart_collections,
+                            created_id: None,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = updates
+                            .send(SettingsUpdate::SmartCollectionError(error.to_string()));
+                    }
+                }
+            }
             Request::Shutdown => {
                 flush(&mut connection, pending.take(), &updates);
                 return;
@@ -1016,24 +1253,24 @@ fn report_write(result: Result<(), SettingsError>, updates: &mpsc::Sender<Settin
 }
 
 #[cfg(unix)]
-fn path_to_bytes(path: &Path) -> Vec<u8> {
+pub(crate) fn path_to_bytes(path: &Path) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     path.as_os_str().as_bytes().to_vec()
 }
 
 #[cfg(not(unix))]
-fn path_to_bytes(path: &Path) -> Vec<u8> {
+pub(crate) fn path_to_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().as_bytes().to_vec()
 }
 
 #[cfg(unix)]
-fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+pub(crate) fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
     PathBuf::from(std::ffi::OsString::from_vec(bytes))
 }
 
 #[cfg(not(unix))]
-fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+pub(crate) fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -1481,6 +1718,95 @@ mod tests {
 
         let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
         assert!(loaded.collections.is_empty());
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_v7_to_v8_and_persists_smart_collections_with_shared_name_uniqueness() {
+        use crate::core::library_query::{CullFlagFilter, FileTypeFilter, LibraryFilter};
+
+        let path = temporary_database();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        import_include_subfolders INTEGER NOT NULL DEFAULT 0,
+                        import_raw_only INTEGER NOT NULL DEFAULT 0,
+                        library_sort TEXT NOT NULL,
+                        library_sort_asc INTEGER NOT NULL DEFAULT 0,
+                        lensfun_dir BLOB,
+                        export_dir BLOB,
+                        export_same_as_original INTEGER NOT NULL DEFAULT 0,
+                        export_quality INTEGER NOT NULL DEFAULT 90,
+                        export_max_long_edge INTEGER,
+                        export_dpi INTEGER,
+                        export_remove_metadata INTEGER NOT NULL DEFAULT 0,
+                        export_remove_gps INTEGER NOT NULL DEFAULT 0,
+                        export_collision TEXT NOT NULL DEFAULT 'auto_rename'
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    INSERT INTO app_preferences VALUES (
+                        1, 0, 1, 1, 1, 'move', 1, 1, 'capture_date', 1, NULL, NULL, 0, 90, NULL, NULL, 0, 0, 'auto_rename'
+                    );
+                    PRAGMA user_version = 7;",
+                )
+                .unwrap();
+            connection.execute_batch(IMPORT_HISTORY_SCHEMA_SQL).unwrap();
+            connection.execute_batch(COLLECTIONS_SCHEMA_SQL).unwrap();
+        }
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert!(loaded.preferences.library_sort_asc);
+        assert!(loaded.smart_collections.is_empty());
+
+        worker.create_collection("Portfolio".to_string(), Vec::new());
+        let query = SmartCollectionQuery::new(LibraryFilter {
+            file_type: FileTypeFilter::RawOnly,
+            cull_flag: CullFlagFilter::Green,
+            minimum_rating: Some(4),
+            ..LibraryFilter::default()
+        });
+        // Collides with static Collection "Portfolio" (case-insensitive).
+        worker.create_smart_collection("portfolio".to_string(), query.clone());
+        worker.create_smart_collection("Green 4+".to_string(), query.clone());
+        drop(worker);
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.collections.len(), 1);
+        assert_eq!(loaded.smart_collections.len(), 1);
+        let smart_id = loaded.smart_collections[0].id;
+        assert_eq!(loaded.smart_collections[0].name, "Green 4+");
+        assert_eq!(loaded.smart_collections[0].query, query);
+
+        let updated_query = SmartCollectionQuery::new(LibraryFilter {
+            minimum_rating: Some(5),
+            ..LibraryFilter::default()
+        });
+        worker.update_smart_collection(smart_id, updated_query.clone());
+        worker.rename_smart_collection(smart_id, "Five Stars".to_string());
+        drop(worker);
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.smart_collections[0].name, "Five Stars");
+        assert_eq!(loaded.smart_collections[0].query, updated_query);
+
+        worker.delete_smart_collection(smart_id);
+        drop(worker);
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert!(loaded.smart_collections.is_empty());
         drop(worker);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

@@ -1102,6 +1102,7 @@ pub fn show_scope_panel(ui: &mut egui::Ui, ws: &mut ExportWorkspace) -> bool {
                         folder: highlighted_folder,
                         file: None,
                         show_files: false,
+                        ..Default::default()
                     },
                 ) {
                     navigated = Some(path);
@@ -1959,6 +1960,7 @@ pub fn show_settings_panel(
                                                     folder: ws.dest_folder.as_deref(),
                                                     file: None,
                                                     show_files: false,
+                                                    ..Default::default()
                                                 },
                                             )
                                         {

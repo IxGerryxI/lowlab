@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 
 use crate::core::lens_db::LensDatabase;
+use crate::core::library_index::IndexStats;
 
 /// Transient UI editing state for the Settings window.
 #[derive(Default)]
@@ -22,6 +23,8 @@ pub struct SettingsDialogResult {
     /// `Some(next_dir)` when the user applied or cleared the extra Lensfun XML
     /// directory.
     pub lensfun_dir_changed: Option<Option<PathBuf>>,
+    /// `true` when the user clicked "Rebuild Index".
+    pub rebuild_index: bool,
 }
 
 pub fn show(
@@ -30,6 +33,7 @@ pub fn show(
     state: &mut SettingsDialogState,
     current_lensfun_dir: Option<&Path>,
     lens_db: Option<&LensDatabase>,
+    index_stats: Option<&IndexStats>,
 ) -> SettingsDialogResult {
     let mut result = SettingsDialogResult::default();
     let current_owned = current_lensfun_dir.map(Path::to_path_buf);
@@ -159,6 +163,64 @@ pub fn show(
             if let Some(error) = state.lensfun_dir_error.as_deref() {
                 ui.add_space(4.0);
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
+            }
+
+            ui.add_space(18.0);
+            ui.separator();
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new("Library Index & Cache")
+                    .size(16.0)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Disposable local cache storing EXIF metadata, sidecar summaries, and 256 px thumbnails. Deleting or rebuilding it never loses edits, ratings, flags, GPS overrides, groups, or collections.",
+                )
+                .size(12.5)
+                .weak(),
+            );
+            ui.add_space(6.0);
+            if let Some(stats) = index_stats {
+                let thumb_mb = stats.thumb_bytes as f64 / (1024.0 * 1024.0);
+                let cap_mb = stats.thumb_cap_bytes as f64 / (1024.0 * 1024.0);
+                let db_mb = stats.db_bytes as f64 / (1024.0 * 1024.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} indexed photos · {} cached thumbnails ({thumb_mb:.1} / {cap_mb:.0} MiB) · index file {db_mb:.1} MiB",
+                        stats.indexed_photos, stats.cached_thumbnails
+                    ))
+                    .size(13.0)
+                    .weak(),
+                );
+                if let Some(path) = stats.db_path.as_ref() {
+                    ui.label(
+                        egui::RichText::new(format!("Location: {}", path.display()))
+                            .size(12.0)
+                            .weak(),
+                    );
+                } else if stats.in_memory_fallback {
+                    ui.label(
+                        egui::RichText::new("Location: in-memory fallback (cache folder unavailable)")
+                            .size(12.0)
+                            .weak(),
+                    );
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new("Loading index statistics…")
+                        .size(13.0)
+                        .weak(),
+                );
+            }
+            ui.add_space(8.0);
+            if ui
+                .button("Rebuild Index")
+                .on_hover_text("Clear cached metadata and thumbnails, then re-scan all library roots")
+                .clicked()
+            {
+                result.rebuild_index = true;
             }
         });
 

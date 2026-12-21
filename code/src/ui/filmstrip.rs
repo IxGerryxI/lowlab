@@ -65,6 +65,7 @@ impl FilmstripState {
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
         active_path: Option<&Path>,
         has_gps: impl Fn(&Path) -> bool,
+        rating: impl Fn(&Path) -> Option<u8>,
     ) -> Option<PathBuf> {
         let mut clicked = None;
 
@@ -103,6 +104,7 @@ impl FilmstripState {
                         for path in image_files {
                             let is_active = active_path == Some(path.as_path());
                             let tagged = has_gps(path);
+                            let stars = rating(path).filter(|r| (1..=5).contains(r));
                             let (rect, response) = ui.allocate_exact_size(
                                 egui::vec2(THUMB_EDGE, THUMB_EDGE),
                                 egui::Sense::click(),
@@ -117,6 +119,9 @@ impl FilmstripState {
                                 .on_hover_text(tooltip);
 
                             paint_thumb_tile(ui, rect, thumbs.get(path), 1.0);
+                            if let Some(stars) = stars {
+                                icons::paint_rating_badge(ui, rect, stars);
+                            }
                             if tagged {
                                 icons::paint_gps_pin_badge(ui, rect, false);
                             }

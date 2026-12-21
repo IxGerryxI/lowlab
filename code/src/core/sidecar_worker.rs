@@ -11,7 +11,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::core::sidecar::{self, CullFlag, GpsOverride, ImageSidecar};
+use uuid::Uuid;
+
+use crate::core::sidecar::{
+    self, AdjustmentPasteMask, AdjustmentState, AppliedPreset, CullFlag, GpsOverride, ImageSidecar,
+    SidecarError,
+};
 use crate::core::trash;
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -29,9 +34,33 @@ enum Request {
         image: PathBuf,
         flag: CullFlag,
     },
+    SetRating {
+        image: PathBuf,
+        rating: Option<u8>,
+    },
     SetGpsOverride {
         image: PathBuf,
         gps: Option<GpsOverride>,
+    },
+    SetGroup {
+        image: PathBuf,
+        group_id: Option<Uuid>,
+        group_cover: bool,
+    },
+    PasteAdjustments {
+        image: PathBuf,
+        source: Box<AdjustmentState>,
+        mask: AdjustmentPasteMask,
+    },
+    ApplyPreset {
+        image: PathBuf,
+        preset: Option<Box<AppliedPreset>>,
+    },
+    ResetEdits {
+        image: PathBuf,
+    },
+    CopyAdjustments {
+        image: PathBuf,
     },
     TrashImages {
         images: Vec<PathBuf>,
@@ -49,6 +78,10 @@ pub enum SidecarUpdate {
     Saved {
         image: PathBuf,
         result: Result<(), String>,
+    },
+    CopiedAdjustments {
+        image: PathBuf,
+        result: Result<Box<AdjustmentState>, String>,
     },
     Trashed {
         image: PathBuf,
@@ -113,8 +146,48 @@ impl SidecarWorker {
         let _ = self.requests.send(Request::SetCullFlag { image, flag });
     }
 
+    pub fn set_rating(&self, image: PathBuf, rating: Option<u8>) {
+        let _ = self.requests.send(Request::SetRating { image, rating });
+    }
+
     pub fn set_gps_override(&self, image: PathBuf, gps: Option<GpsOverride>) {
         let _ = self.requests.send(Request::SetGpsOverride { image, gps });
+    }
+
+    pub fn set_group(&self, image: PathBuf, group_id: Option<Uuid>, group_cover: bool) {
+        let _ = self.requests.send(Request::SetGroup {
+            image,
+            group_id,
+            group_cover,
+        });
+    }
+
+    pub fn paste_adjustments(
+        &self,
+        image: PathBuf,
+        source: AdjustmentState,
+        mask: AdjustmentPasteMask,
+    ) {
+        let _ = self.requests.send(Request::PasteAdjustments {
+            image,
+            source: Box::new(source),
+            mask,
+        });
+    }
+
+    pub fn apply_preset(&self, image: PathBuf, preset: Option<AppliedPreset>) {
+        let _ = self.requests.send(Request::ApplyPreset {
+            image,
+            preset: preset.map(Box::new),
+        });
+    }
+
+    pub fn reset_edits(&self, image: PathBuf) {
+        let _ = self.requests.send(Request::ResetEdits { image });
+    }
+
+    pub fn copy_adjustments(&self, image: PathBuf) {
+        let _ = self.requests.send(Request::CopyAdjustments { image });
     }
 
     pub fn trash_images(&self, images: Vec<PathBuf>) {
@@ -172,6 +245,46 @@ where
         (self.wake)();
     }
 
+    fn mutate_sidecar<F>(&mut self, image: PathBuf, mutate: F)
+    where
+        F: FnOnce(&mut ImageSidecar) -> Result<(), SidecarError>,
+    {
+        if let Some(sidecar) = self.pending.get_mut(&image) {
+            match mutate(sidecar) {
+                Ok(()) => {
+                    self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                }
+                Err(error) => {
+                    self.send_update(SidecarUpdate::Saved {
+                        image,
+                        result: Err(error.to_string()),
+                    });
+                }
+            }
+            return;
+        }
+        match sidecar::read_for_image(&image) {
+            Ok((mut sidecar, _)) => match mutate(&mut sidecar) {
+                Ok(()) => {
+                    self.pending.insert(image, sidecar);
+                    self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                }
+                Err(error) => {
+                    self.send_update(SidecarUpdate::Saved {
+                        image,
+                        result: Err(error.to_string()),
+                    });
+                }
+            },
+            Err(error) => {
+                self.send_update(SidecarUpdate::Saved {
+                    image,
+                    result: Err(error.to_string()),
+                });
+            }
+        }
+    }
+
     /// Handles one incoming request. Returns `true` when `Request::Shutdown`
     /// was received.
     fn handle_request(&mut self, request: Request) -> bool {
@@ -192,60 +305,74 @@ where
                 self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
             }
             Request::SetCullFlag { image, flag } => {
-                if let Some(sidecar) = self.pending.get_mut(&image) {
+                self.mutate_sidecar(image, |sidecar| {
                     sidecar.set_cull_flag(flag);
-                    self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
-                } else {
-                    match sidecar::read_for_image(&image) {
-                        Ok((mut sidecar, _)) => {
-                            sidecar.set_cull_flag(flag);
-                            self.pending.insert(image, sidecar);
-                            self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
-                        }
-                        Err(error) => {
-                            self.send_update(SidecarUpdate::Saved {
-                                image,
-                                result: Err(error.to_string()),
-                            });
-                        }
-                    }
-                }
+                    Ok(())
+                });
+            }
+            Request::SetRating { image, rating } => {
+                self.mutate_sidecar(image, |sidecar| sidecar.set_rating_override(rating));
             }
             Request::SetGpsOverride { image, gps } => {
-                if let Some(sidecar) = self.pending.get_mut(&image) {
-                    match sidecar.set_gps_override(gps) {
-                        Ok(()) => {
-                            self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
-                        }
-                        Err(error) => {
-                            self.send_update(SidecarUpdate::Saved {
-                                image,
-                                result: Err(error.to_string()),
-                            });
-                        }
+                self.mutate_sidecar(image, |sidecar| sidecar.set_gps_override(gps));
+            }
+            Request::SetGroup {
+                image,
+                group_id,
+                group_cover,
+            } => {
+                self.mutate_sidecar(image, |sidecar| {
+                    sidecar.set_group(group_id, group_cover);
+                    Ok(())
+                });
+            }
+            Request::PasteAdjustments {
+                image,
+                source,
+                mask,
+            } => {
+                self.mutate_sidecar(image, |sidecar| {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        edit.adjustments.apply_paste(&source, mask);
                     }
-                } else {
-                    match sidecar::read_for_image(&image) {
-                        Ok((mut sidecar, _)) => match sidecar.set_gps_override(gps) {
-                            Ok(()) => {
-                                self.pending.insert(image, sidecar);
-                                self.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
-                            }
-                            Err(error) => {
-                                self.send_update(SidecarUpdate::Saved {
-                                    image,
-                                    result: Err(error.to_string()),
-                                });
-                            }
-                        },
-                        Err(error) => {
-                            self.send_update(SidecarUpdate::Saved {
-                                image,
-                                result: Err(error.to_string()),
-                            });
-                        }
+                    sidecar.validate()
+                });
+            }
+            Request::ApplyPreset { image, preset } => {
+                self.mutate_sidecar(image, |sidecar| {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        edit.adjustments
+                            .apply_preset_snapshot(preset.map(|p| *p));
                     }
-                }
+                    sidecar.validate()
+                });
+            }
+            Request::ResetEdits { image } => {
+                self.mutate_sidecar(image, |sidecar| {
+                    sidecar.reset_active_edits();
+                    Ok(())
+                });
+            }
+            Request::CopyAdjustments { image } => {
+                let result = match self.pending.get(&image) {
+                    Some(sidecar) => Ok(Box::new(
+                        sidecar
+                            .active_edit()
+                            .map(|e| e.adjustments.clone())
+                            .unwrap_or_default(),
+                    )),
+                    None => sidecar::read_for_image(&image)
+                        .map(|(sidecar, _)| {
+                            Box::new(
+                                sidecar
+                                    .active_edit()
+                                    .map(|e| e.adjustments.clone())
+                                    .unwrap_or_default(),
+                            )
+                        })
+                        .map_err(|error| error.to_string()),
+                };
+                self.send_update(SidecarUpdate::CopiedAdjustments { image, result });
             }
             Request::TrashImages { images } => {
                 for image in images {
@@ -639,6 +766,54 @@ mod tests {
                 altitude: Some(574.0),
             })
         );
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn batch_rating_group_paste_copy_and_reset_coalesce_cleanly() {
+        let folder = make_temp_folder("batch-ops");
+        let image = folder.join("shot.nef");
+        let gid = Uuid::new_v4();
+        let worker = SidecarWorker::spawn().unwrap_or_else(|e| panic!("spawn failed: {e}"));
+
+        let mut source = AdjustmentState::default();
+        source.normalization.exposure_ev = 0.75;
+        source.technical.crop.left = 0.2;
+        source.color.vibrance = 18.0;
+
+        worker.set_rating(image.clone(), Some(4));
+        worker.set_group(image.clone(), Some(gid), true);
+        worker.paste_adjustments(image.clone(), source, AdjustmentPasteMask::default());
+        worker.copy_adjustments(image.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut copied = None;
+        while copied.is_none() {
+            for update in worker.drain_updates() {
+                if let SidecarUpdate::CopiedAdjustments { image: p, result } = update {
+                    assert_eq!(p, image);
+                    copied = Some(*result.unwrap());
+                }
+            }
+            if copied.is_none() {
+                assert!(Instant::now() < deadline, "copy adjustments timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let copied = copied.unwrap();
+        assert_eq!(copied.normalization.exposure_ev, 0.75);
+        assert_eq!(copied.color.vibrance, 18.0);
+        assert_eq!(copied.technical.crop.left, 0.0, "default mask skips crop");
+
+        worker.reset_edits(image.clone());
+        drop(worker);
+
+        let (saved, exists) = sidecar::read_for_image(&image).unwrap();
+        assert!(exists);
+        assert!(!saved.has_edits());
+        assert_eq!(saved.metadata.rating_override, Some(4));
+        assert_eq!(saved.metadata.group_id, Some(gid));
+        assert!(saved.metadata.group_cover);
         let _ = fs::remove_dir_all(folder);
     }
 }

@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
+use crate::core::collections::{self, CollectionRecord};
 use crate::core::fs_watch::RootWatcher;
 use crate::ui::folder_tree::{self, FolderTreeAction, TreeKind, TreeSelection, TreeState};
 use crate::ui::icons;
@@ -29,7 +30,30 @@ pub enum SidebarAction {
     OpenFile(PathBuf),
     NavigateFolder(PathBuf),
     NavigateRecentImports,
+    NavigateCollection(i64),
+    CreateCollection(String),
+    RenameCollection { id: i64, name: String },
+    DeleteCollection(i64),
     ShowInFileManager(PathBuf),
+}
+
+enum CollectionDialog {
+    None,
+    Create {
+        input: String,
+        error: Option<String>,
+        focus: bool,
+    },
+    Rename {
+        id: i64,
+        input: String,
+        error: Option<String>,
+        focus: bool,
+    },
+    ConfirmDelete {
+        id: i64,
+        name: String,
+    },
 }
 
 /// Left-sidebar navigation state.
@@ -57,6 +81,9 @@ pub struct SidebarState {
     recent_imports_count: usize,
     recent_imports_selected: bool,
     collections_open: bool,
+    collections: Vec<CollectionRecord>,
+    selected_collection: Option<i64>,
+    collection_dialog: CollectionDialog,
 }
 
 impl SidebarState {
@@ -90,6 +117,9 @@ impl SidebarState {
             recent_imports_count: 0,
             recent_imports_selected: false,
             collections_open: true,
+            collections: Vec::new(),
+            selected_collection: None,
+            collection_dialog: CollectionDialog::None,
         }
     }
 
@@ -97,9 +127,25 @@ impl SidebarState {
         self.recent_imports_count = count;
     }
 
+    pub fn set_collections(&mut self, collections: Vec<CollectionRecord>) {
+        if let Some(active) = self.selected_collection {
+            if !collections.iter().any(|c| c.id == active) {
+                self.selected_collection = None;
+            }
+        }
+        self.collections = collections;
+    }
+
     pub fn select_recent_imports(&mut self) {
         self.selected_folder = None;
+        self.selected_collection = None;
         self.recent_imports_selected = true;
+    }
+
+    pub fn select_collection(&mut self, id: i64) {
+        self.selected_folder = None;
+        self.recent_imports_selected = false;
+        self.selected_collection = Some(id);
     }
 
     /// Root folders, for the import dialog's destination list.
@@ -109,10 +155,6 @@ impl SidebarState {
 
     pub fn folders_only(&self) -> bool {
         self.folders_only
-    }
-
-    pub fn selected_file(&self) -> Option<&PathBuf> {
-        self.selected.as_ref()
     }
 
     pub fn selected_folder(&self) -> Option<&Path> {
@@ -134,8 +176,8 @@ impl SidebarState {
         }
     }
 
-    pub fn is_add_root_open(&self) -> bool {
-        self.add_root_open
+    pub fn is_modal_open(&self) -> bool {
+        self.add_root_open || !matches!(self.collection_dialog, CollectionDialog::None)
     }
 }
 
@@ -169,19 +211,31 @@ pub fn show(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAction
 
             ui.separator();
 
-            panel_header(ui, "Collections", &mut state.collections_open, false);
+            if panel_header(ui, "Collections", &mut state.collections_open, true) {
+                state.collection_dialog = CollectionDialog::Create {
+                    input: String::new(),
+                    error: None,
+                    focus: true,
+                };
+            }
             if state.collections_open {
-                ui.indent(egui::Id::new("sidebar-collections-body"), |ui| {
-                    ui.label(egui::RichText::new("Coming soon.").weak());
+                let body = ui.indent(egui::Id::new("sidebar-collections-body"), |ui| {
+                    collections_body(ui, state)
                 });
+                scrolled_action = scrolled_action.or(body.inner);
             }
 
             scrolled_action
         });
-    let action = scrolled.inner;
+    let mut action = scrolled.inner;
 
     if state.add_root_open {
         show_add_root_dialog(ui.ctx(), state);
+    }
+    if !matches!(state.collection_dialog, CollectionDialog::None) {
+        if let Some(dialog_action) = show_collection_dialog(ui.ctx(), state) {
+            action = Some(dialog_action);
+        }
     }
 
     action
@@ -252,6 +306,223 @@ fn panel_header(ui: &mut egui::Ui, title: &str, open: &mut bool, plus_enabled: b
     plus_clicked
 }
 
+fn collections_body(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAction> {
+    if state.collections.is_empty() {
+        ui.label(egui::RichText::new("No collections yet — click + to create one.").weak());
+        return None;
+    }
+    let mut action = None;
+    let mut open_rename: Option<(i64, String)> = None;
+    let mut open_delete: Option<(i64, String)> = None;
+    let snapshot: Vec<(i64, String, usize)> = state
+        .collections
+        .iter()
+        .map(|c| (c.id, c.name.clone(), c.paths.len()))
+        .collect();
+
+    for (id, name, count) in snapshot {
+        let is_selected = state.selected_collection == Some(id);
+        ui.horizontal(|ui| {
+            let row = ui
+                .add(egui::Button::selectable(is_selected, &name).truncate())
+                .on_hover_text(format!("{name} ({count})"));
+            if row.clicked() {
+                state.select_collection(id);
+                action = Some(SidebarAction::NavigateCollection(id));
+            }
+            row.context_menu(|ui| {
+                if ui.button("Rename…").clicked() {
+                    open_rename = Some((id, name.clone()));
+                    ui.close();
+                }
+                if ui
+                    .button(egui::RichText::new("Delete…").color(egui::Color32::LIGHT_RED))
+                    .clicked()
+                {
+                    open_delete = Some((id, name.clone()));
+                    ui.close();
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(count.to_string()).weak().small());
+            });
+        });
+    }
+
+    if let Some((id, name)) = open_rename {
+        state.collection_dialog = CollectionDialog::Rename {
+            id,
+            input: name,
+            error: None,
+            focus: true,
+        };
+    } else if let Some((id, name)) = open_delete {
+        state.collection_dialog = CollectionDialog::ConfirmDelete { id, name };
+    }
+    action
+}
+
+fn show_collection_dialog(
+    ctx: &egui::Context,
+    state: &mut SidebarState,
+) -> Option<SidebarAction> {
+    let mut emitted = None;
+    let mut close_dialog = false;
+
+    match &mut state.collection_dialog {
+        CollectionDialog::None => return None,
+        CollectionDialog::Create {
+            input,
+            error,
+            focus,
+        } => {
+            let modal =
+                egui::Modal::new(egui::Id::new("lowlab-sidebar-create-collection")).show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.heading("New Collection");
+                    ui.add_space(6.0);
+                    let mut commit = false;
+                    let response = ui.add(
+                        egui::TextEdit::singleline(input)
+                            .hint_text("Collection name")
+                            .desired_width(ui.available_width()),
+                    );
+                    if *focus {
+                        response.request_focus();
+                        *focus = false;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        commit = true;
+                    }
+                    if let Some(err) = error.as_deref() {
+                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                    }
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Create").clicked() {
+                            commit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            ui.close();
+                        }
+                    });
+                    if commit {
+                        match collections::validate_collection_name(input, &state.collections, None)
+                        {
+                            Ok(valid) => {
+                                emitted = Some(SidebarAction::CreateCollection(valid));
+                                ui.close();
+                            }
+                            Err(msg) => {
+                                *error = Some(msg);
+                            }
+                        }
+                    }
+                });
+            if modal.should_close() || emitted.is_some() {
+                close_dialog = true;
+            }
+        }
+        CollectionDialog::Rename {
+            id,
+            input,
+            error,
+            focus,
+        } => {
+            let target_id = *id;
+            let modal =
+                egui::Modal::new(egui::Id::new("lowlab-sidebar-rename-collection")).show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.heading("Rename Collection");
+                    ui.add_space(6.0);
+                    let mut commit = false;
+                    let response = ui.add(
+                        egui::TextEdit::singleline(input)
+                            .hint_text("Collection name")
+                            .desired_width(ui.available_width()),
+                    );
+                    if *focus {
+                        response.request_focus();
+                        *focus = false;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        commit = true;
+                    }
+                    if let Some(err) = error.as_deref() {
+                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                    }
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Rename").clicked() {
+                            commit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            ui.close();
+                        }
+                    });
+                    if commit {
+                        match collections::validate_collection_name(
+                            input,
+                            &state.collections,
+                            Some(target_id),
+                        ) {
+                            Ok(valid) => {
+                                emitted = Some(SidebarAction::RenameCollection {
+                                    id: target_id,
+                                    name: valid,
+                                });
+                                ui.close();
+                            }
+                            Err(msg) => {
+                                *error = Some(msg);
+                            }
+                        }
+                    }
+                });
+            if modal.should_close() || emitted.is_some() {
+                close_dialog = true;
+            }
+        }
+        CollectionDialog::ConfirmDelete { id, name } => {
+            let target_id = *id;
+            let label = name.clone();
+            let modal =
+                egui::Modal::new(egui::Id::new("lowlab-sidebar-delete-collection")).show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.heading("Delete Collection");
+                    ui.add_space(4.0);
+                    ui.label(format!("Delete collection \"{label}\"?"));
+                    ui.label(
+                        egui::RichText::new("Image files on disk will not be modified or deleted.")
+                            .weak()
+                            .small(),
+                    );
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(egui::RichText::new("Delete").color(egui::Color32::LIGHT_RED))
+                            .clicked()
+                        {
+                            emitted = Some(SidebarAction::DeleteCollection(target_id));
+                            ui.close();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+            if modal.should_close() || emitted.is_some() {
+                close_dialog = true;
+            }
+        }
+    }
+
+    if close_dialog {
+        state.collection_dialog = CollectionDialog::None;
+    }
+    emitted
+}
+
 fn folders_body(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAction> {
     if state.roots.is_empty() {
         ui.label(egui::RichText::new("No root folders yet — click + to add one.").weak());
@@ -289,6 +560,7 @@ fn apply_tree_action(state: &mut SidebarState, action: FolderTreeAction) -> Opti
         FolderTreeAction::Navigate(path) => {
             state.selected_folder = Some(path.clone());
             state.recent_imports_selected = false;
+            state.selected_collection = None;
             Some(SidebarAction::NavigateFolder(path))
         }
         FolderTreeAction::SelectDestination(_) => None, // only used by Import
@@ -414,5 +686,39 @@ mod tests {
         state.select_recent_imports();
         assert!(state.recent_imports_selected);
         assert_eq!(state.selected_folder(), None);
+    }
+
+    #[test]
+    fn collections_render_and_selection_is_mutually_exclusive_with_recent_imports() {
+        let ctx = test_ctx();
+        let mut state = SidebarState::new(ctx.clone(), Vec::new(), false);
+        state.set_collections(vec![CollectionRecord {
+            id: 42,
+            name: "Portfolio".to_string(),
+            paths: vec![PathBuf::from("/p/a.nef"), PathBuf::from("/p/b.nef")],
+        }]);
+        state.select_collection(42);
+        assert_eq!(state.selected_collection, Some(42));
+        assert!(!state.recent_imports_selected);
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(260.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::Panel::left("sidebar-col-test")
+                .exact_size(240.0)
+                .show(ui, |ui| {
+                    let _ = show(ui, &mut state);
+                });
+        });
+        output.textures_delta.clear();
+
+        // Removing the active collection clears `selected_collection`.
+        state.set_collections(Vec::new());
+        assert_eq!(state.selected_collection, None);
     }
 }

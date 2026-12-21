@@ -29,6 +29,8 @@ pub struct WorkingSetSummary {
     pub is_loading: bool,
     /// True when the active Library Source is the Recent Import Session.
     pub is_recent_imports: bool,
+    /// True when the active Library Source is a user Collection.
+    pub is_collection: bool,
 }
 
 impl WorkingSetSummary {
@@ -187,6 +189,13 @@ pub fn show_empty_recovery(
                 "Import photos from a drive or select a folder in Library."
             };
             ("No recently imported photos".to_string(), hint.to_string(), false)
+        } else if summary.is_collection {
+            let source = summary.source_label.as_deref().unwrap_or("This Collection");
+            (
+                format!("{source} has no images"),
+                "Add photos to this Collection from Library.".to_string(),
+                false,
+            )
         } else {
             let source = summary.source_label.as_deref().unwrap_or("This folder");
             let hint = if stage == Stage::Cull {

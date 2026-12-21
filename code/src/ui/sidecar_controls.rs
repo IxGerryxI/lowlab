@@ -1,14 +1,22 @@
-//! Per-image rating controls.
+//! Per-image rating controls (Library right sidebar & Develop compact bar)
+//! and Develop `0`–`5` keyboard shortcuts.
 
 use eframe::egui;
 
 use crate::core::sidecar::ImageSidecar;
+
+/// Height reserved for the compact rating strip between the Develop viewport
+/// and the filmstrip.
+pub const DEVELOP_RATING_BAR_HEIGHT: f32 = 26.0;
+
+const STAR_ACTIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xB4, 0x00);
 
 #[derive(Default)]
 pub struct SidecarUiResult {
     pub changed: bool,
 }
 
+/// Library right-sidebar rating section.
 pub fn show(
     ui: &mut egui::Ui,
     sidecar: Option<&mut ImageSidecar>,
@@ -36,59 +44,169 @@ pub fn show(
     };
 
     let mut result = SidecarUiResult::default();
-    let rating = sidecar
-        .metadata
-        .rating_override
-        .unwrap_or_else(|| embedded_rating.unwrap_or(0));
     ui.horizontal(|ui| {
-        // Compact, frameless stars: the app-wide button padding would
-        // otherwise spread them out and draw button frames.
-        ui.spacing_mut().button_padding = egui::vec2(2.0, 0.0);
-        ui.spacing_mut().item_spacing.x = 0.0;
-
-        let label_response = ui
-            .add(
-                egui::Label::new(egui::RichText::new("Rating").size(13.5))
-                    .sense(egui::Sense::click()),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Double-click to clear rating");
-        if label_response.double_clicked() {
-            let _ = sidecar.set_rating_override(Some(0));
+        if show_star_row(ui, sidecar, embedded_rating, false) {
             result.changed = true;
-        }
-        ui.add_space(6.0);
-        for star in 1..=5 {
-            let set = star <= rating;
-            let color = if set {
-                egui::Color32::from_rgb(0xE0, 0xB4, 0x00)
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            let text = if set { "★" } else { "☆" };
-            let tooltip = if star == 1 {
-                "Set 1 star (double-click to clear)".to_string()
-            } else {
-                format!("Set {star} stars (double-click to clear)")
-            };
-            let response = ui
-                .add(
-                    egui::Button::new(egui::RichText::new(text).size(18.0).color(color))
-                        .frame(false),
-                )
-                .on_hover_text(tooltip);
-            if apply_star_interaction(
-                sidecar,
-                star,
-                response.clicked(),
-                response.double_clicked(),
-            ) {
-                result.changed = true;
-            }
         }
     });
 
     result
+}
+
+/// Compact centered rating row rendered between the Develop viewport and the
+/// filmstrip. Handles both pointer interaction and read-only/loading feedback.
+pub fn show_compact_bar(
+    ui: &mut egui::Ui,
+    sidecar: Option<&mut ImageSidecar>,
+    loading: bool,
+    error: Option<&str>,
+    save_error: Option<&str>,
+    embedded_rating: Option<u8>,
+) -> SidecarUiResult {
+    let mut result = SidecarUiResult::default();
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), DEVELOP_RATING_BAR_HEIGHT),
+        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+        |ui| {
+            ui.horizontal(|ui| {
+                if loading {
+                    ui.add(egui::Spinner::new().size(13.0));
+                    ui.label(egui::RichText::new("Loading sidecar…").small().weak());
+                    return;
+                }
+                if let Some(error) = error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, "Sidecar is read-only")
+                        .on_hover_text(error);
+                    return;
+                }
+                let Some(sidecar) = sidecar else {
+                    return;
+                };
+                if show_star_row(ui, sidecar, embedded_rating, true) {
+                    result.changed = true;
+                }
+                if let Some(save_error) = save_error {
+                    ui.add_space(10.0);
+                    ui.colored_label(egui::Color32::LIGHT_RED, "Save failed")
+                        .on_hover_text(save_error);
+                }
+            });
+        },
+    );
+    result
+}
+
+/// Returns `Some(0..=5)` when an unmodified digit key `0`–`5` is pressed while
+/// no modal dialog or text/numeric input holds keyboard focus.
+/// Never intercepts `Ctrl`/`Cmd`/`Alt` shortcuts (e.g. `Ctrl+0..5` stage rail).
+pub fn rating_shortcut_from_ctx(ctx: &egui::Context, modal_open: bool) -> Option<u8> {
+    if modal_open || ctx.egui_wants_keyboard_input() {
+        return None;
+    }
+    ctx.input(rating_shortcut_from_input)
+}
+
+fn rating_shortcut_from_input(input: &egui::InputState) -> Option<u8> {
+    if input.modifiers.command || input.modifiers.ctrl || input.modifiers.alt {
+        return None;
+    }
+    for (key, rating) in [
+        (egui::Key::Num0, 0u8),
+        (egui::Key::Num1, 1),
+        (egui::Key::Num2, 2),
+        (egui::Key::Num3, 3),
+        (egui::Key::Num4, 4),
+        (egui::Key::Num5, 5),
+    ] {
+        if key_pressed_unmodified(input, key) {
+            return Some(rating);
+        }
+    }
+    None
+}
+
+fn key_pressed_unmodified(input: &egui::InputState, key: egui::Key) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: event_key,
+                pressed: true,
+                modifiers,
+                ..
+            } if *event_key == key && !modifiers.command && !modifiers.ctrl && !modifiers.alt
+        )
+    })
+}
+
+fn show_star_row(
+    ui: &mut egui::Ui,
+    sidecar: &mut ImageSidecar,
+    embedded_rating: Option<u8>,
+    include_shortcut_hint: bool,
+) -> bool {
+    let mut changed = false;
+    let rating = sidecar
+        .metadata
+        .rating_override
+        .unwrap_or_else(|| embedded_rating.unwrap_or(0));
+
+    // Compact, frameless stars: the app-wide button padding would
+    // otherwise spread them out and draw button frames.
+    ui.spacing_mut().button_padding = egui::vec2(2.0, 0.0);
+    ui.spacing_mut().item_spacing.x = 0.0;
+
+    let label_tooltip = if include_shortcut_hint {
+        "Double-click or press 0 to clear rating"
+    } else {
+        "Double-click to clear rating"
+    };
+    let label_response = ui
+        .add(
+            egui::Label::new(egui::RichText::new("Rating").size(13.5))
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label_tooltip);
+    if label_response.double_clicked() {
+        let _ = sidecar.set_rating_override(Some(0));
+        changed = true;
+    }
+    ui.add_space(6.0);
+    for star in 1..=5 {
+        let set = star <= rating;
+        let color = if set {
+            STAR_ACTIVE_COLOR
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let text = if set { "★" } else { "☆" };
+        let tooltip = star_tooltip(star, include_shortcut_hint);
+        let response = ui
+            .add(
+                egui::Button::new(egui::RichText::new(text).size(18.0).color(color))
+                    .frame(false),
+            )
+            .on_hover_text(tooltip);
+        if apply_star_interaction(
+            sidecar,
+            star,
+            response.clicked(),
+            response.double_clicked(),
+        ) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn star_tooltip(star: u8, include_shortcut_hint: bool) -> String {
+    let noun = if star == 1 { "star" } else { "stars" };
+    if include_shortcut_hint {
+        format!("Set {star} {noun} (key {star} · double-click or 0 to clear)")
+    } else {
+        format!("Set {star} {noun} (double-click to clear)")
+    }
 }
 
 fn apply_star_interaction(
@@ -112,6 +230,16 @@ fn apply_star_interaction(
 mod tests {
     use super::*;
 
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
     #[test]
     fn single_click_sets_star_and_double_click_clears_rating() {
         let mut sidecar = ImageSidecar::new();
@@ -124,5 +252,53 @@ mod tests {
         // On the second click of a double-click egui reports both clicked and double_clicked.
         assert!(apply_star_interaction(&mut sidecar, 4, true, true));
         assert_eq!(sidecar.metadata.rating_override, Some(0));
+    }
+
+    #[test]
+    fn rating_shortcut_handles_unmodified_digits_and_ignores_modifiers_and_modals() {
+        let ctx = egui::Context::default();
+        let run_key = |key: egui::Key, modifiers: egui::Modifiers, modal_open: bool| -> Option<u8> {
+            let input = egui::RawInput {
+                events: vec![key_event(key, modifiers)],
+                ..egui::RawInput::default()
+            };
+            let mut got = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                got = rating_shortcut_from_ctx(ui.ctx(), modal_open);
+            });
+            output.textures_delta.clear();
+            got
+        };
+
+        // Unmodified 0..=5 map to ratings 0..=5.
+        for (key, expected) in [
+            (egui::Key::Num0, 0),
+            (egui::Key::Num1, 1),
+            (egui::Key::Num2, 2),
+            (egui::Key::Num3, 3),
+            (egui::Key::Num4, 4),
+            (egui::Key::Num5, 5),
+        ] {
+            assert_eq!(
+                run_key(key, egui::Modifiers::NONE, false),
+                Some(expected),
+                "expected rating {expected} for {key:?}"
+            );
+        }
+
+        // Ctrl/Cmd/Alt modifiers must never trigger ratings (preserves Ctrl+0..5 stage rail).
+        for modifiers in [
+            egui::Modifiers::COMMAND,
+            egui::Modifiers::CTRL,
+            egui::Modifiers::ALT,
+        ] {
+            assert_eq!(run_key(egui::Key::Num4, modifiers, false), None);
+        }
+
+        // Modal dialogs suppress rating shortcuts.
+        assert_eq!(run_key(egui::Key::Num3, egui::Modifiers::NONE, true), None);
+
+        // Digit 6 is outside 0..=5 and ignored.
+        assert_eq!(run_key(egui::Key::Num6, egui::Modifiers::NONE, false), None);
     }
 }

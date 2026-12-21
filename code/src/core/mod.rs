@@ -2,6 +2,7 @@
 //! (AGENTS.md architecture).
 
 mod app_state;
+pub mod collections;
 pub mod export;
 pub mod export_metadata;
 pub mod export_presets;
@@ -10,6 +11,7 @@ pub mod gps;
 pub mod import;
 pub mod import_history;
 pub mod lens_db;
+pub mod library_groups;
 pub mod loader;
 pub mod map_tiles;
 pub mod pipeline_bridge;

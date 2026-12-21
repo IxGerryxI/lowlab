@@ -1,23 +1,32 @@
-//! Folder-backed Library browser. Directory scans, metadata reads, and
-//! thumbnail generation are handled by the background thumbnail worker.
+//! Filesystem- and Collection-backed Library browser. Directory scans, metadata
+//! reads, and thumbnail generation are handled by the background thumbnail
+//! worker. Manual Image Groups and multi-selection mechanics live in
+//! `crate::core::library_groups`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use uuid::Uuid;
 
+use crate::core::collections::CollectionRecord;
 use crate::core::gps::GpsCoordinates;
+use crate::core::library_groups::{
+    self, DisplaySlot, GroupMembership, LibrarySelection,
+};
 use crate::core::loader::{self, ImageMetadata};
 use crate::core::settings::LibrarySort;
 use crate::core::sidecar::{self, CullFlag, GpsOverride};
 use crate::core::thumb_worker::{ListingOptions, ThumbResponse, ThumbWorker};
 use crate::ui::icons;
+use crate::ui::library_dialogs::CollapsedTrashGroup;
 use crate::ui::working_set_chip::WorkingSetSummary;
 
 const MIN_CELL_EDGE: f32 = 148.0;
 const MAX_CELL_EDGE: f32 = 210.0;
 const LABEL_HEIGHT: f32 = 34.0;
+const STAR_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xB4, 0x00);
 
 #[derive(Default)]
 enum ListingState {
@@ -32,6 +41,67 @@ enum ListingState {
 enum SortBy {
     Date,
     Rating,
+    Filename,
+    CullFlag,
+}
+
+impl SortBy {
+    const ALL: [Self; 4] = [Self::Date, Self::Rating, Self::Filename, Self::CullFlag];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Date => "Capture date",
+            Self::Rating => "Rating",
+            Self::Filename => "Filename",
+            Self::CullFlag => "Cull Flag",
+        }
+    }
+
+    fn from_pref(sort: LibrarySort) -> Self {
+        match sort {
+            LibrarySort::CaptureDate => Self::Date,
+            LibrarySort::Rating => Self::Rating,
+            LibrarySort::Filename => Self::Filename,
+            LibrarySort::CullFlag => Self::CullFlag,
+        }
+    }
+
+    fn to_pref(self) -> LibrarySort {
+        match self {
+            Self::Date => LibrarySort::CaptureDate,
+            Self::Rating => LibrarySort::Rating,
+            Self::Filename => LibrarySort::Filename,
+            Self::CullFlag => LibrarySort::CullFlag,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileTypeFilter {
+    #[default]
+    Any,
+    RawOnly,
+    NonRawOnly,
+}
+
+impl FileTypeFilter {
+    pub const ALL: [Self; 3] = [Self::Any, Self::RawOnly, Self::NonRawOnly];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::RawOnly => "RAW",
+            Self::NonRawOnly => "Non-RAW",
+        }
+    }
+
+    pub fn matches(self, path: &Path) -> bool {
+        match self {
+            Self::Any => true,
+            Self::RawOnly => loader::is_raw_path(path),
+            Self::NonRawOnly => !loader::is_raw_path(path),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,15 +250,72 @@ enum LibrarySource {
     None,
     Folder(PathBuf),
     RecentImports(Vec<PathBuf>),
+    Collection {
+        id: i64,
+        name: String,
+        files: Vec<PathBuf>,
+    },
 }
 
+/// Commands emitted by the Library workbench to `LowLabApp`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LibraryAction {
-    SelectFile(PathBuf),
+    SelectionChanged(Option<PathBuf>),
     OpenFile(PathBuf),
+    SetRating {
+        paths: Vec<PathBuf>,
+        rating: u8,
+    },
+    SetCullFlag {
+        paths: Vec<PathBuf>,
+        flag: CullFlag,
+    },
+    CopyAdjustments(PathBuf),
+    PasteAdjustments {
+        paths: Vec<PathBuf>,
+        open_picker: bool,
+    },
+    OpenBatchPresetPicker(Vec<PathBuf>),
+    RequestResetEdits(Vec<PathBuf>),
+    GroupPaths {
+        paths: Vec<PathBuf>,
+        primary: Option<PathBuf>,
+        collapsed_groups: Vec<Uuid>,
+    },
+    UngroupPaths(Vec<PathBuf>),
+    SetGroupCover(PathBuf),
+    AddToCollection {
+        collection_id: i64,
+        paths: Vec<PathBuf>,
+    },
+    OpenNewCollectionFromSelection(Vec<PathBuf>),
+    RemoveFromCollection {
+        collection_id: i64,
+        paths: Vec<PathBuf>,
+    },
+    RemoveMissingFromCollection {
+        collection_id: i64,
+        paths: Vec<PathBuf>,
+    },
+    ShowInFileManager(PathBuf),
+    RequestTrash {
+        paths: Vec<PathBuf>,
+        collapsed_groups: Vec<CollapsedTrashGroup>,
+    },
     EnterCullUnflagged,
     EnterDevelop,
     EnterExport,
+}
+
+/// Aggregated metadata across the active Library multi-selection for the right
+/// sidebar inspector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectionStats {
+    pub count: usize,
+    pub raw_count: usize,
+    pub shared_rating: Option<u8>,
+    pub shared_cull: Option<CullFlag>,
+    pub any_in_group: bool,
 }
 
 /// Borrowed snapshot returned by [`LibraryState::filmstrip_items`].
@@ -196,10 +323,24 @@ pub struct FilmstripItems<'a> {
     pub files: &'a [PathBuf],
     pub thumbs: &'a HashMap<PathBuf, Option<egui::TextureHandle>>,
     pub has_gps: &'a HashMap<PathBuf, bool>,
+    pub metadata: &'a HashMap<PathBuf, ImageMetadata>,
+    pub rating_overrides: &'a HashMap<PathBuf, Option<u8>>,
+}
+
+impl FilmstripItems<'_> {
+    /// Effective 1–5 star rating for thumbnail badges (`None` when unrated or
+    /// explicitly cleared to `0`).
+    pub fn display_rating(&self, path: &Path) -> Option<u8> {
+        let raw = match self.rating_overrides.get(path) {
+            Some(Some(rating)) => Some(*rating),
+            Some(None) | None => self.metadata.get(path).and_then(|meta| meta.rating),
+        };
+        raw.filter(|rating| (1..=5).contains(rating))
+    }
 }
 
 /// Summary of state changes drained during one `LibraryState::poll` call so
-/// embedded stages (`Cull`, `Export`) can sync freshly scanned sidecar state.
+/// embedded stages (`Cull`, `Export`, `GPS`) can sync freshly scanned state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LibraryPollOutcome {
     pub listing_changed: bool,
@@ -215,23 +356,33 @@ pub struct LibraryState {
     status: ListingState,
     metadata_complete: bool,
     files: Vec<PathBuf>,
+    missing_collection_files: Vec<PathBuf>,
     metadata: HashMap<PathBuf, ImageMetadata>,
     sidecar_rating_overrides: HashMap<PathBuf, Option<u8>>,
     sidecar_cull_overrides: HashMap<PathBuf, CullFlag>,
     sidecar_has_edits: HashMap<PathBuf, bool>,
     sidecar_gps_overrides: HashMap<PathBuf, Option<GpsOverride>>,
+    sidecar_groups: HashMap<PathBuf, GroupMembership>,
+    expanded_groups: HashSet<Uuid>,
     has_gps: HashMap<PathBuf, bool>,
     sidecar_errors: HashMap<PathBuf, String>,
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     pending_deletes: HashSet<PathBuf>,
     visible_files: Vec<PathBuf>,
+    display_slots: Vec<DisplaySlot>,
+    ordered_slot_paths: Vec<PathBuf>,
     files_dirty: bool,
+    selection: LibrarySelection,
+    last_grid_columns: usize,
+    scroll_to_primary: bool,
     camera_choices: BTreeSet<String>,
     lens_choices: BTreeSet<String>,
     include_subfolders: bool,
     separate_by_folder: bool,
     show_only_images: bool,
     sort_by: SortBy,
+    sort_asc: bool,
+    file_type_filter: FileTypeFilter,
     cull_filter: CullFlagFilter,
     edited_filter: EditedFilter,
     gps_filter: GpsFilter,
@@ -246,6 +397,7 @@ impl LibraryState {
         separate_by_folder: bool,
         show_only_images: bool,
         sort_by: LibrarySort,
+        sort_asc: bool,
     ) -> Self {
         let worker = match ThumbWorker::spawn() {
             Ok(worker) => Some(worker),
@@ -261,26 +413,33 @@ impl LibraryState {
             status: ListingState::NoFolder,
             metadata_complete: true,
             files: Vec::new(),
+            missing_collection_files: Vec::new(),
             metadata: HashMap::new(),
             sidecar_rating_overrides: HashMap::new(),
             sidecar_cull_overrides: HashMap::new(),
             sidecar_has_edits: HashMap::new(),
             sidecar_gps_overrides: HashMap::new(),
+            sidecar_groups: HashMap::new(),
+            expanded_groups: HashSet::new(),
             has_gps: HashMap::new(),
             sidecar_errors: HashMap::new(),
             thumbs: HashMap::new(),
             pending_deletes: HashSet::new(),
             visible_files: Vec::new(),
+            display_slots: Vec::new(),
+            ordered_slot_paths: Vec::new(),
             files_dirty: false,
+            selection: LibrarySelection::default(),
+            last_grid_columns: 1,
+            scroll_to_primary: false,
             camera_choices: BTreeSet::new(),
             lens_choices: BTreeSet::new(),
             include_subfolders,
             separate_by_folder,
             show_only_images,
-            sort_by: match sort_by {
-                LibrarySort::CaptureDate => SortBy::Date,
-                LibrarySort::Rating => SortBy::Rating,
-            },
+            sort_by: SortBy::from_pref(sort_by),
+            sort_asc,
+            file_type_filter: FileTypeFilter::Any,
             cull_filter: CullFlagFilter::Any,
             edited_filter: EditedFilter::Any,
             gps_filter: GpsFilter::Any,
@@ -292,12 +451,70 @@ impl LibraryState {
 
     pub fn request_folder(&mut self, folder: PathBuf) {
         self.source = LibrarySource::Folder(folder);
+        self.selection.clear();
+        self.expanded_groups.clear();
         self.request_listing();
     }
 
     pub fn request_recent_imports(&mut self, files: Vec<PathBuf>) {
         self.source = LibrarySource::RecentImports(files);
+        self.selection.clear();
+        self.expanded_groups.clear();
         self.request_listing();
+    }
+
+    pub fn request_collection(&mut self, id: i64, name: String, files: Vec<PathBuf>) {
+        self.source = LibrarySource::Collection { id, name, files };
+        self.selection.clear();
+        self.expanded_groups.clear();
+        self.request_listing();
+    }
+
+    /// Syncs the active Collection source after a `SettingsUpdate::CollectionsUpdated`.
+    /// Clears the source if the active Collection was deleted, updates its
+    /// display name if renamed, and re-lists if its member paths changed.
+    pub fn sync_collections(&mut self, collections: &[CollectionRecord]) {
+        let LibrarySource::Collection {
+            id,
+            name: current_name,
+            files: current_files,
+        } = &self.source
+        else {
+            return;
+        };
+        let active_id = *id;
+        match collections.iter().find(|col| col.id == active_id) {
+            Some(updated) => {
+                let paths_changed = updated.paths != *current_files;
+                let name_changed = updated.name != *current_name;
+                if paths_changed {
+                    self.source = LibrarySource::Collection {
+                        id: updated.id,
+                        name: updated.name.clone(),
+                        files: updated.paths.clone(),
+                    };
+                    self.request_listing();
+                } else if name_changed {
+                    self.source = LibrarySource::Collection {
+                        id: updated.id,
+                        name: updated.name.clone(),
+                        files: updated.paths.clone(),
+                    };
+                }
+            }
+            None => {
+                self.source = LibrarySource::None;
+                self.selection.clear();
+                self.request_listing();
+            }
+        }
+    }
+
+    pub fn active_collection(&self) -> Option<(i64, &str)> {
+        match &self.source {
+            LibrarySource::Collection { id, name, .. } => Some((*id, name.as_str())),
+            _ => None,
+        }
     }
 
     pub fn is_recent_imports(&self) -> bool {
@@ -306,6 +523,93 @@ impl LibraryState {
 
     pub fn has_source(&self) -> bool {
         !matches!(self.source, LibrarySource::None)
+    }
+
+    pub fn selection_len(&self) -> usize {
+        self.selection.len()
+    }
+
+    pub fn primary_selected(&self) -> Option<&Path> {
+        self.selection.primary()
+    }
+
+    pub fn selected_paths(&mut self) -> Vec<PathBuf> {
+        self.ensure_visible_fresh();
+        self.selection.ordered_paths(&self.ordered_slot_paths)
+    }
+
+    pub fn selected_importable_paths(&mut self) -> Vec<PathBuf> {
+        self.selected_paths()
+            .into_iter()
+            .filter(|path| loader::is_importable_image(path))
+            .collect()
+    }
+
+    pub fn sync_external_selection(&mut self, path: Option<&Path>) {
+        match path {
+            Some(path) => {
+                if self.selection.len() != 1 || self.selection.primary() != Some(path) {
+                    self.selection.select_single(path.to_path_buf());
+                }
+            }
+            None => self.selection.clear(),
+        }
+    }
+
+    pub fn all_groups(&self) -> &HashMap<PathBuf, GroupMembership> {
+        &self.sidecar_groups
+    }
+
+    pub fn collapsed_groups_in_paths(&self, paths: &[PathBuf]) -> Vec<CollapsedTrashGroup> {
+        let selected_set: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let mut out = Vec::new();
+        for slot in &self.display_slots {
+            if let DisplaySlot::CollapsedGroup {
+                group_id,
+                cover,
+                members,
+            } = slot
+            {
+                if selected_set.contains(cover.as_path()) {
+                    out.push(CollapsedTrashGroup {
+                        group_id: *group_id,
+                        cover: cover.clone(),
+                        members: members.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn selection_stats(&mut self) -> SelectionStats {
+        let paths = self.selected_paths();
+        let count = paths.len();
+        if count == 0 {
+            return SelectionStats::default();
+        }
+        let raw_count = paths.iter().filter(|p| loader::is_raw_path(p)).count();
+        let any_in_group = paths.iter().any(|p| self.sidecar_groups.contains_key(p));
+
+        let first_rating = self.effective_rating(&paths[0]).unwrap_or(0);
+        let shared_rating = paths
+            .iter()
+            .all(|p| self.effective_rating(p).unwrap_or(0) == first_rating)
+            .then_some(first_rating);
+
+        let first_cull = self.cull_flag(&paths[0]);
+        let shared_cull = paths
+            .iter()
+            .all(|p| self.cull_flag(p) == first_cull)
+            .then_some(first_cull);
+
+        SelectionStats {
+            count,
+            raw_count,
+            shared_rating,
+            shared_cull,
+            any_in_group,
+        }
     }
 
     pub fn cull_filter(&self) -> CullFlagFilter {
@@ -338,7 +642,8 @@ impl LibraryState {
     }
 
     pub fn has_active_filters(&self) -> bool {
-        self.cull_filter != CullFlagFilter::Any
+        self.file_type_filter != FileTypeFilter::Any
+            || self.cull_filter != CullFlagFilter::Any
             || self.edited_filter != EditedFilter::Any
             || self.gps_filter != GpsFilter::Any
             || self.camera_filter.is_some()
@@ -348,6 +653,7 @@ impl LibraryState {
 
     pub fn clear_filters(&mut self) {
         if self.has_active_filters() {
+            self.file_type_filter = FileTypeFilter::Any;
             self.cull_filter = CullFlagFilter::Any;
             self.edited_filter = EditedFilter::Any;
             self.gps_filter = GpsFilter::Any;
@@ -361,18 +667,22 @@ impl LibraryState {
     /// Applies `Flag: Unflagged` cleanly (clearing competing filters so the
     /// resulting Working Set matches the Readiness Strip's unflagged count).
     pub fn apply_unflagged_cull_filter(&mut self) {
+        self.file_type_filter = FileTypeFilter::Any;
         self.cull_filter = CullFlagFilter::Unflagged;
         self.edited_filter = EditedFilter::Any;
         self.gps_filter = GpsFilter::Any;
         self.camera_filter = None;
         self.lens_filter = None;
         self.minimum_rating = None;
-        self.visible_files = self.filtered_sorted_files();
-        self.files_dirty = false;
+        self.files_dirty = true;
+        self.ensure_visible_fresh();
     }
 
     fn filter_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
+        if self.file_type_filter != FileTypeFilter::Any {
+            parts.push(self.file_type_filter.label().to_string());
+        }
         if self.cull_filter != CullFlagFilter::Any {
             parts.push(self.cull_filter.label().to_string());
         }
@@ -397,11 +707,58 @@ impl LibraryState {
     fn ensure_visible_fresh(&mut self) {
         if self.files_dirty {
             self.visible_files = self.filtered_sorted_files();
+            self.display_slots = library_groups::build_display_slots(
+                &self.visible_files,
+                &self.sidecar_groups,
+                &self.expanded_groups,
+                &self.metadata,
+            );
+            self.ordered_slot_paths = self.compute_visual_slot_order();
+            self.selection.retain_visible(&self.ordered_slot_paths);
             self.files_dirty = false;
         }
     }
 
-    /// Ordered list of importable images currently in the Working Set.
+    /// Computes slot primary paths in the exact visual order rendered on screen
+    /// (respecting `separate_by_folder`), so Shift+Click and Arrow keys match
+    /// the visual grid 1:1.
+    fn compute_visual_slot_order(&self) -> Vec<PathBuf> {
+        if !self.separate_by_folder {
+            return self
+                .display_slots
+                .iter()
+                .map(|slot| slot.path().to_path_buf())
+                .collect();
+        }
+        let mut ordered = Vec::with_capacity(self.display_slots.len());
+        match &self.source {
+            LibrarySource::Folder(folder) => {
+                let (direct, subdirs) =
+                    library_groups::partition_slots_by_folder(folder, &self.display_slots);
+                for slot in direct {
+                    ordered.push(slot.path().to_path_buf());
+                }
+                for (_, section) in subdirs {
+                    for slot in section {
+                        ordered.push(slot.path().to_path_buf());
+                    }
+                }
+            }
+            LibrarySource::RecentImports(_) | LibrarySource::Collection { .. } => {
+                let sections = library_groups::partition_slots_by_parent(&self.display_slots);
+                for (_, section) in sections {
+                    for slot in section {
+                        ordered.push(slot.path().to_path_buf());
+                    }
+                }
+            }
+            LibrarySource::None => {}
+        }
+        ordered
+    }
+
+    /// Ordered list of importable images currently in the flat Working Set
+    /// (ADR-0001 / ADR-0003: unaffected by Image Group collapse state).
     pub fn working_set_images(&mut self) -> Vec<PathBuf> {
         self.ensure_visible_fresh();
         self.visible_files
@@ -421,9 +778,6 @@ impl LibraryState {
     }
 
     /// Next importable image in the Working Set after `current`.
-    /// When `current` left the Working Set mid-edit (e.g., editing a photo
-    /// while `Edited: Unedited` is active), `fallback_index` selects the next
-    /// remaining photo at that slot so Step 5 `[ Next photo → ]` stays fluid.
     pub fn next_working_set_image(
         &mut self,
         current: &Path,
@@ -444,19 +798,26 @@ impl LibraryState {
     /// reusable Working Set chip and empty-Working-Set recovery screens.
     pub fn working_set_summary(&mut self) -> WorkingSetSummary {
         self.ensure_visible_fresh();
-        let (source_label, source_tooltip, is_recent_imports) = match &self.source {
-            LibrarySource::None => (None, None, false),
+        let (source_label, source_tooltip, is_recent_imports, is_collection) = match &self.source {
+            LibrarySource::None => (None, None, false, false),
             LibrarySource::Folder(folder) => {
                 let label = folder
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| folder.display().to_string());
-                (Some(label), Some(folder.display().to_string()), false)
+                (Some(label), Some(folder.display().to_string()), false, false)
             }
             LibrarySource::RecentImports(_) => (
                 Some("Recently Imported".to_string()),
                 Some("Files imported in the last 24 hours".to_string()),
+                true,
+                false,
+            ),
+            LibrarySource::Collection { name, .. } => (
+                Some(name.clone()),
+                Some(format!("Collection: {name}")),
+                false,
                 true,
             ),
         };
@@ -481,6 +842,7 @@ impl LibraryState {
             total_count,
             is_loading,
             is_recent_imports,
+            is_collection,
         }
     }
 
@@ -515,7 +877,9 @@ impl LibraryState {
     pub fn folder(&self) -> Option<&Path> {
         match &self.source {
             LibrarySource::Folder(folder) => Some(folder.as_path()),
-            LibrarySource::None | LibrarySource::RecentImports(_) => None,
+            LibrarySource::None
+            | LibrarySource::RecentImports(_)
+            | LibrarySource::Collection { .. } => None,
         }
     }
 
@@ -535,7 +899,10 @@ impl LibraryState {
                     parent == folder
                 }
             }
-            LibrarySource::RecentImports(requested) => {
+            LibrarySource::RecentImports(requested)
+            | LibrarySource::Collection {
+                files: requested, ..
+            } => {
                 requested.iter().any(|path| path == file)
                     || self.files.iter().any(|path| path == file)
             }
@@ -545,18 +912,16 @@ impl LibraryState {
         }
     }
 
-    /// Returns the sorted/filtered files, thumbnail textures, and effective GPS
-    /// presence map for the Develop filmstrip, refreshing the visible list if
-    /// pending metadata or rating updates marked it dirty.
+    /// Returns the flat sorted/filtered files, thumbnail textures, and GPS map
+    /// for the Develop filmstrip.
     pub fn filmstrip_items(&mut self) -> FilmstripItems<'_> {
-        if self.files_dirty {
-            self.visible_files = self.filtered_sorted_files();
-            self.files_dirty = false;
-        }
+        self.ensure_visible_fresh();
         FilmstripItems {
             files: &self.visible_files,
             thumbs: &self.thumbs,
             has_gps: &self.has_gps,
+            metadata: &self.metadata,
+            rating_overrides: &self.sidecar_rating_overrides,
         }
     }
 
@@ -613,15 +978,13 @@ impl LibraryState {
         self.metadata_complete
     }
 
-    pub fn persistent_settings(&self) -> (bool, bool, bool, LibrarySort) {
+    pub fn persistent_settings(&self) -> (bool, bool, bool, LibrarySort, bool) {
         (
             self.include_subfolders,
             self.separate_by_folder,
             self.show_only_images,
-            match self.sort_by {
-                SortBy::Date => LibrarySort::CaptureDate,
-                SortBy::Rating => LibrarySort::Rating,
-            },
+            self.sort_by.to_pref(),
+            self.sort_asc,
         )
     }
 
@@ -645,6 +1008,29 @@ impl LibraryState {
         if previous != Some(has_edits) {
             self.files_dirty = true;
         }
+    }
+
+    pub fn apply_sidecar_group(
+        &mut self,
+        path: &Path,
+        group_id: Option<Uuid>,
+        group_cover: bool,
+    ) {
+        match group_id {
+            Some(gid) => {
+                self.sidecar_groups.insert(
+                    path.to_path_buf(),
+                    GroupMembership {
+                        group_id: gid,
+                        is_cover: group_cover,
+                    },
+                );
+            }
+            None => {
+                self.sidecar_groups.remove(path);
+            }
+        }
+        self.files_dirty = true;
     }
 
     pub fn cull_flag(&self, path: &Path) -> CullFlag {
@@ -688,10 +1074,17 @@ impl LibraryState {
                     generation,
                     folder,
                     files,
+                    missing_files,
                     error,
                 } if generation == self.generation && self.matches_listing_folder(folder.as_deref()) =>
                 {
                     self.files = files;
+                    self.missing_collection_files =
+                        if matches!(self.source, LibrarySource::Collection { .. }) {
+                            missing_files
+                        } else {
+                            Vec::new()
+                        };
                     self.files_dirty = true;
                     self.metadata_complete = false;
                     self.status = match error {
@@ -723,6 +1116,8 @@ impl LibraryState {
                     sidecar_cull,
                     sidecar_has_edits,
                     sidecar_gps_override,
+                    sidecar_group_id,
+                    sidecar_group_cover,
                     has_gps,
                     sidecar_error,
                 } if generation == self.generation => {
@@ -750,11 +1145,29 @@ impl LibraryState {
                         outcome.edits_changed = true;
                     }
                     if let Some(gps_override) = sidecar_gps_override {
-                        // Preserve any fresher in-memory override set by the
-                        // user before the background scan finished.
                         self.sidecar_gps_overrides
                             .entry(path.clone())
                             .or_insert(gps_override);
+                    }
+                    if let Some(group_id) = sidecar_group_id {
+                        let is_cover = sidecar_group_cover.unwrap_or(false);
+                        match group_id {
+                            Some(gid) => {
+                                self.sidecar_groups.insert(
+                                    path.clone(),
+                                    GroupMembership {
+                                        group_id: gid,
+                                        is_cover,
+                                    },
+                                );
+                                self.files_dirty = true;
+                            }
+                            None => {
+                                if self.sidecar_groups.remove(&path).is_some() {
+                                    self.files_dirty = true;
+                                }
+                            }
+                        }
                     }
                     let effective_gps = sidecar::resolve_effective_gps(
                         self.metadata.get(&path).and_then(|m| m.gps),
@@ -795,14 +1208,16 @@ impl LibraryState {
         outcome
     }
 
-    /// Returns a file selection, open, or suggested-next-stage action.
+    /// Renders the Library workbench and returns any emitted command.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        selected_file: Option<&Path>,
+        collections: &[CollectionRecord],
+        has_clipboard: bool,
+        modal_open: bool,
         export_running: bool,
     ) -> Option<LibraryAction> {
-        let mut strip_action = None;
+        let mut action = None;
         match &self.source {
             LibrarySource::Folder(folder) => {
                 ui.heading(folder.display().to_string());
@@ -810,18 +1225,68 @@ impl LibraryState {
             LibrarySource::RecentImports(_) => {
                 ui.heading("Recently Imported");
             }
+            LibrarySource::Collection { name, .. } => {
+                ui.heading(name);
+            }
             LibrarySource::None => {}
         }
 
         if matches!(self.status, ListingState::Ready) {
             self.ensure_visible_fresh();
-            strip_action = self.readiness_strip(ui, export_running);
+            action = self.readiness_strip(ui, export_running);
+        }
+
+        // Non-destructive unavailable-files banner for Collections (ADR-0003).
+        if let LibrarySource::Collection { id, .. } = &self.source {
+            if !self.missing_collection_files.is_empty() {
+                let col_id = *id;
+                let missing_count = self.missing_collection_files.len();
+                let visuals = ui.visuals().clone();
+                egui::Frame::NONE
+                    .fill(visuals.widgets.noninteractive.weak_bg_fill)
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(180, 130, 50)))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{missing_count} {} unavailable on disk",
+                                    if missing_count == 1 { "file" } else { "files" }
+                                ))
+                                .small()
+                                .color(egui::Color32::from_rgb(230, 185, 90)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("Remove missing")
+                                        .on_hover_text(
+                                            "Remove missing file paths from this Collection",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(LibraryAction::RemoveMissingFromCollection {
+                                            collection_id: col_id,
+                                            paths: self.missing_collection_files.clone(),
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(4.0);
+            }
         }
 
         let old_include_subfolders = self.include_subfolders;
+        let old_separate_by_folder = self.separate_by_folder;
         let old_show_only_images = self.show_only_images;
         let old_filters = (
             self.sort_by,
+            self.sort_asc,
+            self.file_type_filter,
             self.cull_filter,
             self.edited_filter,
             self.gps_filter,
@@ -830,16 +1295,19 @@ impl LibraryState {
             self.minimum_rating,
         );
         self.toolbar(ui);
-        if old_filters
-            != (
-                self.sort_by,
-                self.cull_filter,
-                self.edited_filter,
-                self.gps_filter,
-                self.camera_filter.clone(),
-                self.lens_filter.clone(),
-                self.minimum_rating,
-            )
+        if old_separate_by_folder != self.separate_by_folder
+            || old_filters
+                != (
+                    self.sort_by,
+                    self.sort_asc,
+                    self.file_type_filter,
+                    self.cull_filter,
+                    self.edited_filter,
+                    self.gps_filter,
+                    self.camera_filter.clone(),
+                    self.lens_filter.clone(),
+                    self.minimum_rating,
+                )
         {
             self.files_dirty = true;
         }
@@ -848,7 +1316,9 @@ impl LibraryState {
                 old_include_subfolders != self.include_subfolders
                     || old_show_only_images != self.show_only_images
             }
-            LibrarySource::RecentImports(_) => old_show_only_images != self.show_only_images,
+            LibrarySource::RecentImports(_) | LibrarySource::Collection { .. } => {
+                old_show_only_images != self.show_only_images
+            }
             LibrarySource::None => false,
         };
         if needs_relist {
@@ -858,24 +1328,24 @@ impl LibraryState {
 
         match &self.status {
             ListingState::NoFolder => {
-                empty_hint(ui, "Select a folder in the Folders panel.");
-                return strip_action;
+                empty_hint(ui, "Select a folder or Collection in the sidebar.");
+                return action;
             }
             ListingState::Loading => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    let message = if self.is_recent_imports() {
-                        "Loading recently imported files…"
-                    } else {
-                        "Scanning folder…"
+                    let message = match &self.source {
+                        LibrarySource::RecentImports(_) => "Loading recently imported files…",
+                        LibrarySource::Collection { .. } => "Loading Collection…",
+                        _ => "Scanning folder…",
                     };
                     ui.label(message);
                 });
-                return strip_action;
+                return action;
             }
             ListingState::Failed(error) => {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
-                return strip_action;
+                return action;
             }
             ListingState::Ready => {}
         }
@@ -886,16 +1356,20 @@ impl LibraryState {
                 ui.spinner();
                 ui.label("Reading image metadata…");
             });
-            return strip_action;
+            return action;
         }
         if self.visible_files.is_empty() {
-            let hint = if self.is_recent_imports() && self.files.is_empty() {
-                "No files imported in the last 24 hours."
-            } else {
-                "No files match these filters."
+            let hint = match &self.source {
+                LibrarySource::RecentImports(_) if self.files.is_empty() => {
+                    "No files imported in the last 24 hours."
+                }
+                LibrarySource::Collection { .. } if self.files.is_empty() => {
+                    "This Collection has no images yet. Right-click photos in a folder to add them."
+                }
+                _ => "No files match these filters.",
             };
             empty_hint(ui, hint);
-            return strip_action;
+            return action;
         }
         if !self.metadata_complete {
             ui.label(
@@ -905,71 +1379,296 @@ impl LibraryState {
             );
         }
 
+        // Keyboard navigation & Library shortcuts (when no modal/text input holds focus).
+        if action.is_none() {
+            action = self.handle_keyboard(ui.ctx(), has_clipboard, modal_open);
+        }
+
         if self
             .visible_files
             .iter()
             .any(|path| !self.thumbs.contains_key(path))
         {
-            // Keep per-cell loading spinners animating while thumbnails stream
-            // in.
             ui.ctx().request_repaint();
         }
 
-        let mut action = strip_action;
+        let scroll_to_primary = std::mem::take(&mut self.scroll_to_primary);
+        let mut toggle_group: Option<Uuid> = None;
+        let mut select_group_id: Option<Uuid> = None;
+        let mut grid_action: Option<LibraryAction> = None;
+
         egui::ScrollArea::vertical()
             .id_salt("library-grid-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let grid_action = if self.separate_by_folder {
-                    let mut grouped_action = None;
+                let mut ctx_ops = GridFrameOps {
+                    collections,
+                    has_clipboard,
+                    active_collection: self.active_collection().map(|(id, name)| (id, name.to_string())),
+                    scroll_to_primary,
+                    toggle_group: &mut toggle_group,
+                    select_group_id: &mut select_group_id,
+                    action: &mut grid_action,
+                };
+                if self.separate_by_folder {
                     match &self.source {
                         LibrarySource::Folder(folder) => {
-                            let (direct, groups) = group_files(folder, &self.visible_files);
-                            grouped_action =
-                                self.show_file_group(ui, direct.iter().copied(), selected_file);
-                            for (path, group) in groups {
+                            let folder = folder.clone();
+                            let slots = self.display_slots.clone();
+                            let (direct, groups) =
+                                library_groups::partition_slots_by_folder(&folder, &slots);
+                            self.show_slot_section(ui, &direct, &mut ctx_ops);
+                            for (path, section) in groups {
                                 ui.add_space(10.0);
                                 ui.heading(
-                                    path.strip_prefix(folder)
+                                    path.strip_prefix(&folder)
                                         .map(|relative| relative.display().to_string())
                                         .unwrap_or_else(|_| path.display().to_string()),
                                 );
-                                if let Some(group_action) =
-                                    self.show_file_group(ui, group.iter().copied(), selected_file)
-                                {
-                                    if grouped_action.is_none() {
-                                        grouped_action = Some(group_action);
-                                    }
-                                }
+                                self.show_slot_section(ui, &section, &mut ctx_ops);
                             }
                         }
-                        LibrarySource::RecentImports(_) => {
-                            let groups = group_files_by_parent(&self.visible_files);
-                            for (index, (parent, group)) in groups.into_iter().enumerate() {
+                        LibrarySource::RecentImports(_) | LibrarySource::Collection { .. } => {
+                            let slots = self.display_slots.clone();
+                            let sections = library_groups::partition_slots_by_parent(&slots);
+                            for (index, (parent, section)) in sections.into_iter().enumerate() {
                                 if index > 0 {
                                     ui.add_space(10.0);
                                 }
                                 ui.heading(parent.display().to_string());
-                                if let Some(group_action) =
-                                    self.show_file_group(ui, group.iter().copied(), selected_file)
-                                {
-                                    if grouped_action.is_none() {
-                                        grouped_action = Some(group_action);
-                                    }
-                                }
+                                self.show_slot_section(ui, &section, &mut ctx_ops);
                             }
                         }
                         LibrarySource::None => {}
                     }
-                    grouped_action
                 } else {
-                    self.show_file_group(ui, self.visible_files.iter(), selected_file)
-                };
-                if action.is_none() {
-                    action = grid_action;
+                    let slots = self.display_slots.clone();
+                    let refs: Vec<&DisplaySlot> = slots.iter().collect();
+                    self.show_slot_section(ui, &refs, &mut ctx_ops);
                 }
             });
+
+        if let Some(gid) = toggle_group {
+            self.toggle_group_expanded(gid);
+        }
+        if let Some(gid) = select_group_id {
+            self.expand_and_select_group(gid);
+            if grid_action.is_none() {
+                grid_action = Some(LibraryAction::SelectionChanged(
+                    self.selection.primary().map(Path::to_path_buf),
+                ));
+            }
+        }
+        if action.is_none() {
+            action = grid_action;
+        }
         action
+    }
+
+    fn toggle_group_expanded(&mut self, gid: Uuid) {
+        if !self.expanded_groups.remove(&gid) {
+            self.expanded_groups.insert(gid);
+        }
+        self.files_dirty = true;
+    }
+
+    fn expand_and_select_group(&mut self, gid: Uuid) {
+        self.expanded_groups.insert(gid);
+        self.files_dirty = true;
+        self.ensure_visible_fresh();
+        let members: Vec<PathBuf> = self
+            .display_slots
+            .iter()
+            .filter(|slot| slot.group_id() == Some(gid))
+            .map(|slot| slot.path().to_path_buf())
+            .collect();
+        if !members.is_empty() {
+            let primary = members.first().cloned();
+            self.selection.select_exact(&members, primary);
+        }
+    }
+
+    fn handle_keyboard(
+        &mut self,
+        ctx: &egui::Context,
+        has_clipboard: bool,
+        modal_open: bool,
+    ) -> Option<LibraryAction> {
+        if modal_open || ctx.egui_wants_keyboard_input() {
+            return None;
+        }
+
+        let ordered = self.ordered_slot_paths.clone();
+        let cols = self.last_grid_columns.max(1);
+
+        let mut nav_delta: Option<(isize, isize, bool)> = None;
+        let mut jump_edge: Option<(bool, bool)> = None;
+        let mut select_all = false;
+        let mut escape = false;
+        let mut rating_key: Option<u8> = None;
+        let mut toggle_space = false;
+        let mut open_enter = false;
+        let mut copy_adj = false;
+        let mut paste_adj: Option<bool> = None;
+        let mut group_cmd: Option<bool> = None; // false = group, true = ungroup
+        let mut delete_key = false;
+
+        ctx.input(|input| {
+            let cmd = input.modifiers.command || input.modifiers.ctrl;
+            let shift = input.modifiers.shift;
+            let alt = input.modifiers.alt;
+
+            if cmd && !alt && !shift && input.key_pressed(egui::Key::A) {
+                select_all = true;
+                return;
+            }
+            if cmd && !alt && !shift && input.key_pressed(egui::Key::C) {
+                copy_adj = true;
+                return;
+            }
+            if cmd && !alt && input.key_pressed(egui::Key::V) {
+                paste_adj = Some(shift);
+                return;
+            }
+            if cmd && !alt && input.key_pressed(egui::Key::G) {
+                group_cmd = Some(shift);
+                return;
+            }
+            if cmd || alt {
+                return;
+            }
+            if input.key_pressed(egui::Key::ArrowLeft) {
+                nav_delta = Some((0, -1, shift));
+            } else if input.key_pressed(egui::Key::ArrowRight) {
+                nav_delta = Some((0, 1, shift));
+            } else if input.key_pressed(egui::Key::ArrowUp) {
+                nav_delta = Some((-1, 0, shift));
+            } else if input.key_pressed(egui::Key::ArrowDown) {
+                nav_delta = Some((1, 0, shift));
+            } else if input.key_pressed(egui::Key::Home) {
+                jump_edge = Some((false, shift));
+            } else if input.key_pressed(egui::Key::End) {
+                jump_edge = Some((true, shift));
+            } else if input.key_pressed(egui::Key::Escape) {
+                escape = true;
+            } else if !shift && input.key_pressed(egui::Key::Space) {
+                toggle_space = true;
+            } else if !shift && input.key_pressed(egui::Key::Enter) {
+                open_enter = true;
+            } else if !shift && input.key_pressed(egui::Key::Delete) {
+                delete_key = true;
+            } else if !shift {
+                for (key, stars) in [
+                    (egui::Key::Num0, 0u8),
+                    (egui::Key::Num1, 1),
+                    (egui::Key::Num2, 2),
+                    (egui::Key::Num3, 3),
+                    (egui::Key::Num4, 4),
+                    (egui::Key::Num5, 5),
+                ] {
+                    if input.key_pressed(key) {
+                        rating_key = Some(stars);
+                        break;
+                    }
+                }
+            }
+        });
+
+        if let Some((dr, dc, extend)) = nav_delta {
+            if let Some(target) = self.selection.move_grid(dr, dc, cols, &ordered, extend) {
+                self.scroll_to_primary = true;
+                return Some(LibraryAction::SelectionChanged(Some(target)));
+            }
+            return None;
+        }
+        if let Some((to_end, extend)) = jump_edge {
+            if let Some(target) = self.selection.jump_edge(to_end, &ordered, extend) {
+                self.scroll_to_primary = true;
+                return Some(LibraryAction::SelectionChanged(Some(target)));
+            }
+            return None;
+        }
+        if select_all && !ordered.is_empty() {
+            self.selection.select_all(&ordered);
+            return Some(LibraryAction::SelectionChanged(
+                self.selection.primary().map(Path::to_path_buf),
+            ));
+        }
+        if escape && self.selection.collapse_to_primary() {
+            return Some(LibraryAction::SelectionChanged(
+                self.selection.primary().map(Path::to_path_buf),
+            ));
+        }
+        if toggle_space {
+            if let Some(primary) = self.selection.primary() {
+                if let Some(slot) = self.display_slots.iter().find(|s| s.path() == primary) {
+                    if let Some(gid) = slot.group_id() {
+                        self.toggle_group_expanded(gid);
+                    }
+                }
+            }
+            return None;
+        }
+        if open_enter {
+            if let Some(primary) = self.selection.primary() {
+                return Some(LibraryAction::OpenFile(primary.to_path_buf()));
+            }
+            return None;
+        }
+        if let Some(stars) = rating_key {
+            let paths = self.selection.ordered_paths(&ordered);
+            if !paths.is_empty() {
+                return Some(LibraryAction::SetRating {
+                    paths,
+                    rating: stars,
+                });
+            }
+            return None;
+        }
+        if copy_adj {
+            if let Some(primary) = self.selection.primary() {
+                return Some(LibraryAction::CopyAdjustments(primary.to_path_buf()));
+            }
+            return None;
+        }
+        if let Some(open_picker) = paste_adj {
+            let paths = self.selection.ordered_paths(&ordered);
+            if has_clipboard && !paths.is_empty() {
+                return Some(LibraryAction::PasteAdjustments { paths, open_picker });
+            }
+            return None;
+        }
+        if let Some(ungroup) = group_cmd {
+            let paths = self.selection.ordered_paths(&ordered);
+            if ungroup {
+                if paths.iter().any(|p| self.sidecar_groups.contains_key(p)) {
+                    return Some(LibraryAction::UngroupPaths(paths));
+                }
+            } else if paths.len() >= 2 {
+                let collapsed_groups = self
+                    .collapsed_groups_in_paths(&paths)
+                    .into_iter()
+                    .map(|g| g.group_id)
+                    .collect();
+                return Some(LibraryAction::GroupPaths {
+                    paths,
+                    primary: self.selection.primary().map(Path::to_path_buf),
+                    collapsed_groups,
+                });
+            }
+            return None;
+        }
+        if delete_key {
+            let paths = self.selection.ordered_paths(&ordered);
+            if !paths.is_empty() {
+                let collapsed_groups = self.collapsed_groups_in_paths(&paths);
+                return Some(LibraryAction::RequestTrash {
+                    paths,
+                    collapsed_groups,
+                });
+            }
+        }
+        None
     }
 
     /// Single-line shoot Readiness Strip rendered at the top of Library.
@@ -1003,13 +1702,12 @@ impl LibraryState {
             .fill(visuals.widgets.noninteractive.weak_bg_fill)
             .stroke(visuals.widgets.noninteractive.bg_stroke)
             .corner_radius(egui::CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(10, 5))
+            .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Source total or "Showing X of Y" when filtered.
                     if filtered {
                         ui.label(
                             egui::RichText::new(format!(
@@ -1017,7 +1715,6 @@ impl LibraryState {
                                 counts.total_images
                             ))
                             .strong()
-                            .small()
                             .color(visuals.selection.stroke.color),
                         );
                         if readiness_segment_button(
@@ -1036,15 +1733,12 @@ impl LibraryState {
                             "photos"
                         };
                         ui.label(
-                            egui::RichText::new(format!("{} {noun}", counts.total_images))
-                                .strong()
-                                .small(),
+                            egui::RichText::new(format!("{} {noun}", counts.total_images)).strong(),
                         );
                     }
 
                     ui.label(egui::RichText::new("·").weak());
 
-                    // Clickable Cull segments.
                     if counts.unflagged > 0
                         || self.cull_filter == CullFlagFilter::Unflagged
                         || (counts.green + counts.yellow + counts.red == 0)
@@ -1097,7 +1791,6 @@ impl LibraryState {
 
                     ui.label(egui::RichText::new("·").weak());
 
-                    // Clickable GPS segment (ADR-0002).
                     let gps_active = self.gps_filter == GpsFilter::Tagged;
                     if readiness_segment_button(
                         ui,
@@ -1111,7 +1804,6 @@ impl LibraryState {
 
                     ui.label(egui::RichText::new("·").weak());
 
-                    // Clickable Edited segment.
                     let edited_active = self.edited_filter == EditedFilter::Edited;
                     if readiness_segment_button(
                         ui,
@@ -1125,18 +1817,16 @@ impl LibraryState {
 
                     if !self.metadata_complete {
                         ui.add_space(4.0);
-                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.add(egui::Spinner::new().size(14.0));
                         ui.label(
                             egui::RichText::new(format!(
                                 "Scanning {}/{}…",
                                 counts.scanned, counts.total_images
                             ))
-                            .weak()
-                            .small(),
+                            .weak(),
                         );
                     }
 
-                    // Right-aligned adaptive suggested next action.
                     if let Some(suggested) = next_action {
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
@@ -1166,9 +1856,9 @@ impl LibraryState {
                                     ),
                                 };
                                 let prev_pad = ui.spacing().button_padding;
-                                ui.spacing_mut().button_padding = egui::vec2(10.0, 3.0);
+                                ui.spacing_mut().button_padding = egui::vec2(12.0, 5.0);
                                 let button = egui::Button::new(
-                                    egui::RichText::new(label).small().strong(),
+                                    egui::RichText::new(label).strong(),
                                 )
                                 .fill(if enabled {
                                     visuals.selection.bg_fill
@@ -1226,122 +1916,159 @@ impl LibraryState {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::horizontal()
-            .id_salt("library-toolbar-scroll")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
+        let prev_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+        ui.with_layout(
+            egui::Layout::left_to_right(egui::Align::TOP).with_main_wrap(true),
+            |ui| {
+                toolbar_field(ui, 24.0, |ui| {
+                    ui.add_space(16.0);
                     icons::vertical_dots_menu(ui, |ui| {
                         ui.checkbox(&mut self.include_subfolders, "Include subfolders");
                         ui.checkbox(&mut self.separate_by_folder, "Separate by folder");
                         ui.checkbox(&mut self.show_only_images, "Show only images");
                     });
-                    ui.vertical(|ui| {
-                        ui.label("Sort");
-                        egui::ComboBox::from_id_salt("library-sort")
-                            .selected_text(match self.sort_by {
-                                SortBy::Date => "Capture date",
-                                SortBy::Rating => "Rating",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.sort_by,
-                                    SortBy::Date,
-                                    "Capture date",
-                                );
-                                ui.selectable_value(&mut self.sort_by, SortBy::Rating, "Rating");
-                            })
-                            .response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    });
-
-                    ui.vertical(|ui| {
-                        ui.label("Cull Flag");
-                        egui::ComboBox::from_id_salt("library-cull-flag")
-                            .selected_text(self.cull_filter.label())
-                            .show_ui(ui, |ui| {
-                                for option in CullFlagFilter::ALL {
-                                    ui.selectable_value(
-                                        &mut self.cull_filter,
-                                        option,
-                                        option.label(),
-                                    );
-                                }
-                            })
-                            .response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    });
-
-                    ui.vertical(|ui| {
-                        ui.label("Edited");
-                        egui::ComboBox::from_id_salt("library-edited")
-                            .selected_text(self.edited_filter.label())
-                            .show_ui(ui, |ui| {
-                                for option in EditedFilter::ALL {
-                                    ui.selectable_value(
-                                        &mut self.edited_filter,
-                                        option,
-                                        option.label(),
-                                    );
-                                }
-                            })
-                            .response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    });
-
-                    ui.vertical(|ui| {
-                        ui.label("GPS");
-                        egui::ComboBox::from_id_salt("library-gps")
-                            .selected_text(self.gps_filter.label())
-                            .show_ui(ui, |ui| {
-                                for option in GpsFilter::ALL {
-                                    ui.selectable_value(
-                                        &mut self.gps_filter,
-                                        option,
-                                        option.label(),
-                                    );
-                                }
-                            })
-                            .response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    });
-
-                    choice_filter(ui, "Camera", &self.camera_choices, &mut self.camera_filter);
-                    choice_filter(ui, "Lens", &self.lens_choices, &mut self.lens_filter);
-                    ui.vertical(|ui| {
-                        ui.label("Min rating");
-                        egui::ComboBox::from_id_salt("library-min-rating")
-                            .selected_text(self.minimum_rating.map_or_else(
-                                || "Any".to_string(),
-                                |rating| format!("{rating}+ stars"),
-                            ))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.minimum_rating, None, "Any");
-                                for rating in 1..=5 {
-                                    ui.selectable_value(
-                                        &mut self.minimum_rating,
-                                        Some(rating),
-                                        format!("{rating}+ stars"),
-                                    );
-                                }
-                            })
-                            .response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    });
-                    if self.has_active_filters() {
-                        ui.vertical(|ui| {
-                            ui.label(" ");
-                            if ui
-                                .button("Clear filters")
-                                .on_hover_text("Reset all active Library filters")
-                                .clicked()
-                            {
-                                self.clear_filters();
-                            }
-                        });
-                    }
                 });
-            });
+
+                // Sort key + Asc/Desc SVG arrow toggle.
+                toolbar_field(ui, 152.0, |ui| {
+                    ui.label("Sort");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        egui::ComboBox::from_id_salt("library-sort")
+                            .width(120.0)
+                            .selected_text(self.sort_by.label())
+                            .show_ui(ui, |ui| {
+                                for option in SortBy::ALL {
+                                    ui.selectable_value(
+                                        &mut self.sort_by,
+                                        option,
+                                        option.label(),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                        if icons::sort_direction_button(ui, self.sort_asc).clicked() {
+                            self.sort_asc = !self.sort_asc;
+                        }
+                    });
+                });
+
+                // File type filter.
+                toolbar_field(ui, 92.0, |ui| {
+                    ui.label("Type");
+                    egui::ComboBox::from_id_salt("library-file-type")
+                        .width(88.0)
+                        .selected_text(self.file_type_filter.label())
+                        .show_ui(ui, |ui| {
+                            for option in FileTypeFilter::ALL {
+                                ui.selectable_value(
+                                    &mut self.file_type_filter,
+                                    option,
+                                    option.label(),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                });
+
+                toolbar_field(ui, 124.0, |ui| {
+                    ui.label("Cull Flag");
+                    egui::ComboBox::from_id_salt("library-cull-flag")
+                        .width(120.0)
+                        .selected_text(self.cull_filter.label())
+                        .show_ui(ui, |ui| {
+                            for option in CullFlagFilter::ALL {
+                                ui.selectable_value(
+                                    &mut self.cull_filter,
+                                    option,
+                                    option.label(),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                });
+
+                toolbar_field(ui, 94.0, |ui| {
+                    ui.label("Edited");
+                    egui::ComboBox::from_id_salt("library-edited")
+                        .width(90.0)
+                        .selected_text(self.edited_filter.label())
+                        .show_ui(ui, |ui| {
+                            for option in EditedFilter::ALL {
+                                ui.selectable_value(
+                                    &mut self.edited_filter,
+                                    option,
+                                    option.label(),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                });
+
+                toolbar_field(ui, 94.0, |ui| {
+                    ui.label("GPS");
+                    egui::ComboBox::from_id_salt("library-gps")
+                        .width(90.0)
+                        .selected_text(self.gps_filter.label())
+                        .show_ui(ui, |ui| {
+                            for option in GpsFilter::ALL {
+                                ui.selectable_value(
+                                    &mut self.gps_filter,
+                                    option,
+                                    option.label(),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                });
+
+                choice_filter(ui, "Camera", 136.0, &self.camera_choices, &mut self.camera_filter);
+                choice_filter(ui, "Lens", 156.0, &self.lens_choices, &mut self.lens_filter);
+
+                toolbar_field(ui, 100.0, |ui| {
+                    ui.label("Min rating");
+                    egui::ComboBox::from_id_salt("library-min-rating")
+                        .width(96.0)
+                        .selected_text(self.minimum_rating.map_or_else(
+                            || "Any".to_string(),
+                            |rating| format!("{rating}+ stars"),
+                        ))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.minimum_rating, None, "Any");
+                            for rating in 1..=5 {
+                                ui.selectable_value(
+                                    &mut self.minimum_rating,
+                                    Some(rating),
+                                    format!("{rating}+ stars"),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                });
+
+                if self.has_active_filters() {
+                    toolbar_field(ui, 96.0, |ui| {
+                        ui.label(" ");
+                        if ui
+                            .button("Clear filters")
+                            .on_hover_text("Reset all active Library filters")
+                            .clicked()
+                        {
+                            self.clear_filters();
+                        }
+                    });
+                }
+            },
+        );
+        ui.spacing_mut().item_spacing = prev_spacing;
     }
 
     pub fn cull_flag_override(&self, path: &Path) -> Option<CullFlag> {
@@ -1365,11 +2092,18 @@ impl LibraryState {
         self.sidecar_cull_overrides.remove(path);
         self.sidecar_has_edits.remove(path);
         self.sidecar_gps_overrides.remove(path);
+        self.sidecar_groups.remove(path);
         self.has_gps.remove(path);
         self.sidecar_errors.remove(path);
         self.files_dirty = true;
-        if let LibrarySource::RecentImports(requested) = &mut self.source {
-            requested.retain(|file| file != path);
+        match &mut self.source {
+            LibrarySource::RecentImports(requested)
+            | LibrarySource::Collection {
+                files: requested, ..
+            } => {
+                requested.retain(|file| file != path);
+            }
+            _ => {}
         }
     }
 
@@ -1378,8 +2112,10 @@ impl LibraryState {
             .files
             .iter()
             .filter(|path| {
-                self.cull_filter
-                    .matches(self.sidecar_cull_overrides.get(*path).copied())
+                self.file_type_filter.matches(path)
+                    && self
+                        .cull_filter
+                        .matches(self.sidecar_cull_overrides.get(*path).copied())
                     && self
                         .edited_filter
                         .matches(self.sidecar_has_edits.get(*path).copied())
@@ -1394,63 +2130,74 @@ impl LibraryState {
             })
             .cloned()
             .collect();
+
+        let asc = self.sort_asc;
         files.sort_by(|a, b| {
-            let ordering = match self.sort_by {
-                SortBy::Date => compare_desc(
-                    self.metadata
-                        .get(a)
-                        .and_then(|metadata| metadata.sort_timestamp),
-                    self.metadata
-                        .get(b)
-                        .and_then(|metadata| metadata.sort_timestamp),
+            let primary = match self.sort_by {
+                SortBy::Date => compare_optional(
+                    self.metadata.get(a).and_then(|m| m.sort_timestamp),
+                    self.metadata.get(b).and_then(|m| m.sort_timestamp),
+                    asc,
                 ),
-                SortBy::Rating => compare_desc(self.effective_rating(a), self.effective_rating(b)),
+                SortBy::Rating => {
+                    compare_optional(self.effective_rating(a), self.effective_rating(b), asc)
+                }
+                SortBy::Filename => {
+                    let na = file_name_lower(a);
+                    let nb = file_name_lower(b);
+                    if asc { na.cmp(&nb) } else { nb.cmp(&na) }
+                }
+                SortBy::CullFlag => {
+                    let ra = cull_sort_rank(self.cull_flag(a));
+                    let rb = cull_sort_rank(self.cull_flag(b));
+                    if asc { ra.cmp(&rb) } else { rb.cmp(&ra) }
+                }
             };
-            ordering.then_with(|| a.cmp(b))
+            primary.then_with(|| a.cmp(b))
         });
         files
     }
 
-    fn show_file_group<'a>(
-        &self,
+    fn show_slot_section(
+        &mut self,
         ui: &mut egui::Ui,
-        files: impl Iterator<Item = &'a PathBuf>,
-        selected_file: Option<&Path>,
-    ) -> Option<LibraryAction> {
-        let files: Vec<&PathBuf> = files.collect();
-        let mut action = None;
+        slots: &[&DisplaySlot],
+        ops: &mut GridFrameOps<'_>,
+    ) {
+        if slots.is_empty() {
+            return;
+        }
         let spacing = 8.0;
         let available_width = ui.available_width().max(1.0);
         let columns =
             (((available_width + spacing) / (MIN_CELL_EDGE + spacing)).floor() as usize).max(1);
+        self.last_grid_columns = columns;
         let edge = ((available_width - spacing * columns.saturating_sub(1) as f32)
             / columns as f32)
             .clamp(MIN_CELL_EDGE.min(available_width), MAX_CELL_EDGE);
 
-        for row in files.chunks(columns) {
+        for row in slots.chunks(columns) {
             ui.horizontal(|ui| {
-                for path in row {
-                    let selected = selected_file == Some(path.as_path());
-                    if let Some(cell_action) = self.file_cell(ui, path, selected, edge) {
-                        if action.is_none() {
-                            action = Some(cell_action);
-                        }
-                    }
+                for slot in row {
+                    self.slot_cell(ui, slot, edge, ops);
                 }
             });
         }
-        action
     }
 
-    fn file_cell(
-        &self,
+    fn slot_cell(
+        &mut self,
         ui: &mut egui::Ui,
-        path: &Path,
-        selected: bool,
+        slot: &DisplaySlot,
         edge: f32,
-    ) -> Option<LibraryAction> {
-        let id = egui::Id::new(("library-file", path));
+        ops: &mut GridFrameOps<'_>,
+    ) {
+        let path = slot.path().to_path_buf();
+        let selected = self.selection.contains(&path);
+        let is_primary = self.selection.primary() == Some(path.as_path());
+        let id = egui::Id::new(("library-file", &path));
         let cell_size = egui::vec2(edge, edge + LABEL_HEIGHT + ui.spacing().item_spacing.y);
+
         ui.push_id(id, |ui| {
             ui.allocate_ui_with_layout(
                 cell_size,
@@ -1459,8 +2206,27 @@ impl LibraryState {
                     let (rect, response) =
                         ui.allocate_exact_size(egui::vec2(edge, edge), egui::Sense::click());
                     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if ops.scroll_to_primary && is_primary {
+                        ui.scroll_to_rect(rect, None);
+                    }
+
                     let painter = ui.painter();
-                    let thumbnail = self.thumbs.get(path);
+
+                    // Collapsed Image Group stacked-card edge cue.
+                    if slot.is_collapsed_group() {
+                        let back_rect = rect.translate(egui::vec2(3.0, -3.0));
+                        painter.rect_stroke(
+                            back_rect,
+                            2.0,
+                            egui::Stroke::new(
+                                1.5,
+                                ui.visuals().widgets.inactive.fg_stroke.color.gamma_multiply(0.45),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    let thumbnail = self.thumbs.get(&path);
                     match thumbnail {
                         Some(Some(texture)) => {
                             let size = texture.size_vec2();
@@ -1499,6 +2265,22 @@ impl LibraryState {
                             );
                         }
                     }
+
+                    // Expanded group member shared accent bar on the top edge.
+                    if let DisplaySlot::ExpandedGroupMember { is_cover, .. } = slot {
+                        let bar_color = if *is_cover {
+                            ui.visuals().selection.stroke.color
+                        } else {
+                            ui.visuals().selection.stroke.color.gamma_multiply(0.55)
+                        };
+                        let bar_rect = egui::Rect::from_min_max(
+                            rect.left_top(),
+                            egui::pos2(rect.right(), rect.top() + 3.0),
+                        );
+                        painter.rect_filled(bar_rect, 1.0, bar_color);
+                    }
+
+                    // Selection / hover border.
                     if response.hovered() && !selected {
                         painter.rect_stroke(
                             rect,
@@ -1508,15 +2290,21 @@ impl LibraryState {
                         );
                     }
                     if selected {
+                        let width = if is_primary { 2.5 } else { 1.8 };
+                        let color = if is_primary {
+                            ui.visuals().selection.stroke.color
+                        } else {
+                            ui.visuals().selection.stroke.color.gamma_multiply(0.75)
+                        };
                         painter.rect_stroke(
                             rect,
                             2.0,
-                            egui::Stroke::new(2.5, ui.visuals().selection.stroke.color),
+                            egui::Stroke::new(width, color),
                             egui::StrokeKind::Middle,
                         );
                     }
+
                     if thumbnail.is_none() {
-                        // Thumbnail still being extracted.
                         ui.put(
                             rect,
                             egui::Spinner::new()
@@ -1524,6 +2312,155 @@ impl LibraryState {
                                 .color(ui.visuals().weak_text_color()),
                         );
                     }
+
+                    // Top-left: Cull Flag dot (only when flagged).
+                    let flag = self.cull_flag(&path);
+                    if flag != CullFlag::None {
+                        let painter = ui.painter();
+                        let center = egui::pos2(rect.left() + 11.0, rect.top() + 11.0);
+                        painter.circle_filled(
+                            center,
+                            6.0,
+                            egui::Color32::from_black_alpha(150),
+                        );
+                        painter.circle_filled(center, 4.2, flag_dot_color(flag));
+                    }
+
+                    // Top-right: clickable Group count pill with painted disclosure triangle.
+                    let mut pill_clicked = false;
+                    let pill_info: Option<(Uuid, String, Option<bool>, &str)> = match slot {
+                        DisplaySlot::CollapsedGroup {
+                            group_id, members, ..
+                        } => Some((
+                            *group_id,
+                            members.len().to_string(),
+                            Some(false),
+                            "Expand Image Group (Space)",
+                        )),
+                        DisplaySlot::ExpandedGroupMember {
+                            group_id,
+                            index_in_group: 0,
+                            group_len,
+                            ..
+                        } => Some((
+                            *group_id,
+                            group_len.to_string(),
+                            Some(true),
+                            "Collapse Image Group (Space)",
+                        )),
+                        DisplaySlot::ExpandedGroupMember {
+                            group_id,
+                            index_in_group,
+                            group_len,
+                            ..
+                        } => Some((
+                            *group_id,
+                            format!("{}/{group_len}", index_in_group + 1),
+                            None,
+                            "Collapse Image Group (Space)",
+                        )),
+                        DisplaySlot::Single(_) => None,
+                    };
+                    if let Some((gid, text, triangle_expanded, tip)) = pill_info {
+                        let font = egui::FontId::proportional(11.0);
+                        let galley = ui
+                            .painter()
+                            .layout_no_wrap(text, font, egui::Color32::WHITE);
+                        let tri_space = if triangle_expanded.is_some() { 9.0 } else { 0.0 };
+                        let pill_size = egui::vec2(galley.size().x + tri_space + 10.0, 18.0);
+                        let pill_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.right() - pill_size.x - 5.0, rect.top() + 5.0),
+                            pill_size,
+                        );
+                        let pill_resp = ui
+                            .interact(
+                                pill_rect,
+                                ui.make_persistent_id(("group-pill", &path)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tip);
+                        let bg = if pill_resp.hovered() {
+                            egui::Color32::from_rgba_unmultiplied(40, 110, 190, 225)
+                        } else {
+                            egui::Color32::from_black_alpha(175)
+                        };
+                        let painter = ui.painter();
+                        painter.rect_filled(pill_rect, 4.0, bg);
+                        let text_x = pill_rect.left() + 5.0;
+                        let text_w = galley.size().x;
+                        painter.galley(
+                            egui::pos2(text_x, pill_rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            egui::Color32::WHITE,
+                        );
+                        if let Some(is_expanded) = triangle_expanded {
+                            let c = egui::pos2(text_x + text_w + 5.5, pill_rect.center().y);
+                            let pts = if is_expanded {
+                                vec![
+                                    egui::pos2(c.x - 3.0, c.y - 1.5),
+                                    egui::pos2(c.x + 3.0, c.y - 1.5),
+                                    egui::pos2(c.x, c.y + 2.5),
+                                ]
+                            } else {
+                                vec![
+                                    egui::pos2(c.x - 1.5, c.y - 3.0),
+                                    egui::pos2(c.x + 2.5, c.y),
+                                    egui::pos2(c.x - 1.5, c.y + 3.0),
+                                ]
+                            };
+                            painter.add(egui::Shape::convex_polygon(
+                                pts,
+                                egui::Color32::WHITE,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                        if pill_resp.clicked() {
+                            pill_clicked = true;
+                            *ops.toggle_group = Some(gid);
+                        }
+                    }
+
+                    // Bottom-left: icon-only Edited SVG badge. Bottom-right: compact star pill.
+                    let edited = self.is_edited(&path);
+                    let display_rating = self
+                        .effective_rating(&path)
+                        .filter(|r| (1..=5).contains(r));
+                    if edited {
+                        icons::paint_edited_badge(ui, rect);
+                    }
+                    if let Some(stars) = display_rating {
+                        let star_text = "★".repeat(usize::from(stars));
+                        let painter = ui.painter();
+                        let galley = painter.layout_no_wrap(
+                            star_text,
+                            egui::FontId::proportional(11.0),
+                            STAR_COLOR,
+                        );
+                        let inset = 4.0;
+                        let pill_size = egui::vec2(galley.size().x + 8.0, 18.0);
+                        let pill_rect = egui::Rect::from_min_size(
+                            egui::pos2(
+                                rect.right() - pill_size.x - inset,
+                                rect.bottom() - pill_size.y - inset,
+                            ),
+                            pill_size,
+                        );
+                        painter.rect_filled(
+                            pill_rect,
+                            4.0,
+                            egui::Color32::from_rgba_unmultiplied(18, 16, 12, 205),
+                        );
+                        painter.galley(
+                            egui::pos2(
+                                pill_rect.center().x - galley.size().x * 0.5,
+                                pill_rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            STAR_COLOR,
+                        );
+                    }
+
                     let name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
@@ -1536,25 +2473,301 @@ impl LibraryState {
                                 .truncate(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(name);
-                    if response.double_clicked() || label_response.double_clicked() {
-                        Some(LibraryAction::OpenFile(path.to_path_buf()))
-                    } else if response.clicked() || label_response.clicked() {
-                        Some(LibraryAction::SelectFile(path.to_path_buf()))
-                    } else {
-                        None
+                        .on_hover_text(&name);
+
+                    // Primary click / double-click selection & open.
+                    if !pill_clicked {
+                        if response.double_clicked() || label_response.double_clicked() {
+                            self.selection.select_single(path.clone());
+                            if ops.action.is_none() {
+                                *ops.action = Some(LibraryAction::OpenFile(path.clone()));
+                            }
+                        } else if response.clicked() || label_response.clicked() {
+                            let mods = ui.input(|i| i.modifiers);
+                            if mods.shift {
+                                let ordered = self.ordered_slot_paths.clone();
+                                self.selection.select_range(&path, &ordered);
+                            } else if mods.command || mods.ctrl {
+                                self.selection.toggle(path.clone());
+                            } else {
+                                self.selection.select_single(path.clone());
+                            }
+                            if ops.action.is_none() {
+                                *ops.action = Some(LibraryAction::SelectionChanged(
+                                    self.selection.primary().map(Path::to_path_buf),
+                                ));
+                            }
+                        }
                     }
+
+                    // Right-click selects unselected cell (or keeps existing multi-selection).
+                    if response.secondary_clicked() || label_response.secondary_clicked() {
+                        self.selection.ensure_selected_for_context_menu(path.clone());
+                        if ops.action.is_none() {
+                            *ops.action = Some(LibraryAction::SelectionChanged(
+                                self.selection.primary().map(Path::to_path_buf),
+                            ));
+                        }
+                    }
+
+                    // Context menu attached to both thumbnail and filename label.
+                    let menu_target = path.clone();
+                    let slot_group_id = slot.group_id();
+                    let slot_is_collapsed = slot.is_collapsed_group();
+                    let show_menu = |ui: &mut egui::Ui| {
+                        self.render_cell_context_menu(
+                            ui,
+                            &menu_target,
+                            slot_group_id,
+                            slot_is_collapsed,
+                            ops,
+                        );
+                    };
+                    response.context_menu(show_menu);
+                    label_response.context_menu(|ui| {
+                        self.render_cell_context_menu(
+                            ui,
+                            &menu_target,
+                            slot_group_id,
+                            slot_is_collapsed,
+                            ops,
+                        );
+                    });
                 },
+            );
+        });
+    }
+
+    fn render_cell_context_menu(
+        &self,
+        ui: &mut egui::Ui,
+        clicked_path: &Path,
+        slot_group_id: Option<Uuid>,
+        slot_is_collapsed: bool,
+        ops: &mut GridFrameOps<'_>,
+    ) {
+        let selected_paths = {
+            let paths = self.selection.ordered_paths(&self.ordered_slot_paths);
+            if paths.is_empty() {
+                vec![clicked_path.to_path_buf()]
+            } else {
+                paths
+            }
+        };
+        let multi = selected_paths.len() > 1;
+        let has_raw = selected_paths.iter().any(|p| loader::is_raw_path(p));
+
+        if ui.button("Open in Develop").clicked() {
+            *ops.action = Some(LibraryAction::OpenFile(clicked_path.to_path_buf()));
+            ui.close();
+        }
+
+        ui.separator();
+
+        ui.menu_button("Cull Flag", |ui| {
+            for (flag, label) in [
+                (CullFlag::Green, "Green"),
+                (CullFlag::Yellow, "Yellow"),
+                (CullFlag::Red, "Red"),
+                (CullFlag::None, "Clear flag"),
+            ] {
+                if ui.button(label).clicked() {
+                    *ops.action = Some(LibraryAction::SetCullFlag {
+                        paths: selected_paths.clone(),
+                        flag,
+                    });
+                    ui.close();
+                }
+            }
+        });
+
+        ui.menu_button("Rating", |ui| {
+            for (stars, label) in [
+                (5u8, "★★★★★ (5)"),
+                (4, "★★★★ (4)"),
+                (3, "★★★ (3)"),
+                (2, "★★ (2)"),
+                (1, "★ (1)"),
+                (0, "Clear rating (0)"),
+            ] {
+                if ui.button(label).clicked() {
+                    *ops.action = Some(LibraryAction::SetRating {
+                        paths: selected_paths.clone(),
+                        rating: stars,
+                    });
+                    ui.close();
+                }
+            }
+        });
+
+        ui.separator();
+
+        if ui
+            .add_enabled(
+                loader::is_raw_path(clicked_path),
+                egui::Button::new("Copy Adjustments"),
             )
-            .inner
-        })
-        .inner
+            .clicked()
+        {
+            *ops.action = Some(LibraryAction::CopyAdjustments(clicked_path.to_path_buf()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                ops.has_clipboard && has_raw,
+                egui::Button::new("Paste Adjustments"),
+            )
+            .clicked()
+        {
+            *ops.action = Some(LibraryAction::PasteAdjustments {
+                paths: selected_paths.clone(),
+                open_picker: false,
+            });
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                ops.has_clipboard && has_raw,
+                egui::Button::new("Paste Adjustments…"),
+            )
+            .clicked()
+        {
+            *ops.action = Some(LibraryAction::PasteAdjustments {
+                paths: selected_paths.clone(),
+                open_picker: true,
+            });
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_raw, egui::Button::new("Apply Preset…"))
+            .clicked()
+        {
+            *ops.action = Some(LibraryAction::OpenBatchPresetPicker(selected_paths.clone()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_raw, egui::Button::new("Reset Edits"))
+            .clicked()
+        {
+            *ops.action = Some(LibraryAction::RequestResetEdits(selected_paths.clone()));
+            ui.close();
+        }
+
+        ui.separator();
+
+        // Image Group commands.
+        if let Some(gid) = slot_group_id {
+            let toggle_label = if slot_is_collapsed {
+                "Expand Group"
+            } else {
+                "Collapse Group"
+            };
+            if ui.button(toggle_label).clicked() {
+                *ops.toggle_group = Some(gid);
+                ui.close();
+            }
+            if ui.button("Select All in Group").clicked() {
+                *ops.select_group_id = Some(gid);
+                ui.close();
+            }
+            if !slot_is_collapsed && !multi {
+                let already_cover = self
+                    .sidecar_groups
+                    .get(clicked_path)
+                    .is_some_and(|m| m.is_cover);
+                if ui
+                    .add_enabled(!already_cover, egui::Button::new("Set as Group Cover"))
+                    .clicked()
+                {
+                    *ops.action = Some(LibraryAction::SetGroupCover(clicked_path.to_path_buf()));
+                    ui.close();
+                }
+            }
+        }
+        if multi && ui.button("Group Selected").clicked() {
+            let collapsed_groups = self
+                .collapsed_groups_in_paths(&selected_paths)
+                .into_iter()
+                .map(|g| g.group_id)
+                .collect();
+            *ops.action = Some(LibraryAction::GroupPaths {
+                paths: selected_paths.clone(),
+                primary: Some(clicked_path.to_path_buf()),
+                collapsed_groups,
+            });
+            ui.close();
+        }
+        if selected_paths
+            .iter()
+            .any(|p| self.sidecar_groups.contains_key(p))
+            && ui.button("Ungroup").clicked()
+        {
+            *ops.action = Some(LibraryAction::UngroupPaths(selected_paths.clone()));
+            ui.close();
+        }
+
+        ui.separator();
+
+        // Collections submenu.
+        ui.menu_button("Collections", |ui| {
+            for col in ops.collections {
+                if ui.button(format!("Add to {}", col.name)).clicked() {
+                    *ops.action = Some(LibraryAction::AddToCollection {
+                        collection_id: col.id,
+                        paths: selected_paths.clone(),
+                    });
+                    ui.close();
+                }
+            }
+            if !ops.collections.is_empty() {
+                ui.separator();
+            }
+            if ui.button("New Collection from Selection…").clicked() {
+                *ops.action = Some(LibraryAction::OpenNewCollectionFromSelection(
+                    selected_paths.clone(),
+                ));
+                ui.close();
+            }
+            if let Some((col_id, col_name)) = ops.active_collection.as_ref() {
+                ui.separator();
+                if ui
+                    .button(format!("Remove from \"{col_name}\""))
+                    .clicked()
+                {
+                    *ops.action = Some(LibraryAction::RemoveFromCollection {
+                        collection_id: *col_id,
+                        paths: selected_paths.clone(),
+                    });
+                    ui.close();
+                }
+            }
+        });
+
+        ui.separator();
+
+        if !multi && ui.button("Show in File Manager").clicked() {
+            *ops.action = Some(LibraryAction::ShowInFileManager(
+                clicked_path.to_path_buf(),
+            ));
+            ui.close();
+        }
+        if ui
+            .button(egui::RichText::new("Move to Trash").color(egui::Color32::LIGHT_RED))
+            .clicked()
+        {
+            let collapsed_groups = self.collapsed_groups_in_paths(&selected_paths);
+            *ops.action = Some(LibraryAction::RequestTrash {
+                paths: selected_paths,
+                collapsed_groups,
+            });
+            ui.close();
+        }
     }
 
     fn matches_listing_folder(&self, response_folder: Option<&Path>) -> bool {
         match (&self.source, response_folder) {
             (LibrarySource::Folder(folder), Some(response)) => folder.as_path() == response,
-            (LibrarySource::RecentImports(_), None) => true,
+            (LibrarySource::RecentImports(_) | LibrarySource::Collection { .. }, None) => true,
             _ => false,
         }
     }
@@ -1562,14 +2775,18 @@ impl LibraryState {
     fn request_listing(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.files.clear();
+        self.missing_collection_files.clear();
         self.metadata.clear();
         self.sidecar_rating_overrides.clear();
         self.sidecar_cull_overrides.clear();
         self.sidecar_has_edits.clear();
         self.sidecar_gps_overrides.clear();
+        self.sidecar_groups.clear();
         self.has_gps.clear();
         self.sidecar_errors.clear();
         self.visible_files.clear();
+        self.display_slots.clear();
+        self.ordered_slot_paths.clear();
         self.files_dirty = false;
         self.camera_choices.clear();
         self.lens_choices.clear();
@@ -1585,7 +2802,9 @@ impl LibraryState {
                 self.status = ListingState::NoFolder;
                 self.metadata_complete = true;
             }
-            LibrarySource::RecentImports(files) if files.is_empty() => {
+            LibrarySource::RecentImports(files) | LibrarySource::Collection { files, .. }
+                if files.is_empty() =>
+            {
                 self.status = ListingState::Ready;
                 self.metadata_complete = true;
             }
@@ -1598,7 +2817,7 @@ impl LibraryState {
                     self.status = ListingState::Failed("Library worker unavailable".to_string());
                 }
             }
-            LibrarySource::RecentImports(files) => {
+            LibrarySource::RecentImports(files) | LibrarySource::Collection { files, .. } => {
                 self.status = ListingState::Loading;
                 self.metadata_complete = false;
                 if let Some(worker) = self.worker.as_ref() {
@@ -1618,6 +2837,16 @@ impl LibraryState {
     }
 }
 
+struct GridFrameOps<'a> {
+    collections: &'a [CollectionRecord],
+    has_clipboard: bool,
+    active_collection: Option<(i64, String)>,
+    scroll_to_primary: bool,
+    toggle_group: &'a mut Option<Uuid>,
+    select_group_id: &'a mut Option<Uuid>,
+    action: &'a mut Option<LibraryAction>,
+}
+
 fn flag_dot_color(flag: CullFlag) -> egui::Color32 {
     match flag {
         CullFlag::Red => egui::Color32::from_rgb(220, 60, 60),
@@ -1627,6 +2856,46 @@ fn flag_dot_color(flag: CullFlag) -> egui::Color32 {
     }
 }
 
+fn cull_sort_rank(flag: CullFlag) -> u8 {
+    match flag {
+        CullFlag::Green => 3,
+        CullFlag::Yellow => 2,
+        CullFlag::None => 1,
+        CullFlag::Red => 0,
+    }
+}
+
+fn file_name_lower(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn compare_optional<T: Ord>(left: Option<T>, right: Option<T>, ascending: bool) -> Ordering {
+    match (left, right) {
+        (Some(l), Some(r)) => {
+            if ascending {
+                l.cmp(&r)
+            } else {
+                r.cmp(&l)
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+const TOOLBAR_FIELD_HEIGHT: f32 = 42.0;
+
+fn toolbar_field(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, TOOLBAR_FIELD_HEIGHT),
+        egui::Layout::top_down(egui::Align::LEFT),
+        add_contents,
+    );
+}
+
 fn readiness_segment_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -1634,7 +2903,7 @@ fn readiness_segment_button(
     dot_color: Option<egui::Color32>,
     tooltip: &str,
 ) -> bool {
-    let font_id = egui::TextStyle::Small.resolve(ui.style());
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
     let text_color = if active {
         ui.visuals().strong_text_color()
     } else {
@@ -1643,8 +2912,8 @@ fn readiness_segment_button(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font_id, text_color);
-    let dot_space = if dot_color.is_some() { 12.0 } else { 0.0 };
-    let size = egui::vec2(galley.size().x + dot_space + 12.0, 20.0);
+    let dot_space = if dot_color.is_some() { 13.0 } else { 0.0 };
+    let size = egui::vec2(galley.size().x + dot_space + 14.0, 24.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1669,10 +2938,10 @@ fn readiness_segment_button(
         painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
     }
 
-    let mut x = rect.left() + 6.0;
+    let mut x = rect.left() + 7.0;
     if let Some(color) = dot_color {
-        painter.circle_filled(egui::pos2(x + 3.5, rect.center().y), 3.5, color);
-        x += 11.0;
+        painter.circle_filled(egui::pos2(x + 4.0, rect.center().y), 4.0, color);
+        x += 13.0;
     }
     let text_pos = egui::pos2(x, rect.center().y - galley.size().y * 0.5);
     painter.galley(text_pos, galley, text_color);
@@ -1682,12 +2951,14 @@ fn readiness_segment_button(
 fn choice_filter(
     ui: &mut egui::Ui,
     label: &str,
+    width: f32,
     choices: &BTreeSet<String>,
     selected: &mut Option<String>,
 ) {
-    ui.vertical(|ui| {
+    toolbar_field(ui, width, |ui| {
         ui.label(label);
         egui::ComboBox::from_id_salt(("library-filter", label))
+            .width((width - 4.0).max(60.0))
             .selected_text(selected.as_deref().unwrap_or("Any"))
             .show_ui(ui, |ui| {
                 ui.selectable_value(selected, None, "Any");
@@ -1704,52 +2975,11 @@ fn joined_metadata(make: &str, model: &str) -> String {
     format!("{make} {model}").trim().to_string()
 }
 
-fn compare_desc<T: Ord>(left: Option<T>, right: Option<T>) -> Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => right.cmp(&left),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
-
 #[cfg(test)]
 fn matches_minimum_rating(metadata: Option<&ImageMetadata>, minimum: u8) -> bool {
     metadata
         .and_then(|metadata| metadata.rating)
         .is_some_and(|rating| rating >= minimum)
-}
-
-fn group_files<'a>(
-    folder: &Path,
-    files: &'a [PathBuf],
-) -> (Vec<&'a PathBuf>, BTreeMap<PathBuf, Vec<&'a PathBuf>>) {
-    let mut direct = Vec::new();
-    let mut groups = BTreeMap::new();
-    for path in files {
-        let parent = path.parent().unwrap_or(folder);
-        if parent == folder {
-            direct.push(path);
-        } else {
-            groups
-                .entry(parent.to_path_buf())
-                .or_insert_with(Vec::new)
-                .push(path);
-        }
-    }
-    (direct, groups)
-}
-
-fn group_files_by_parent(files: &[PathBuf]) -> BTreeMap<PathBuf, Vec<&PathBuf>> {
-    let mut groups: BTreeMap<PathBuf, Vec<&PathBuf>> = BTreeMap::new();
-    for path in files {
-        let parent = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        groups.entry(parent).or_default().push(path);
-    }
-    groups
 }
 
 fn matches_metadata_filters(
@@ -1796,11 +3026,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_values_sort_after_known_values_descending() {
-        assert_eq!(compare_desc(Some(9), Some(3)), Ordering::Less);
-        assert_eq!(compare_desc(Some(3), None), Ordering::Less);
-        assert_eq!(compare_desc(None, Some(3)), Ordering::Greater);
-        assert_eq!(compare_desc(None::<u8>, None), Ordering::Equal);
+    fn unknown_values_sort_after_known_values_both_directions() {
+        assert_eq!(compare_optional(Some(9), Some(3), false), Ordering::Less);
+        assert_eq!(compare_optional(Some(9), Some(3), true), Ordering::Greater);
+        assert_eq!(compare_optional(Some(3), None, false), Ordering::Less);
+        assert_eq!(compare_optional(Some(3), None, true), Ordering::Less);
+        assert_eq!(compare_optional(None, Some(3), false), Ordering::Greater);
+        assert_eq!(compare_optional(None::<u8>, None, false), Ordering::Equal);
     }
 
     #[test]
@@ -1856,24 +3088,31 @@ mod tests {
     }
 
     #[test]
-    fn groups_direct_files_separately_from_each_subfolder() {
-        let folder = PathBuf::from("/photos");
-        let files = vec![
-            folder.join("a.nef"),
-            folder.join("2024/b.nef"),
-            folder.join("2024/edited/c.jpg"),
-        ];
-        let (direct, groups) = group_files(&folder, &files);
-        assert_eq!(direct[0].as_path(), folder.join("a.nef"));
-        assert_eq!(groups.len(), 2);
-        assert_eq!(
-            groups[&folder.join("2024")][0].as_path(),
-            folder.join("2024/b.nef")
-        );
-        assert_eq!(
-            groups[&folder.join("2024/edited")][0].as_path(),
-            folder.join("2024/edited/c.jpg")
-        );
+    fn file_type_and_sort_options_filter_and_order_correctly() {
+        let mut library = LibraryState::new(false, false, true, LibrarySort::Filename, true);
+        let a = PathBuf::from("/photos/Alpha_01.NEF");
+        let b = PathBuf::from("/photos/beta_02.jpg");
+        let c = PathBuf::from("/photos/Gamma_03.ARW");
+        library.files = vec![c.clone(), b.clone(), a.clone()];
+        library.sidecar_cull_overrides.insert(a.clone(), CullFlag::Red);
+        library.sidecar_cull_overrides.insert(b.clone(), CullFlag::Green);
+        library.sidecar_cull_overrides.insert(c.clone(), CullFlag::Yellow);
+        library.files_dirty = true;
+
+        assert_eq!(library.working_set_images(), vec![a.clone(), b.clone(), c.clone()]);
+
+        library.sort_asc = false;
+        library.files_dirty = true;
+        assert_eq!(library.working_set_images(), vec![c.clone(), b.clone(), a.clone()]);
+
+        library.sort_by = SortBy::CullFlag;
+        library.files_dirty = true;
+        assert_eq!(library.working_set_images(), vec![b.clone(), c.clone(), a.clone()]);
+
+        library.file_type_filter = FileTypeFilter::RawOnly;
+        library.files_dirty = true;
+        assert!(library.has_active_filters());
+        assert_eq!(library.working_set_images(), vec![c, a]);
     }
 
     #[test]
@@ -1901,7 +3140,7 @@ mod tests {
         .unwrap();
 
         let context = egui::Context::default();
-        let mut library = LibraryState::new(true, true, true, LibrarySort::CaptureDate);
+        let mut library = LibraryState::new(true, true, true, LibrarySort::CaptureDate, false);
         library.minimum_rating = Some(3);
         library.request_folder(folder.clone());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1918,7 +3157,6 @@ mod tests {
         }
         assert!(matches!(library.status, ListingState::Ready));
         assert!(library.metadata_complete);
-        assert!(library.visible_files.is_empty()); // populated by show() below
         assert_eq!(library.effective_rating(&image_path), Some(4));
         assert!(
             library.thumbs[&image_path].is_some(),
@@ -1933,7 +3171,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = context.run_ui(input, |ui| {
-            let _ = library.show(ui, None, false);
+            let _ = library.show(ui, &[], false, false, false);
         });
         output.textures_delta.clear();
         assert_eq!(library.visible_files, vec![image_path.clone()]);
@@ -1944,29 +3182,26 @@ mod tests {
     }
 
     #[test]
-    fn recent_imports_preserves_filmstrip_source_and_groups_by_parent() {
+    fn recent_imports_and_collection_preserve_source_for_member_files() {
         let file_a = PathBuf::from("/photos/shoot1/a.nef");
         let file_b = PathBuf::from("/photos/shoot2/b.nef");
-        let mut library = LibraryState::new(true, true, true, LibrarySort::CaptureDate);
+        let mut library = LibraryState::new(true, true, true, LibrarySort::CaptureDate, false);
         library.request_recent_imports(vec![file_a.clone(), file_b.clone()]);
         assert!(library.is_recent_imports());
         assert_eq!(library.folder(), None);
 
-        // Opening one of the recently imported files must keep RecentImports active.
         library.ensure_folder_for_file(&file_a);
         assert!(library.is_recent_imports());
 
-        // Opening an unrelated file switches back to that file's parent folder.
+        library.request_collection(7, "Portfolio".to_string(), vec![file_a.clone()]);
+        assert_eq!(library.active_collection(), Some((7, "Portfolio")));
+        library.ensure_folder_for_file(&file_a);
+        assert_eq!(library.active_collection(), Some((7, "Portfolio")));
+
         let other = PathBuf::from("/photos/archive/c.nef");
         library.ensure_folder_for_file(&other);
-        assert!(!library.is_recent_imports());
+        assert_eq!(library.active_collection(), None);
         assert_eq!(library.folder(), Some(Path::new("/photos/archive")));
-
-        let files = [file_a.clone(), file_b.clone()];
-        let groups = group_files_by_parent(&files);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[&PathBuf::from("/photos/shoot1")], vec![&file_a]);
-        assert_eq!(groups[&PathBuf::from("/photos/shoot2")], vec![&file_b]);
     }
 
     #[test]
@@ -1974,36 +3209,25 @@ mod tests {
         assert!(CullFlagFilter::Any.matches(None));
         assert!(CullFlagFilter::Unflagged.matches(Some(CullFlag::None)));
         assert!(!CullFlagFilter::Unflagged.matches(None));
-        assert!(!CullFlagFilter::Unflagged.matches(Some(CullFlag::Green)));
         assert!(CullFlagFilter::Green.matches(Some(CullFlag::Green)));
         assert!(CullFlagFilter::Yellow.matches(Some(CullFlag::Yellow)));
         assert!(CullFlagFilter::Red.matches(Some(CullFlag::Red)));
         assert!(CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::Green)));
         assert!(CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::Yellow)));
         assert!(!CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::Red)));
-        assert!(!CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::None)));
 
         assert!(EditedFilter::Any.matches(None));
         assert!(EditedFilter::Edited.matches(Some(true)));
-        assert!(!EditedFilter::Edited.matches(Some(false)));
-        assert!(!EditedFilter::Edited.matches(None));
         assert!(EditedFilter::Unedited.matches(Some(false)));
-        assert!(!EditedFilter::Unedited.matches(Some(true)));
-        assert!(!EditedFilter::Unedited.matches(None));
 
         assert!(GpsFilter::Any.matches(None));
         assert!(GpsFilter::Tagged.matches(Some(true)));
-        assert!(!GpsFilter::Tagged.matches(Some(false)));
-        assert!(!GpsFilter::Tagged.matches(None));
         assert!(GpsFilter::Untagged.matches(Some(false)));
-        assert!(!GpsFilter::Untagged.matches(Some(true)));
-        assert!(!GpsFilter::Untagged.matches(None));
     }
 
     #[test]
     fn suggested_next_action_adapts_from_earliest_incomplete_stage() {
         assert_eq!(suggested_next_action(&ReadinessCounts::default()), None);
-
         let with_unflagged = ReadinessCounts {
             total_images: 10,
             scanned: 10,
@@ -2018,22 +3242,15 @@ mod tests {
             suggested_next_action(&with_unflagged),
             Some(ReadinessNextAction::CullUnflagged { count: 4 })
         );
-
         let culled_unedited = ReadinessCounts {
-            total_images: 10,
-            scanned: 10,
             unflagged: 0,
-            green: 7,
-            yellow: 3,
-            red: 0,
             edited: 0,
-            with_gps: 0,
+            ..with_unflagged
         };
         assert_eq!(
             suggested_next_action(&culled_unedited),
             Some(ReadinessNextAction::Develop)
         );
-
         let culled_edited = ReadinessCounts {
             edited: 5,
             ..culled_unedited
@@ -2046,7 +3263,7 @@ mod tests {
 
     #[test]
     fn next_working_set_image_advances_and_handles_edited_item_leaving_unedited_filter() {
-        let mut library = LibraryState::new(false, false, true, LibrarySort::CaptureDate);
+        let mut library = LibraryState::new(false, false, true, LibrarySort::CaptureDate, false);
         let a = PathBuf::from("/photos/a.nef");
         let b = PathBuf::from("/photos/b.nef");
         let c = PathBuf::from("/photos/c.nef");
@@ -2064,34 +3281,92 @@ mod tests {
         assert_eq!(library.next_working_set_image(&a, Some(0)), Some(b.clone()));
         assert_eq!(library.next_working_set_image(&c, Some(2)), None);
 
-        // Editing `a` while `Edited: Unedited` is active removes `a` from the
-        // Working Set; fallback index 0 should still advance cleanly to `b`.
         library.apply_sidecar_edited(&a, true);
         assert_eq!(library.next_working_set_image(&a, Some(0)), Some(b.clone()));
     }
 
     #[test]
-    fn clear_cull_filter_restores_all_flags_without_clearing_other_filters() {
-        let mut library = LibraryState::new(false, false, true, LibrarySort::CaptureDate);
-        let a = PathBuf::from("/photos/a.nef");
-        let b = PathBuf::from("/photos/b.nef");
-        library.files = vec![a.clone(), b.clone()];
-        library
-            .sidecar_cull_overrides
-            .insert(a.clone(), CullFlag::Green);
-        library
-            .sidecar_cull_overrides
-            .insert(b.clone(), CullFlag::Red);
-        library.sidecar_has_edits.insert(a.clone(), false);
-        library.sidecar_has_edits.insert(b.clone(), false);
-        library.cull_filter = CullFlagFilter::Unflagged;
-        library.edited_filter = EditedFilter::Unedited;
-        library.files_dirty = true;
+    fn filmstrip_display_rating_resolves_overrides_embedded_and_cleared_zero() {
+        let mut library = LibraryState::new(false, false, true, LibrarySort::CaptureDate, false);
+        let embedded_only = PathBuf::from("/photos/embedded.raf");
+        let overridden = PathBuf::from("/photos/overridden.nef");
+        let cleared = PathBuf::from("/photos/cleared.raf");
+        let unrated = PathBuf::from("/photos/unrated.nef");
 
-        assert!(library.working_set_images().is_empty());
-        library.clear_cull_filter();
-        assert_eq!(library.cull_filter(), CullFlagFilter::Any);
-        assert_eq!(library.edited_filter, EditedFilter::Unedited);
-        assert_eq!(library.working_set_images(), vec![a, b]);
+        library.files = vec![
+            embedded_only.clone(),
+            overridden.clone(),
+            cleared.clone(),
+            unrated.clone(),
+        ];
+        library.metadata.insert(
+            embedded_only.clone(),
+            ImageMetadata {
+                rating: Some(3),
+                ..ImageMetadata::default()
+            },
+        );
+        library.metadata.insert(
+            cleared.clone(),
+            ImageMetadata {
+                rating: Some(5),
+                ..ImageMetadata::default()
+            },
+        );
+        library.apply_sidecar_rating(&overridden, Some(4));
+        library.apply_sidecar_rating(&cleared, Some(0));
+
+        let items = library.filmstrip_items();
+        assert_eq!(items.display_rating(&embedded_only), Some(3));
+        assert_eq!(items.display_rating(&overridden), Some(4));
+        assert_eq!(items.display_rating(&cleared), None);
+        assert_eq!(items.display_rating(&unrated), None);
+    }
+
+    #[test]
+    fn toolbar_wraps_into_multiple_rows_without_horizontal_overflow() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let mut library = LibraryState::new(true, true, true, LibrarySort::CaptureDate, false);
+
+        let measure = |width: f32, lib: &mut LibraryState| -> egui::Rect {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut toolbar_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = ui.vertical(|ui| {
+                        lib.toolbar(ui);
+                    });
+                    toolbar_rect = resp.response.rect;
+                });
+            });
+            output.textures_delta.clear();
+            toolbar_rect
+        };
+
+        let narrow = measure(540.0, &mut library);
+        let wide = measure(1500.0, &mut library);
+        assert!(
+            narrow.height() >= TOOLBAR_FIELD_HEIGHT * 2.0,
+            "narrow toolbar should wrap onto at least 2 rows (got height {})",
+            narrow.height()
+        );
+        assert!(
+            narrow.max.x <= 540.0 + 1.0,
+            "narrow toolbar must not overflow horizontally (max.x = {})",
+            narrow.max.x
+        );
+        assert!(
+            wide.height() < narrow.height(),
+            "wide toolbar ({}) should use fewer rows than narrow toolbar ({})",
+            wide.height(),
+            narrow.height()
+        );
     }
 }

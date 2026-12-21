@@ -11,7 +11,7 @@ The home workbench where the user selects a Library Source, filters images into 
 _Avoid_: Catalog, gallery, browser tab
 
 **Library Source**:
-The unfiltered backing scope selected in Library — either a single folder (optionally including subfolders) or the active Recent Import Session.
+The unfiltered backing scope selected in Library — a single folder (optionally including subfolders), the active Recent Import Session, or a Collection.
 _Avoid_: Root, working set, active folder
 
 **Working Set**:
@@ -34,6 +34,24 @@ _Avoid_: Stage, tab, pipeline pass
 The rolling set of images imported within the last 24 hours without an 11-hour gap between consecutive import batches.
 _Avoid_: Import history, recent folder
 
+### Library Organization
+
+**Collection**:
+A named, flat, user-curated list of images from any folder that can be browsed as a Library Source.
+_Avoid_: Album, smart folder, tag, catalog set
+
+**Image Group**:
+A flat, user-created visual bundle of related images in Library (such as a RAW+JPEG pair, bracket, or burst) that collapses behind a single Group Cover.
+_Avoid_: Stack (reserved for computational HDR/Focus pixel merging), cluster, set, auto-group
+
+**Group Cover**:
+The single representative image displayed for an Image Group when collapsed in Library.
+_Avoid_: Top photo, hero image, primary
+
+**Selection**:
+The one or more images currently highlighted in Library as the target of batch actions, distinct from the Working Set.
+_Avoid_: Working set, active list, batch
+
 ### Culling & Edits
 
 **Cull Flag**:
@@ -41,7 +59,7 @@ A per-image triage mark stored in the sidecar: Green, Yellow, Red, or Unflagged.
 _Avoid_: Color label, tag, pick flag
 
 **Sidecar**:
-The single `.lowlab` file paired one-to-one with a source image file that stores its non-destructive edits, ratings, and cull flag.
+The single `.lowlab` file paired one-to-one with a source image file that stores its non-destructive edits, ratings, cull flag, GPS override, and Image Group membership.
 _Avoid_: Metadata file, preset, catalog entry
 
 **Virtual Edit**:

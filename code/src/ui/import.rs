@@ -291,6 +291,7 @@ impl ImportWorkspace {
                 generation,
                 files,
                 error,
+                ..
             } => {
                 if generation == self.listing_generation
                     && self.current_folder.as_deref() == folder.as_deref()

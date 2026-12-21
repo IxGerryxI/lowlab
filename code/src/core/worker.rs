@@ -116,6 +116,7 @@ pub enum WorkerResponse {
         decode_time: Duration,
         adjustment_state: AdjustmentState,
         content: Box<LoadedContent>,
+        mask_overlay: Option<MaskOverlayData>,
     },
     Rendered {
         generation: u64,
@@ -527,6 +528,8 @@ enum PendingWork {
         generation: u64,
         path: PathBuf,
         adjustment_state: AdjustmentState,
+        mode: RenderMode,
+        overlay_mask_id: Option<Uuid>,
     },
     Render {
         generation: u64,
@@ -695,6 +698,8 @@ fn worker_loop(
                 generation,
                 path,
                 adjustment_state,
+                mode,
+                overlay_mask_id,
             }) => {
                 thumb_queue = None;
                 process_open_file(
@@ -704,6 +709,8 @@ fn worker_loop(
                     generation,
                     &path,
                     adjustment_state,
+                    mode,
+                    overlay_mask_id,
                 );
             }
             Some(PendingWork::Render {
@@ -784,6 +791,8 @@ fn absorb_request(request: WorkerRequest, batch: &mut DrainedBatch) -> bool {
                 generation,
                 path,
                 adjustment_state,
+                mode: RenderMode::Final,
+                overlay_mask_id: None,
             });
             batch.preset_thumbs = Some(PresetThumbCommand::Cancel);
         }
@@ -794,23 +803,24 @@ fn absorb_request(request: WorkerRequest, batch: &mut DrainedBatch) -> bool {
             mode,
             overlay_mask_id,
         } => {
-            // If an OpenFile for the same path is still queued and this is
-            // a Final render without an active mask overlay request, fold the
-            // newer adjustment state directly into it to avoid a second pass.
-            if mode == RenderMode::Final && overlay_mask_id.is_none() {
-                if let Some(PendingWork::Open {
-                    path: ref open_path,
-                    ..
-                }) = batch.work
-                {
-                    if *open_path == path {
-                        batch.work = Some(PendingWork::Open {
-                            generation,
-                            path,
-                            adjustment_state,
-                        });
-                        return true;
-                    }
+            // If an OpenFile for the same path is still queued, always fold the
+            // newer adjustment state, render mode, and mask overlay request
+            // directly into it so `PendingWork::Open` is never overwritten by a
+            // `PendingWork::Render` (which would skip `WorkerResponse::Loaded`).
+            if let Some(PendingWork::Open {
+                path: ref open_path,
+                ..
+            }) = batch.work
+            {
+                if *open_path == path {
+                    batch.work = Some(PendingWork::Open {
+                        generation,
+                        path,
+                        adjustment_state,
+                        mode,
+                        overlay_mask_id,
+                    });
+                    return true;
                 }
             }
             batch.work = Some(PendingWork::Render {
@@ -929,6 +939,7 @@ fn process_sample_white_balance(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_open_file(
     lens_db: &LensDatabase,
     cached_raw: &mut Option<CachedRaw>,
@@ -936,6 +947,8 @@ fn process_open_file(
     generation: u64,
     path: &Path,
     adjustment_state: AdjustmentState,
+    mode: RenderMode,
+    overlay_mask_id: Option<Uuid>,
 ) {
     let started = Instant::now();
 
@@ -966,41 +979,45 @@ fn process_open_file(
                 comp_buf: Vec::new(),
             };
 
-            let (preview_rgb, preview_size, applied_lens_label, _mask_overlay) =
+            let (preview_rgb, preview_size, applied_lens_label, mask_overlay) =
                 render_from_cached_raw(
                     &mut raw_cache,
                     lens_db,
                     &adjustment_state,
-                    RenderMode::Final,
-                    None,
+                    mode,
+                    overlay_mask_id,
                 );
             let histogram = Histogram::from_srgb_rgb8(&preview_rgb);
 
             *cached_raw = Some(raw_cache);
 
-            LoadedContent::Raw {
-                path: loaded_path,
-                metadata,
-                preview_rgb,
-                preview_size,
-                pre_crop_size,
-                applied_lens_label,
-                histogram,
-            }
+            (
+                LoadedContent::Raw {
+                    path: loaded_path,
+                    metadata,
+                    preview_rgb,
+                    preview_size,
+                    pre_crop_size,
+                    applied_lens_label,
+                    histogram,
+                },
+                mask_overlay,
+            )
         })
     } else {
         // Switching to a non-RAW display image releases any cached RAW buffer.
         *cached_raw = None;
-        loader::load_display_image(path).map(LoadedContent::Display)
+        loader::load_display_image(path).map(|img| (LoadedContent::Display(img), None))
     };
 
     match result {
-        Ok(content) => {
+        Ok((content, mask_overlay)) => {
             let _ = responses.send(WorkerResponse::Loaded {
                 generation,
                 decode_time: started.elapsed(),
                 adjustment_state,
                 content: Box::new(content),
+                mask_overlay,
             });
         }
         Err(error) => {
@@ -1046,7 +1063,16 @@ fn process_render_adjustments(
 
     // Cache miss: only RAW files participate in the adjustment pipeline.
     if loader::is_raw_path(path) {
-        process_open_file(lens_db, cached_raw, responses, generation, path, adjustment_state);
+        process_open_file(
+            lens_db,
+            cached_raw,
+            responses,
+            generation,
+            path,
+            adjustment_state,
+            mode,
+            overlay_mask_id,
+        );
     }
 }
 
@@ -1213,6 +1239,8 @@ mod tests {
             generation: 1,
             path: path.clone(),
             adjustment_state: AdjustmentState::default(),
+            mode: RenderMode::Final,
+            overlay_mask_id: None,
         };
         let edited = AdjustmentState {
             normalization: NormalizationState {
@@ -1244,6 +1272,47 @@ mod tests {
                     generation: 2,
                     path: path.clone(),
                     adjustment_state: edited.clone(),
+                    mode: RenderMode::Final,
+                    overlay_mask_id: None,
+                }),
+                ..DrainedBatch::default()
+            })
+        );
+
+        // Same-path RenderAdjustments with CropPreview + mask overlay also folds
+        // into a queued OpenFile rather than overwriting it with PendingWork::Render.
+        let mask_id = Uuid::new_v4();
+        let initial_crop = PendingWork::Open {
+            generation: 10,
+            path: path.clone(),
+            adjustment_state: AdjustmentState::default(),
+            mode: RenderMode::Final,
+            overlay_mask_id: None,
+        };
+        tx.send(WorkerRequest::RenderAdjustments {
+            generation: 11,
+            path: path.clone(),
+            adjustment_state: edited.clone(),
+            mode: RenderMode::CropPreview,
+            overlay_mask_id: Some(mask_id),
+        })
+        .unwrap();
+        let folded_overlay = drain_to_latest(
+            &rx,
+            DrainedBatch {
+                work: Some(initial_crop),
+                ..DrainedBatch::default()
+            },
+        );
+        assert_eq!(
+            folded_overlay,
+            Some(DrainedBatch {
+                work: Some(PendingWork::Open {
+                    generation: 11,
+                    path: path.clone(),
+                    adjustment_state: edited.clone(),
+                    mode: RenderMode::CropPreview,
+                    overlay_mask_id: Some(mask_id),
                 }),
                 ..DrainedBatch::default()
             })

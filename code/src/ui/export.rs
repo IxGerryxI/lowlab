@@ -83,6 +83,7 @@ enum ListingState {
 pub enum QuickScope {
     EditedInWorkingSet,
     AllInWorkingSet,
+    LibrarySelection,
     CurrentPhoto,
 }
 
@@ -91,6 +92,7 @@ impl QuickScope {
         match self {
             Self::EditedInWorkingSet => "Edited in Working Set",
             Self::AllInWorkingSet => "All in Working Set",
+            Self::LibrarySelection => "Library selection",
             Self::CurrentPhoto => "Current photo",
         }
     }
@@ -179,6 +181,7 @@ pub struct ExportWorkspace {
     working_set_files: Vec<PathBuf>,
     working_set_lookup: HashSet<PathBuf>,
     edited_paths: HashSet<PathBuf>,
+    library_selection: Vec<PathBuf>,
     current_photo: Option<PathBuf>,
     active_quick_scope: QuickScope,
     center_view: CenterView,
@@ -296,6 +299,7 @@ impl ExportWorkspace {
             working_set_files,
             working_set_lookup,
             edited_paths,
+            library_selection: Vec::new(),
             current_photo,
             active_quick_scope: QuickScope::AllInWorkingSet,
             center_view: CenterView::QuickScope(QuickScope::AllInWorkingSet),
@@ -393,6 +397,13 @@ impl ExportWorkspace {
         }
     }
 
+    /// Updates the optional Library multi-selection snapshot surfaced as a
+    /// 1-click Quick Scope button when `paths.len() > 1` (without altering the
+    /// shared Working Set per ADR-0001).
+    pub fn set_library_selection(&mut self, paths: Vec<PathBuf>) {
+        self.library_selection = paths;
+    }
+
     /// Clicks a Quick Scope item in the Left panel.
     ///
     /// - Switching to a **different** Quick Scope updates selection:
@@ -424,6 +435,12 @@ impl ExportWorkspace {
                 self.selected
                     .retain(|path| !self.working_set_lookup.contains(path));
                 for path in &self.working_set_files {
+                    self.selected.insert(path.clone());
+                }
+            }
+            QuickScope::LibrarySelection => {
+                self.selected.clear();
+                for path in &self.library_selection {
                     self.selected.insert(path.clone());
                 }
             }
@@ -594,6 +611,7 @@ impl ExportWorkspace {
         match &self.center_view {
             CenterView::QuickScope(QuickScope::EditedInWorkingSet) => self.edited_in_working_set(),
             CenterView::QuickScope(QuickScope::AllInWorkingSet) => self.working_set_files.clone(),
+            CenterView::QuickScope(QuickScope::LibrarySelection) => self.library_selection.clone(),
             CenterView::QuickScope(QuickScope::CurrentPhoto) => {
                 self.current_photo.iter().cloned().collect()
             }
@@ -608,6 +626,7 @@ impl ExportWorkspace {
                 generation,
                 files,
                 error,
+                ..
             } => {
                 if generation == self.extra_listing_generation
                     && self.extra_folder.as_deref() == folder.as_deref()
@@ -962,6 +981,21 @@ pub fn show_scope_panel(ui: &mut egui::Ui, ws: &mut ExportWorkspace) -> bool {
         },
     ) {
         ws.select_quick_scope(QuickScope::AllInWorkingSet);
+    }
+
+    if ws.library_selection.len() > 1 {
+        let sel_count = ws.library_selection.len();
+        if scope_row(
+            ui,
+            QuickScope::LibrarySelection.label(),
+            &sel_count.to_string(),
+            None,
+            active_scope_in_center == Some(QuickScope::LibrarySelection),
+            true,
+            "Export the photos currently selected in Library",
+        ) {
+            ws.select_quick_scope(QuickScope::LibrarySelection);
+        }
     }
 
     let current_count = if current_name.is_some() { "1" } else { "0" };
@@ -2433,6 +2467,47 @@ mod tests {
                 );
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_selection_quick_scope_selects_exact_subset_without_mutating_working_set() {
+        let dir =
+            std::env::temp_dir().join(format!("lowlab-export-libsel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.nef");
+        let b = dir.join("b.nef");
+        let c = dir.join("c.nef");
+        for path in [&a, &b, &c] {
+            fs::write(path, b"raw").unwrap();
+        }
+        let mut ws = ExportWorkspace::open(
+            std::slice::from_ref(&dir),
+            Some(dir.clone()),
+            vec![a.clone(), b.clone(), c.clone()],
+            HashSet::new(),
+            Some(a.clone()),
+            ExportInitialSettings {
+                dest_dir: Some(dir.clone()),
+                same_as_original: false,
+                jpeg_quality: 90,
+                max_long_edge: None,
+                dpi: None,
+                remove_metadata: false,
+                remove_gps: false,
+                collision: ExportCollisionPolicy::AutoRename,
+            },
+            egui::Context::default(),
+        );
+        ws.set_library_selection(vec![b.clone(), c.clone()]);
+        ws.select_quick_scope(QuickScope::LibrarySelection);
+        assert_eq!(ws.working_set_files.len(), 3);
+        assert_eq!(ws.selected.len(), 2);
+        assert!(ws.selected.contains(&b));
+        assert!(ws.selected.contains(&c));
+        assert!(!ws.selected.contains(&a));
 
         let _ = fs::remove_dir_all(&dir);
     }

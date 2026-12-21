@@ -11,13 +11,14 @@
 //! GPS sections once the RAW is decoded), and the viewport plus its info
 //! line in the center.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui;
 use uuid::Uuid;
 
+use crate::core::collections::CollectionRecord;
 use crate::core::export::{
     plan_export, run_export, summarize_export, ExportContext, ExportDestination,
     ExportFinishedDestination, ExportHandle, ExportUpdate,
@@ -30,11 +31,14 @@ use crate::core::import::{
 use crate::core::import_history::{
     current_unix_secs, prune_entries_in_memory, select_recent_imports, ImportHistoryEntry,
 };
+use crate::core::library_groups::{self, GroupMutation};
 use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::preset_worker::{PresetUpdate, PresetWorker};
 use crate::core::presets::{self, PresetDefinition};
-use crate::core::settings::{AppPreferences, SettingsUpdate, SettingsWorker};
-use crate::core::sidecar::{self, ImageSidecar};
+use crate::core::settings::{AppPreferences, LoadedSettings, SettingsUpdate, SettingsWorker};
+use crate::core::sidecar::{
+    self, AdjustmentPasteMask, AdjustmentState, AppliedPreset, CullFlag, ImageSidecar,
+};
 use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
 use crate::core::{AppState, LoadStatus, PollOutcome, PresetThumbJob, RenderMode};
 use crate::ui::crop_overlay::{self, CropOverlayState};
@@ -57,6 +61,8 @@ use crate::ui::import::{
     ImportWorkspace,
 };
 use crate::ui::library::{CullFlagFilter, LibraryAction, LibraryState};
+use crate::ui::library_dialogs::{self, LibraryDialogAction, LibraryDialogState};
+use crate::ui::library_inspector::{self, MultiSelectionAction, MultiSelectionSummary};
 use crate::ui::mask_overlay::{self, MaskOverlaySettings, MaskOverlayState};
 use crate::ui::preset_dialog::{self, PresetDialogState};
 use crate::ui::settings::{self, SettingsDialogState};
@@ -119,6 +125,7 @@ pub struct LowLabApp {
     settings_worker: Option<SettingsWorker>,
     preferences: AppPreferences,
     import_history: Vec<ImportHistoryEntry>,
+    collections: Vec<CollectionRecord>,
     recent_import_files: Vec<PathBuf>,
     recent_imports_next_expiry: Option<i64>,
     settings_error: Option<String>,
@@ -127,6 +134,10 @@ pub struct LowLabApp {
     active_sidecar: Option<ActiveSidecar>,
     sidebar: SidebarState,
     library: LibraryState,
+    adjustment_clipboard: Option<AdjustmentState>,
+    paste_mask: AdjustmentPasteMask,
+    library_dialog: LibraryDialogState,
+    multi_selection_bytes: Option<(Vec<PathBuf>, u64)>,
     filmstrip: FilmstripState,
     /// Metadata of the currently selected file, snapshotted at selection
     /// time for the right sidebar.
@@ -196,10 +207,14 @@ impl LowLabApp {
         initial_file: Option<PathBuf>,
         ctx: egui::Context,
         settings_worker: Option<SettingsWorker>,
-        preferences: AppPreferences,
-        import_history: Vec<ImportHistoryEntry>,
+        loaded_settings: LoadedSettings,
         settings_error: Option<String>,
     ) -> Self {
+        let LoadedSettings {
+            preferences,
+            import_history,
+            collections,
+        } = loaded_settings;
         egui_extras::install_image_loaders(&ctx);
         ctx.all_styles_mut(|style| {
             style.spacing.button_padding = egui::vec2(16.0, 8.0);
@@ -212,11 +227,13 @@ impl LowLabApp {
             preferences.folders_only,
         );
         sidebar.set_recent_imports_count(initial_recent.files.len());
+        sidebar.set_collections(collections.clone());
         let library = LibraryState::new(
             preferences.include_subfolders,
             preferences.separate_by_folder,
             preferences.show_only_images,
             preferences.library_sort,
+            preferences.library_sort_asc,
         );
         let sidecar_wake_ctx = ctx.clone();
         let sidecar_worker = match SidecarWorker::spawn_with_wake(move || {
@@ -267,10 +284,15 @@ impl LowLabApp {
             settings_dialog: SettingsDialogState::default(),
             sidebar,
             library,
+            adjustment_clipboard: None,
+            paste_mask: AdjustmentPasteMask::default(),
+            library_dialog: LibraryDialogState::None,
+            multi_selection_bytes: None,
             filmstrip: FilmstripState::new(),
             settings_worker,
             preferences,
             import_history,
+            collections,
             recent_import_files: initial_recent.files,
             recent_imports_next_expiry: initial_recent.next_expiry_at,
             sidecar_worker,
@@ -370,9 +392,35 @@ impl eframe::App for LowLabApp {
         self.poll_presets(ctx);
         if let Some(worker) = self.settings_worker.as_ref() {
             for update in worker.drain_updates() {
-                let SettingsUpdate::SaveFailed(error) = update;
-                self.settings_error = Some(error.clone());
-                self.footer_message = Some(format!("Settings were not saved: {error}"));
+                match update {
+                    SettingsUpdate::SaveFailed(error) => {
+                        self.settings_error = Some(error.clone());
+                        self.footer_message = Some(format!("Settings were not saved: {error}"));
+                    }
+                    SettingsUpdate::CollectionsUpdated {
+                        collections,
+                        created_id,
+                    } => {
+                        self.collections = collections.clone();
+                        self.sidebar.set_collections(collections.clone());
+                        self.library.sync_collections(&collections);
+                        if let Some(new_id) = created_id {
+                            if let Some(col) = self.collections.iter().find(|c| c.id == new_id) {
+                                self.footer_message = Some(format!(
+                                    "Collection \"{}\" created ({} {})",
+                                    col.name,
+                                    col.paths.len(),
+                                    if col.paths.len() == 1 { "photo" } else { "photos" }
+                                ));
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                    SettingsUpdate::CollectionError(error) => {
+                        self.footer_message = Some(format!("Collection error: {error}"));
+                        ctx.request_repaint();
+                    }
+                }
             }
         }
 
@@ -398,7 +446,8 @@ impl eframe::App for LowLabApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let modal_open = self.settings_open
             || self.preset_dialog.open
-            || self.sidebar.is_add_root_open()
+            || self.sidebar.is_modal_open()
+            || self.library_dialog.is_open()
             || self.import_completion_dialog.is_some()
             || self.gps.as_ref().is_some_and(GpsWorkspace::is_modal_open);
 
@@ -541,6 +590,49 @@ impl eframe::App for LowLabApp {
                 self.library
                     .request_recent_imports(self.recent_import_files.clone());
             }
+            Some(SidebarAction::NavigateCollection(id)) => {
+                if let Some(col) = self.collections.iter().find(|c| c.id == id).cloned() {
+                    if self.workspace == Workspace::Stage(Stage::Cull) {
+                        self.cull = None;
+                        self.cull_emptied_by_trash = false;
+                    } else if self.workspace == Workspace::Stage(Stage::Gps) {
+                        if let Some(ws) = self.gps.as_mut() {
+                            ws.mark_data_changed();
+                        }
+                    } else {
+                        self.navigate_to(Workspace::Library, root_ui.ctx());
+                    }
+                    self.library
+                        .request_collection(col.id, col.name, col.paths);
+                }
+            }
+            Some(SidebarAction::CreateCollection(name)) => {
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.create_collection(name, Vec::new());
+                    root_ui.ctx().request_repaint_after(Duration::from_millis(40));
+                } else {
+                    self.footer_message =
+                        Some("Could not create collection: settings database unavailable".to_string());
+                }
+            }
+            Some(SidebarAction::RenameCollection { id, name }) => {
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.rename_collection(id, name);
+                    root_ui.ctx().request_repaint_after(Duration::from_millis(40));
+                } else {
+                    self.footer_message =
+                        Some("Could not rename collection: settings database unavailable".to_string());
+                }
+            }
+            Some(SidebarAction::DeleteCollection(id)) => {
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.delete_collection(id);
+                    root_ui.ctx().request_repaint_after(Duration::from_millis(40));
+                } else {
+                    self.footer_message =
+                        Some("Could not delete collection: settings database unavailable".to_string());
+                }
+            }
             Some(SidebarAction::ShowInFileManager(path)) => {
                 open_in_file_manager(&path);
             }
@@ -580,6 +672,7 @@ impl eframe::App for LowLabApp {
             .is_some_and(loader::is_raw_path);
         let mut sidecar_result = SidecarUiResult::default();
         let mut develop_result = DevelopUiResult::default();
+        let mut multi_select_action: Option<MultiSelectionAction> = None;
         let mut advance_next_photo = false;
         let mut go_to_export = false;
         let show_right_sidebar = self.workspace == Workspace::Library
@@ -681,25 +774,49 @@ impl eframe::App for LowLabApp {
                                     })
                                     .show(ui, |ui| match self.workspace {
                                         Workspace::Library => {
-                                            let effective_gps = self.current_effective_gps();
-                                            file_info::show(
-                                                ui,
-                                                &self.file_info,
-                                                self.current_image_metadata(),
-                                                self.current_raw_metadata(),
-                                                effective_gps,
-                                            );
-                                            let selected_image_path = self
-                                                .file_info
-                                                .as_ref()
-                                                .map(|info| info.path.clone());
-                                            if let Some(path) = selected_image_path {
-                                                if loader::is_importable_image(&path) {
-                                                    sidecar_result = self.show_sidecar_controls(
-                                                        ui,
-                                                        &path,
-                                                        embedded_rating,
-                                                    );
+                                            if self.library.selection_len() > 1 {
+                                                let stats = self.library.selection_stats();
+                                                let total_bytes = self.cached_multi_selection_bytes();
+                                                let active_col = self
+                                                    .library
+                                                    .active_collection()
+                                                    .map(|(id, name)| (id, name.to_string()));
+                                                let summary = MultiSelectionSummary {
+                                                    count: stats.count,
+                                                    raw_count: stats.raw_count,
+                                                    total_bytes,
+                                                    shared_rating: stats.shared_rating,
+                                                    shared_cull: stats.shared_cull,
+                                                    has_clipboard: self.adjustment_clipboard.is_some(),
+                                                    any_in_group: stats.any_in_group,
+                                                    collections: &self.collections,
+                                                    active_collection: active_col
+                                                        .as_ref()
+                                                        .map(|(id, name)| (*id, name.as_str())),
+                                                };
+                                                multi_select_action =
+                                                    library_inspector::show(ui, &summary);
+                                            } else {
+                                                let effective_gps = self.current_effective_gps();
+                                                file_info::show(
+                                                    ui,
+                                                    &self.file_info,
+                                                    self.current_image_metadata(),
+                                                    self.current_raw_metadata(),
+                                                    effective_gps,
+                                                );
+                                                let selected_image_path = self
+                                                    .file_info
+                                                    .as_ref()
+                                                    .map(|info| info.path.clone());
+                                                if let Some(path) = selected_image_path {
+                                                    if loader::is_importable_image(&path) {
+                                                        sidecar_result = self.show_sidecar_controls(
+                                                            ui,
+                                                            &path,
+                                                            embedded_rating,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -717,6 +834,9 @@ impl eframe::App for LowLabApp {
         }
         self.handle_develop_ui_result(develop_result);
         self.handle_sidecar_ui_result(sidecar_result);
+        if let Some(action) = multi_select_action {
+            self.handle_multi_selection_action(action, root_ui.ctx());
+        }
         if advance_next_photo {
             if let Some(next_path) = next_develop_photo {
                 let previous = self.develop_step;
@@ -737,20 +857,18 @@ impl eframe::App for LowLabApp {
             );
         });
         self.handle_gps_outcome(gps_outcome, root_ui.ctx());
-        match library_action {
-            Some(LibraryAction::SelectFile(path)) => self.select_library_file(path),
-            Some(LibraryAction::OpenFile(path)) => self.open_file(path),
-            Some(LibraryAction::EnterCullUnflagged) => {
-                self.library.apply_unflagged_cull_filter();
-                self.navigate_to(Workspace::Stage(Stage::Cull), root_ui.ctx());
-            }
-            Some(LibraryAction::EnterDevelop) => {
-                self.navigate_to(Workspace::Stage(Stage::Develop), root_ui.ctx());
-            }
-            Some(LibraryAction::EnterExport) => {
-                self.navigate_to(Workspace::Stage(Stage::Export), root_ui.ctx());
-            }
-            None => {}
+        if let Some(action) = library_action {
+            self.handle_library_action(action, root_ui.ctx());
+        }
+
+        if let Some(dialog_action) = library_dialogs::show(
+            root_ui.ctx(),
+            &mut self.library_dialog,
+            &mut self.paste_mask,
+            &self.presets,
+            &self.collections,
+        ) {
+            self.handle_library_dialog_action(dialog_action, root_ui.ctx());
         }
 
         if go_to_export {
@@ -891,7 +1009,7 @@ impl LowLabApp {
         self.import_history
             .retain(|entry| !deleted.contains(&entry.path));
         if let Some(worker) = self.settings_worker.as_ref() {
-            worker.remove_imported_paths(deleted);
+            worker.remove_trashed_paths(deleted);
         }
         if self.import_history.len() != before {
             self.refresh_recent_imports(current_unix_secs(), false);
@@ -1058,7 +1176,8 @@ impl LowLabApp {
             .map(|info| info.path.clone())
             .or_else(|| self.state.current().map(|c| c.path().to_path_buf()))
             .filter(|path| loader::is_importable_image(path));
-        ExportWorkspace::open(
+        let library_selection = self.library.selected_importable_paths();
+        let mut ws = ExportWorkspace::open(
             self.sidebar.roots(),
             initial_folder,
             working_set_files,
@@ -1075,7 +1194,9 @@ impl LowLabApp {
                 collision: self.preferences.export_collision,
             },
             ctx.clone(),
-        )
+        );
+        ws.set_library_selection(library_selection);
+        ws
     }
 
     fn sync_export_working_set(&mut self, reset_selection: bool) {
@@ -1084,8 +1205,10 @@ impl LowLabApp {
         }
         let working_set_files = self.library.working_set_images();
         let edited_paths = self.library.working_set_edited_paths();
+        let library_selection = self.library.selected_importable_paths();
         if let Some(ws) = self.export.as_mut() {
             ws.sync_working_set(working_set_files, edited_paths, reset_selection);
+            ws.set_library_selection(library_selection);
         }
     }
 
@@ -1296,8 +1419,13 @@ impl LowLabApp {
     }
 
     fn persist_preferences(&mut self) {
-        let (include_subfolders, separate_by_folder, show_only_images, library_sort) =
-            self.library.persistent_settings();
+        let (
+            include_subfolders,
+            separate_by_folder,
+            show_only_images,
+            library_sort,
+            library_sort_asc,
+        ) = self.library.persistent_settings();
         let preferences = AppPreferences {
             library_roots: self.sidebar.roots().to_vec(),
             folders_only: self.sidebar.folders_only(),
@@ -1308,6 +1436,7 @@ impl LowLabApp {
             import_include_subfolders: self.preferences.import_include_subfolders,
             import_raw_only: self.preferences.import_raw_only,
             library_sort,
+            library_sort_asc,
             lensfun_dir: self.preferences.lensfun_dir.clone(),
             export_dir: self.preferences.export_dir.clone(),
             export_same_as_original: self.preferences.export_same_as_original,
@@ -1533,12 +1662,17 @@ impl LowLabApp {
             .or_else(|| self.state.current().map(|c| c.path().to_path_buf()))
             .filter(|path| loader::is_importable_image(path));
 
+        let needs_open = |state: &AppState, path: &Path| {
+            state.requested_path() != Some(path)
+                || (state.current().is_none() && matches!(state.status(), LoadStatus::Idle))
+        };
+
         if !working_set.is_empty() {
             self.develop_empty_working_set = false;
             let target = selected_candidate
                 .filter(|path| working_set.contains(path))
                 .unwrap_or_else(|| working_set[0].clone());
-            if self.state.requested_path() != Some(target.as_path()) {
+            if needs_open(&self.state, &target) {
                 self.open_file(target);
             }
             return;
@@ -1547,7 +1681,7 @@ impl LowLabApp {
         if !self.library.has_source() {
             if let Some(path) = selected_candidate {
                 self.develop_empty_working_set = false;
-                if self.state.requested_path() != Some(path.as_path()) {
+                if needs_open(&self.state, &path) {
                     self.open_file(path);
                 }
                 return;
@@ -1700,6 +1834,504 @@ impl LowLabApp {
         }
     }
 
+    fn cached_multi_selection_bytes(&mut self) -> Option<u64> {
+        let paths = self.library.selected_paths();
+        if let Some((cached_paths, total)) = self.multi_selection_bytes.as_ref() {
+            if *cached_paths == paths {
+                return Some(*total);
+            }
+        }
+        let mut total = 0u64;
+        for path in &paths {
+            if let Ok(meta) = std::fs::metadata(path) {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        self.multi_selection_bytes = Some((paths, total));
+        Some(total)
+    }
+
+    fn handle_library_action(&mut self, action: LibraryAction, ctx: &egui::Context) {
+        match action {
+            LibraryAction::SelectionChanged(primary) => {
+                self.multi_selection_bytes = None;
+                if let Some(path) = primary {
+                    self.select_library_file(path);
+                } else {
+                    self.file_info = None;
+                    self.active_sidecar = None;
+                }
+            }
+            LibraryAction::OpenFile(path) => self.open_file(path),
+            LibraryAction::SetRating { paths, rating } => self.apply_batch_rating(paths, rating),
+            LibraryAction::SetCullFlag { paths, flag } => self.apply_batch_cull_flag(paths, flag),
+            LibraryAction::CopyAdjustments(path) => self.request_copy_adjustments(&path),
+            LibraryAction::PasteAdjustments { paths, open_picker } => {
+                if self.adjustment_clipboard.is_none() {
+                    self.footer_message = Some("No copied adjustments to paste".to_string());
+                    return;
+                }
+                if open_picker {
+                    self.library_dialog = LibraryDialogState::PasteAdjustments { targets: paths };
+                } else {
+                    let mask = self.paste_mask;
+                    self.apply_batch_paste(paths, mask);
+                }
+            }
+            LibraryAction::OpenBatchPresetPicker(paths) => {
+                self.library_dialog = LibraryDialogState::BatchPreset {
+                    targets: paths,
+                    search: String::new(),
+                };
+            }
+            LibraryAction::RequestResetEdits(paths) => {
+                if paths.len() > 1 {
+                    self.library_dialog =
+                        LibraryDialogState::ConfirmResetEdits { targets: paths };
+                } else {
+                    self.apply_batch_reset_edits(paths);
+                }
+            }
+            LibraryAction::GroupPaths {
+                paths,
+                primary,
+                collapsed_groups,
+            } => {
+                let collapsed_set: HashSet<Uuid> = collapsed_groups.into_iter().collect();
+                let mutations = library_groups::plan_group_selection(
+                    &paths,
+                    primary.as_deref(),
+                    &collapsed_set,
+                    self.library.all_groups(),
+                );
+                let count = mutations.len();
+                self.apply_group_mutations(mutations);
+                if count >= 2 {
+                    self.footer_message = Some(format!("Grouped {count} photos"));
+                }
+            }
+            LibraryAction::UngroupPaths(paths) => {
+                let mutations =
+                    library_groups::plan_ungroup(&paths, self.library.all_groups());
+                let count = mutations.len();
+                self.apply_group_mutations(mutations);
+                if count > 0 {
+                    self.footer_message = Some(format!("Ungrouped {count} photos"));
+                }
+            }
+            LibraryAction::SetGroupCover(path) => {
+                let mutations = library_groups::plan_set_cover(&path, self.library.all_groups());
+                if !mutations.is_empty() {
+                    self.apply_group_mutations(mutations);
+                    self.footer_message =
+                        Some(format!("Set {} as Group Cover", file_label(&path)));
+                }
+            }
+            LibraryAction::AddToCollection {
+                collection_id,
+                paths,
+            } => {
+                let name = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == collection_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "Collection".to_string());
+                let count = paths.len();
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.add_to_collection(collection_id, paths);
+                    self.footer_message = Some(format!(
+                        "Added {count} {} to \"{name}\"",
+                        if count == 1 { "photo" } else { "photos" }
+                    ));
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+            }
+            LibraryAction::OpenNewCollectionFromSelection(paths) => {
+                self.library_dialog = LibraryDialogState::NewCollectionFromSelection {
+                    paths,
+                    name_input: String::new(),
+                    error: None,
+                    focus_input: true,
+                };
+            }
+            LibraryAction::RemoveFromCollection {
+                collection_id,
+                paths,
+            } => {
+                let count = paths.len();
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.remove_from_collection(collection_id, paths);
+                    self.footer_message = Some(format!(
+                        "Removed {count} {} from Collection",
+                        if count == 1 { "photo" } else { "photos" }
+                    ));
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+            }
+            LibraryAction::RemoveMissingFromCollection {
+                collection_id,
+                paths,
+            } => {
+                let count = paths.len();
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.remove_from_collection(collection_id, paths);
+                    self.footer_message = Some(format!(
+                        "Removed {count} unavailable {} from Collection",
+                        if count == 1 { "entry" } else { "entries" }
+                    ));
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+            }
+            LibraryAction::ShowInFileManager(path) => open_in_file_manager(&path),
+            LibraryAction::RequestTrash {
+                paths,
+                collapsed_groups,
+            } => {
+                self.library_dialog = LibraryDialogState::ConfirmTrash {
+                    selected_paths: paths,
+                    collapsed_groups,
+                };
+            }
+            LibraryAction::EnterCullUnflagged => {
+                self.library.apply_unflagged_cull_filter();
+                self.navigate_to(Workspace::Stage(Stage::Cull), ctx);
+            }
+            LibraryAction::EnterDevelop => {
+                self.navigate_to(Workspace::Stage(Stage::Develop), ctx);
+            }
+            LibraryAction::EnterExport => {
+                self.navigate_to(Workspace::Stage(Stage::Export), ctx);
+            }
+        }
+    }
+
+    fn handle_multi_selection_action(
+        &mut self,
+        action: MultiSelectionAction,
+        ctx: &egui::Context,
+    ) {
+        let paths = self.library.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let lib_action = match action {
+            MultiSelectionAction::SetRating(rating) => LibraryAction::SetRating { paths, rating },
+            MultiSelectionAction::SetCullFlag(flag) => LibraryAction::SetCullFlag { paths, flag },
+            MultiSelectionAction::PasteAdjustments { open_picker } => {
+                LibraryAction::PasteAdjustments { paths, open_picker }
+            }
+            MultiSelectionAction::OpenBatchPresetPicker => {
+                LibraryAction::OpenBatchPresetPicker(paths)
+            }
+            MultiSelectionAction::RequestResetEdits => LibraryAction::RequestResetEdits(paths),
+            MultiSelectionAction::GroupSelected => {
+                let collapsed_groups = self
+                    .library
+                    .collapsed_groups_in_paths(&paths)
+                    .into_iter()
+                    .map(|g| g.group_id)
+                    .collect();
+                LibraryAction::GroupPaths {
+                    paths,
+                    primary: self.library.primary_selected().map(Path::to_path_buf),
+                    collapsed_groups,
+                }
+            }
+            MultiSelectionAction::UngroupSelected => LibraryAction::UngroupPaths(paths),
+            MultiSelectionAction::AddToCollection(collection_id) => {
+                LibraryAction::AddToCollection {
+                    collection_id,
+                    paths,
+                }
+            }
+            MultiSelectionAction::NewCollectionFromSelection => {
+                LibraryAction::OpenNewCollectionFromSelection(paths)
+            }
+            MultiSelectionAction::RemoveFromCollection(collection_id) => {
+                LibraryAction::RemoveFromCollection {
+                    collection_id,
+                    paths,
+                }
+            }
+            MultiSelectionAction::RequestTrash => {
+                let collapsed_groups = self.library.collapsed_groups_in_paths(&paths);
+                LibraryAction::RequestTrash {
+                    paths,
+                    collapsed_groups,
+                }
+            }
+        };
+        self.handle_library_action(lib_action, ctx);
+    }
+
+    fn handle_library_dialog_action(&mut self, action: LibraryDialogAction, ctx: &egui::Context) {
+        match action {
+            LibraryDialogAction::Paste { targets, mask } => self.apply_batch_paste(targets, mask),
+            LibraryDialogAction::ApplyPreset {
+                targets,
+                preset,
+                label,
+            } => self.apply_batch_preset(targets, preset.map(|p| *p), &label),
+            LibraryDialogAction::ResetEdits(targets) => self.apply_batch_reset_edits(targets),
+            LibraryDialogAction::Trash(paths) => self.dispatch_trash_paths(paths, ctx),
+            LibraryDialogAction::CreateCollectionWithPaths { name, paths } => {
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.create_collection(name, paths);
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+            }
+        }
+    }
+
+    fn apply_batch_rating(&mut self, paths: Vec<PathBuf>, rating: u8) {
+        let mut applied = 0usize;
+        for path in paths {
+            if !loader::is_importable_image(&path) {
+                continue;
+            }
+            self.library.apply_sidecar_rating(&path, Some(rating));
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    let _ = sidecar.set_rating_override(Some(rating));
+                }
+            }
+            if let Some(worker) = self.sidecar_worker.as_ref() {
+                worker.set_rating(path, Some(rating));
+            }
+            applied += 1;
+        }
+        if applied > 1 {
+            let label = if rating == 0 {
+                "Cleared rating".to_string()
+            } else {
+                format!("Set {rating}★ rating")
+            };
+            self.footer_message = Some(format!("{label} on {applied} photos"));
+        }
+    }
+
+    fn apply_batch_cull_flag(&mut self, paths: Vec<PathBuf>, flag: CullFlag) {
+        let mut applied = 0usize;
+        for path in paths {
+            if !loader::is_importable_image(&path) {
+                continue;
+            }
+            self.library.apply_sidecar_cull(&path, flag);
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    sidecar.set_cull_flag(flag);
+                }
+            }
+            if let Some(worker) = self.sidecar_worker.as_ref() {
+                worker.set_cull_flag(path, flag);
+            }
+            applied += 1;
+        }
+        if applied > 0 {
+            let flag_name = match flag {
+                CullFlag::Green => "Green",
+                CullFlag::Yellow => "Yellow",
+                CullFlag::Red => "Red",
+                CullFlag::None => "Clear",
+            };
+            self.footer_message = Some(format!(
+                "Set Cull Flag ({flag_name}) on {applied} {}",
+                if applied == 1 { "photo" } else { "photos" }
+            ));
+        }
+    }
+
+    fn request_copy_adjustments(&mut self, path: &Path) {
+        if !loader::is_raw_path(path) {
+            self.footer_message =
+                Some("Copy Adjustments is only supported on RAW photos".to_string());
+            return;
+        }
+        if let Some(active) = self
+            .active_sidecar
+            .as_ref()
+            .filter(|active| active.path == path)
+        {
+            if let ActiveSidecarState::Ready { sidecar, .. } = &active.state {
+                let snapshot = sidecar
+                    .active_edit()
+                    .map(|e| e.adjustments.clone())
+                    .unwrap_or_default();
+                self.adjustment_clipboard = Some(snapshot);
+                self.footer_message = Some(format!(
+                    "Copied adjustments from {}",
+                    file_label(path)
+                ));
+                return;
+            }
+        }
+        if let Some(worker) = self.sidecar_worker.as_ref() {
+            worker.copy_adjustments(path.to_path_buf());
+        } else {
+            self.footer_message =
+                Some("Could not copy adjustments: sidecar worker unavailable".to_string());
+        }
+    }
+
+    fn apply_batch_paste(&mut self, paths: Vec<PathBuf>, mask: AdjustmentPasteMask) {
+        let Some(source) = self.adjustment_clipboard.clone() else {
+            return;
+        };
+        let mut applied = 0usize;
+        let mut skipped = 0usize;
+        for path in paths {
+            if !loader::is_raw_path(&path) {
+                skipped += 1;
+                continue;
+            }
+            let mut active_has_edits: Option<bool> = None;
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        edit.adjustments.apply_paste(&source, mask);
+                    }
+                    active_has_edits = Some(sidecar.has_edits());
+                }
+            }
+            let optimistic_edited = active_has_edits
+                .unwrap_or_else(|| self.library.is_edited(&path) || !source.is_neutral());
+            self.library.apply_sidecar_edited(&path, optimistic_edited);
+            if let Some(worker) = self.sidecar_worker.as_ref() {
+                worker.paste_adjustments(path, source.clone(), mask);
+            }
+            applied += 1;
+        }
+        self.footer_message = Some(format_raw_batch_status("Pasted adjustments to", applied, skipped));
+    }
+
+    fn apply_batch_preset(
+        &mut self,
+        paths: Vec<PathBuf>,
+        preset: Option<AppliedPreset>,
+        label: &str,
+    ) {
+        let mut applied = 0usize;
+        let mut skipped = 0usize;
+        for path in paths {
+            if !loader::is_raw_path(&path) {
+                skipped += 1;
+                continue;
+            }
+            let mut active_has_edits: Option<bool> = None;
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        edit.adjustments.apply_preset_snapshot(preset.clone());
+                    }
+                    active_has_edits = Some(sidecar.has_edits());
+                }
+            }
+            let optimistic_edited =
+                active_has_edits.unwrap_or_else(|| self.library.is_edited(&path) || preset.is_some());
+            self.library.apply_sidecar_edited(&path, optimistic_edited);
+            if let Some(worker) = self.sidecar_worker.as_ref() {
+                worker.apply_preset(path, preset.clone());
+            }
+            applied += 1;
+        }
+        let verb = if preset.is_some() {
+            format!("Applied preset \"{label}\" to")
+        } else {
+            "Cleared preset on".to_string()
+        };
+        self.footer_message = Some(format_raw_batch_status(&verb, applied, skipped));
+    }
+
+    fn apply_batch_reset_edits(&mut self, paths: Vec<PathBuf>) {
+        let mut applied = 0usize;
+        let mut skipped = 0usize;
+        for path in paths {
+            if !loader::is_raw_path(&path) {
+                skipped += 1;
+                continue;
+            }
+            self.library.apply_sidecar_edited(&path, false);
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    sidecar.reset_active_edits();
+                }
+            }
+            if let Some(worker) = self.sidecar_worker.as_ref() {
+                worker.reset_edits(path);
+            }
+            applied += 1;
+        }
+        self.footer_message = Some(format_raw_batch_status("Reset edits on", applied, skipped));
+    }
+
+    fn apply_group_mutations(&mut self, mutations: Vec<GroupMutation>) {
+        for m in mutations {
+            self.library
+                .apply_sidecar_group(&m.path, m.group_id, m.group_cover);
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == m.path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    sidecar.set_group(m.group_id, m.group_cover);
+                }
+            }
+            if let Some(worker) = self.sidecar_worker.as_ref() {
+                worker.set_group(m.path, m.group_id, m.group_cover);
+            }
+        }
+    }
+
+    fn dispatch_trash_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let mut unique = Vec::new();
+        for path in paths {
+            if self.library.mark_pending_delete(path.clone()) {
+                unique.push(path);
+            }
+        }
+        if unique.is_empty() {
+            return;
+        }
+        if let Some(worker) = self.sidecar_worker.as_ref() {
+            let count = unique.len();
+            worker.trash_images(unique);
+            self.footer_message = Some(format!(
+                "Moving {count} {} to Trash…",
+                if count == 1 { "photo" } else { "photos" }
+            ));
+            ctx.request_repaint();
+        } else {
+            let error = "Sidecar worker unavailable".to_string();
+            for path in unique {
+                let result = Err(error.clone());
+                self.library.apply_trashed_file(&path, &result);
+            }
+            self.footer_message = Some(format!("Could not move to trash: {error}"));
+        }
+    }
+
     fn open_file(&mut self, path: PathBuf) {
         let entering_develop = self.workspace != Workspace::Stage(Stage::Develop);
         self.leave_stage_cleanup(Workspace::Stage(Stage::Develop));
@@ -1718,6 +2350,7 @@ impl LowLabApp {
         self.file_info = FileInfo::from_path(&path);
         self.sidebar.select_file(path.clone());
         self.library.ensure_folder_for_file(&path);
+        self.library.sync_external_selection(Some(&path));
         self.last_develop_working_set_index = self.library.working_set_index(&path);
 
         // Reuse already-loaded sidecar adjustments when opening a file that
@@ -1790,6 +2423,11 @@ impl LowLabApp {
                                 .apply_sidecar_rating(&image, sidecar.metadata.rating_override);
                             self.library
                                 .apply_sidecar_edited(&image, sidecar.has_edits());
+                            self.library.apply_sidecar_group(
+                                &image,
+                                sidecar.metadata.group_id,
+                                sidecar.metadata.group_cover,
+                            );
                             self.library
                                 .apply_sidecar_gps(&image, sidecar.metadata.gps_override.clone());
                             let adjustments = sidecar
@@ -1849,8 +2487,25 @@ impl LowLabApp {
                     }
                     ctx.request_repaint();
                 }
+                SidecarUpdate::CopiedAdjustments { image, result } => {
+                    match result {
+                        Ok(adjustments) => {
+                            self.adjustment_clipboard = Some(*adjustments);
+                            self.footer_message = Some(format!(
+                                "Copied adjustments from {}",
+                                file_label(&image)
+                            ));
+                        }
+                        Err(error) => {
+                            self.footer_message =
+                                Some(format!("Could not copy adjustments: {error}"));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 SidecarUpdate::Trashed { image, result } => {
                     self.library.apply_trashed_file(&image, &result);
+                    self.multi_selection_bytes = None;
                     if let Some(ws) = self.cull.as_mut() {
                         ws.on_trash_result(&image, &result);
                         if ws.is_empty() && !ws.has_pending_deletes() {
@@ -1876,6 +2531,11 @@ impl LowLabApp {
                                 self.active_sidecar = None;
                             }
                             self.remove_deleted_recent_imports(vec![image]);
+                            let cleanup =
+                                library_groups::plan_single_member_cleanup(self.library.all_groups());
+                            if !cleanup.is_empty() {
+                                self.apply_group_mutations(cleanup);
+                            }
                         }
                         Err(error) => {
                             eprintln!(
@@ -2427,6 +3087,69 @@ impl LowLabApp {
         }
     }
 
+    fn show_develop_rating_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+        embedded_rating: Option<u8>,
+        modal_open: bool,
+    ) -> SidecarUiResult {
+        let Some(active) = self
+            .active_sidecar
+            .as_mut()
+            .filter(|active| active.path == path)
+        else {
+            return sidecar_controls::show_compact_bar(
+                ui,
+                None,
+                true,
+                None,
+                None,
+                embedded_rating,
+            );
+        };
+        match &mut active.state {
+            ActiveSidecarState::Loading => sidecar_controls::show_compact_bar(
+                ui,
+                None,
+                true,
+                None,
+                None,
+                embedded_rating,
+            ),
+            ActiveSidecarState::Failed(error) => sidecar_controls::show_compact_bar(
+                ui,
+                None,
+                false,
+                Some(error),
+                None,
+                embedded_rating,
+            ),
+            ActiveSidecarState::Ready {
+                sidecar,
+                save_error,
+                ..
+            } => {
+                let mut shortcut_changed = false;
+                if let Some(stars) = sidecar_controls::rating_shortcut_from_ctx(ui.ctx(), modal_open)
+                {
+                    let _ = sidecar.set_rating_override(Some(stars));
+                    shortcut_changed = true;
+                }
+                let mut result = sidecar_controls::show_compact_bar(
+                    ui,
+                    Some(sidecar),
+                    false,
+                    None,
+                    save_error.as_deref(),
+                    embedded_rating,
+                );
+                result.changed |= shortcut_changed;
+                result
+            }
+        }
+    }
+
     fn handle_sidecar_ui_result(&mut self, result: SidecarUiResult) {
         if !result.changed {
             return;
@@ -2526,7 +3249,9 @@ impl LowLabApp {
             Workspace::Library => {
                 return self.library.show(
                     ui,
-                    self.sidebar.selected_file().map(PathBuf::as_path),
+                    &self.collections,
+                    self.adjustment_clipboard.is_some(),
+                    modal_open,
                     self.export_job.is_some(),
                 );
             }
@@ -2694,9 +3419,18 @@ impl LowLabApp {
         }
         ui.separator();
 
-        // Reserve space at the bottom for the separator + scrollable filmstrip
-        // so the viewport fills the rest cleanly without clipping it.
-        let filmstrip_reserve = filmstrip::FILMSTRIP_HEIGHT + 12.0;
+        // Reserve space at the bottom for the compact rating row + separators +
+        // scrollable filmstrip so the viewport fills the rest cleanly without
+        // clipping them.
+        let show_rating_bar = active_path
+            .as_deref()
+            .is_some_and(loader::is_importable_image);
+        let rating_bar_reserve = if show_rating_bar {
+            sidecar_controls::DEVELOP_RATING_BAR_HEIGHT + 14.0
+        } else {
+            0.0
+        };
+        let filmstrip_reserve = rating_bar_reserve + filmstrip::FILMSTRIP_HEIGHT + 12.0;
         let viewport_height = (ui.available_height() - filmstrip_reserve).max(80.0);
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), viewport_height),
@@ -2706,6 +3440,18 @@ impl LowLabApp {
             },
         );
 
+        if show_rating_bar {
+            if let Some(path) = active_path.as_deref() {
+                ui.separator();
+                let embedded_rating = self
+                    .current_image_metadata()
+                    .and_then(|metadata| metadata.rating);
+                let rating_result =
+                    self.show_develop_rating_bar(ui, path, embedded_rating, modal_open);
+                self.handle_sidecar_ui_result(rating_result);
+            }
+        }
+
         ui.separator();
         let filmstrip_items = self.library.filmstrip_items();
         if let Some(clicked) = self.filmstrip.show(
@@ -2714,8 +3460,11 @@ impl LowLabApp {
             filmstrip_items.thumbs,
             active_path.as_deref(),
             |path| filmstrip_items.has_gps.get(path).copied().unwrap_or(false),
+            |path| filmstrip_items.display_rating(path),
         ) {
-            if active_path.as_deref() != Some(clicked.as_path()) {
+            let needs_reopen = self.state.current().is_none()
+                && !matches!(self.state.status(), LoadStatus::Loading { .. });
+            if active_path.as_deref() != Some(clicked.as_path()) || needs_reopen {
                 return Some(LibraryAction::OpenFile(clicked));
             }
         }
@@ -3083,6 +3832,17 @@ fn resolve_cli_path(path: PathBuf) -> PathBuf {
             .map(|cwd| cwd.join(&path))
             .unwrap_or(path)
     })
+}
+
+/// Formats footer status for RAW-only batch operations (paste, preset, reset),
+/// reporting skipped non-RAW files explicitly when mixed selections are edited.
+fn format_raw_batch_status(verb: &str, applied: usize, skipped: usize) -> String {
+    let raw_noun = if applied == 1 { "RAW photo" } else { "RAW photos" };
+    match (applied, skipped) {
+        (0, s) if s > 0 => format!("Skipped {s} non-RAW {} (RAW only)", if s == 1 { "file" } else { "files" }),
+        (a, 0) => format!("{verb} {a} {raw_noun}"),
+        (a, s) => format!("{verb} {a} {raw_noun} ({s} non-RAW skipped)"),
+    }
 }
 
 /// File name for the info line; the full path when there is no name.

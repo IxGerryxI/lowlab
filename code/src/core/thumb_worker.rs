@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 
+use uuid::Uuid;
+
 use crate::core::loader::{self, ImageMetadata};
 use crate::core::sidecar;
 
@@ -83,6 +85,10 @@ pub enum ThumbResponse {
         generation: u64,
         folder: Option<PathBuf>,
         files: Vec<PathBuf>,
+        /// Paths requested via `request_files` that no longer exist on disk
+        /// (empty for folder scans). Used by Collections to render the
+        /// non-destructive `"N files unavailable"` banner off the UI thread.
+        missing_files: Vec<PathBuf>,
         error: Option<String>,
     },
     /// One produced thumbnail for `path` (`None` = no preview possible).
@@ -103,6 +109,8 @@ pub enum ThumbResponse {
         sidecar_cull: Option<sidecar::CullFlag>,
         sidecar_has_edits: Option<bool>,
         sidecar_gps_override: Option<Option<sidecar::GpsOverride>>,
+        sidecar_group_id: Option<Option<Uuid>>,
+        sidecar_group_cover: Option<bool>,
         has_gps: bool,
         sidecar_error: Option<String>,
     },
@@ -173,17 +181,22 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
     while let Ok(first) = requests.recv() {
         let mut pending = Some(first);
         while let Some(request) = pending.take() {
-            let (folder, files, error) = match request.source {
+            let (folder, files, missing_files, error) = match request.source {
                 RequestSource::Folder(folder) => match list_files(&folder, request.options) {
-                    Ok(files) => (Some(folder), files, None),
-                    Err(error) => (Some(folder), Vec::new(), Some(error)),
+                    Ok(files) => (Some(folder), files, Vec::new(), None),
+                    Err(error) => (Some(folder), Vec::new(), Vec::new(), Some(error)),
                 },
                 RequestSource::Files(paths) => {
-                    let files = paths
-                        .into_iter()
-                        .filter(|path| path.is_file() && matches_file_filter(path, request.options))
-                        .collect();
-                    (None, files, None)
+                    let mut files = Vec::new();
+                    let mut missing_files = Vec::new();
+                    for path in paths {
+                        if !path.is_file() {
+                            missing_files.push(path);
+                        } else if matches_file_filter(&path, request.options) {
+                            files.push(path);
+                        }
+                    }
+                    (None, files, missing_files, None)
                 }
             };
             if responses
@@ -191,6 +204,7 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
                     generation: request.generation,
                     folder,
                     files: files.clone(),
+                    missing_files,
                     error,
                 })
                 .is_err()
@@ -228,6 +242,8 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
                             sidecar_cull: file_data.sidecar.cull_flag,
                             sidecar_has_edits: file_data.sidecar.has_edits,
                             sidecar_gps_override: file_data.sidecar.gps_override,
+                            sidecar_group_id: file_data.sidecar.group_id,
+                            sidecar_group_cover: file_data.sidecar.group_cover,
                             has_gps: file_data.has_gps,
                             sidecar_error: file_data.sidecar.error,
                         })
@@ -310,6 +326,8 @@ struct SidecarReadSummary {
     cull_flag: Option<sidecar::CullFlag>,
     has_edits: Option<bool>,
     gps_override: Option<Option<sidecar::GpsOverride>>,
+    group_id: Option<Option<Uuid>>,
+    group_cover: Option<bool>,
     error: Option<String>,
 }
 
@@ -374,6 +392,8 @@ fn read_sidecar_summary(path: &Path, include_metadata: bool) -> SidecarReadSumma
             cull_flag: Some(sidecar.metadata.cull_flag),
             has_edits: Some(sidecar.has_edits()),
             gps_override: Some(sidecar.metadata.gps_override),
+            group_id: Some(sidecar.metadata.group_id),
+            group_cover: Some(sidecar.metadata.group_cover),
             error: None,
         },
         Err(error) => SidecarReadSummary {
@@ -381,6 +401,8 @@ fn read_sidecar_summary(path: &Path, include_metadata: bool) -> SidecarReadSumma
             cull_flag: Some(sidecar::CullFlag::None),
             has_edits: Some(false),
             gps_override: Some(None),
+            group_id: Some(None),
+            group_cover: Some(false),
             error: Some(error.to_string()),
         },
     }
@@ -605,11 +627,13 @@ mod tests {
                         generation,
                         folder,
                         files,
+                        missing_files,
                         error,
                     } => {
                         assert_eq!(generation, 1);
                         assert_eq!(folder, Some(dir.clone()));
                         assert_eq!(files, vec![png.clone()]);
+                        assert!(missing_files.is_empty());
                         assert_eq!(error, None);
                         saw_listing = true;
                     }
@@ -717,6 +741,7 @@ mod tests {
             .unwrap();
         fs::write(&txt, b"notes").unwrap();
 
+        let missing_expected = missing.clone();
         let worker = ThumbWorker::spawn().unwrap();
         worker.request_files(
             vec![png.clone(), txt.clone(), missing],
@@ -741,11 +766,13 @@ mod tests {
                         generation,
                         folder,
                         files,
+                        missing_files,
                         error,
                     } => {
                         assert_eq!(generation, 3);
                         assert_eq!(folder, None);
                         assert_eq!(files, vec![png.clone()]);
+                        assert_eq!(missing_files, vec![missing_expected.clone()]);
                         assert_eq!(error, None);
                         saw_listing = true;
                     }

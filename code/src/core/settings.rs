@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+use crate::core::collections::{self, CollectionRecord};
 use crate::core::export::{
     ExportCollisionPolicy, DEFAULT_JPEG_QUALITY, MAX_EXPORT_DPI, MAX_JPEG_QUALITY,
     MAX_MAX_LONG_EDGE, MIN_EXPORT_DPI, MIN_JPEG_QUALITY, MIN_MAX_LONG_EDGE,
@@ -16,7 +17,7 @@ use crate::core::export::{
 use crate::core::import::ImportMode;
 use crate::core::import_history::{current_unix_secs, ImportHistoryEntry, RECENT_WINDOW_SECS};
 
-const DATABASE_SCHEMA_VERSION: i64 = 6;
+const DATABASE_SCHEMA_VERSION: i64 = 7;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 const IMPORT_HISTORY_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS import_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -26,12 +27,27 @@ const IMPORT_HISTORY_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS import_histo
     );
     CREATE INDEX IF NOT EXISTS idx_import_history_imported_at
         ON import_history (imported_at DESC);";
+const COLLECTIONS_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS collections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS collection_items (
+        collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+        path BLOB NOT NULL,
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (collection_id, path)
+    );
+    CREATE INDEX IF NOT EXISTS idx_collection_items_path
+        ON collection_items (path);";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LibrarySort {
     #[default]
     CaptureDate,
     Rating,
+    Filename,
+    CullFlag,
 }
 
 impl LibrarySort {
@@ -39,6 +55,8 @@ impl LibrarySort {
         match self {
             Self::CaptureDate => "capture_date",
             Self::Rating => "rating",
+            Self::Filename => "filename",
+            Self::CullFlag => "cull_flag",
         }
     }
 
@@ -46,6 +64,8 @@ impl LibrarySort {
         match value {
             "capture_date" => Ok(Self::CaptureDate),
             "rating" => Ok(Self::Rating),
+            "filename" => Ok(Self::Filename),
+            "cull_flag" => Ok(Self::CullFlag),
             _ => Err(SettingsError::Invalid(format!(
                 "unknown Library sort value {value:?}"
             ))),
@@ -64,6 +84,7 @@ pub struct AppPreferences {
     pub import_include_subfolders: bool,
     pub import_raw_only: bool,
     pub library_sort: LibrarySort,
+    pub library_sort_asc: bool,
     /// Optional user directory containing additional Lensfun XML profile files.
     pub lensfun_dir: Option<PathBuf>,
     /// Last directory used in the Export dialog.
@@ -96,6 +117,7 @@ impl Default for AppPreferences {
             import_include_subfolders: false,
             import_raw_only: false,
             library_sort: LibrarySort::CaptureDate,
+            library_sort_asc: false,
             lensfun_dir: None,
             export_dir: None,
             export_same_as_original: false,
@@ -113,6 +135,7 @@ impl Default for AppPreferences {
 pub struct LoadedSettings {
     pub preferences: AppPreferences,
     pub import_history: Vec<ImportHistoryEntry>,
+    pub collections: Vec<CollectionRecord>,
 }
 
 enum Request {
@@ -122,9 +145,30 @@ enum Request {
         imported_at: i64,
         paths: Vec<PathBuf>,
     },
-    RemoveImportedPaths(Vec<PathBuf>),
+    RemoveTrashedPaths(Vec<PathBuf>),
     PruneImportHistory {
         now_secs: i64,
+    },
+    CreateCollection {
+        name: String,
+        initial_paths: Vec<PathBuf>,
+        created_at: i64,
+    },
+    RenameCollection {
+        id: i64,
+        name: String,
+    },
+    DeleteCollection {
+        id: i64,
+    },
+    AddToCollection {
+        id: i64,
+        paths: Vec<PathBuf>,
+        added_at: i64,
+    },
+    RemoveFromCollection {
+        id: i64,
+        paths: Vec<PathBuf>,
     },
     Shutdown,
 }
@@ -132,6 +176,11 @@ enum Request {
 #[derive(Debug)]
 pub enum SettingsUpdate {
     SaveFailed(String),
+    CollectionsUpdated {
+        collections: Vec<CollectionRecord>,
+        created_id: Option<i64>,
+    },
+    CollectionError(String),
 }
 
 /// A SQLite connection owned by a background thread. UI preference mutations
@@ -163,10 +212,12 @@ impl SettingsWorker {
         fs::create_dir_all(parent)?;
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(2))?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
         initialize_schema(&connection)?;
         prune_expired_import_history(&connection, now_secs)?;
         let preferences = load_preferences(&connection)?;
         let import_history = load_import_history(&connection, now_secs)?;
+        let collections = load_collections(&connection)?;
         let (requests, request_rx) = mpsc::channel();
         let (update_tx, updates) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -181,6 +232,7 @@ impl SettingsWorker {
             LoadedSettings {
                 preferences,
                 import_history,
+                collections,
             },
         ))
     }
@@ -200,17 +252,56 @@ impl SettingsWorker {
         });
     }
 
-    pub fn remove_imported_paths(&self, paths: Vec<PathBuf>) {
+    /// Removes trashed paths from both `import_history` and `collection_items`
+    /// in a single transaction, emitting `CollectionsUpdated` when collections
+    /// changed.
+    pub fn remove_trashed_paths(&self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
-        let _ = self.requests.send(Request::RemoveImportedPaths(paths));
+        let _ = self.requests.send(Request::RemoveTrashedPaths(paths));
     }
 
     pub fn prune_import_history(&self, now_secs: i64) {
         let _ = self
             .requests
             .send(Request::PruneImportHistory { now_secs });
+    }
+
+    pub fn create_collection(&self, name: String, initial_paths: Vec<PathBuf>) {
+        let _ = self.requests.send(Request::CreateCollection {
+            name,
+            initial_paths,
+            created_at: current_unix_secs(),
+        });
+    }
+
+    pub fn rename_collection(&self, id: i64, name: String) {
+        let _ = self.requests.send(Request::RenameCollection { id, name });
+    }
+
+    pub fn delete_collection(&self, id: i64) {
+        let _ = self.requests.send(Request::DeleteCollection { id });
+    }
+
+    pub fn add_to_collection(&self, id: i64, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let _ = self.requests.send(Request::AddToCollection {
+            id,
+            paths,
+            added_at: current_unix_secs(),
+        });
+    }
+
+    pub fn remove_from_collection(&self, id: i64, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let _ = self
+            .requests
+            .send(Request::RemoveFromCollection { id, paths });
     }
 
     pub fn drain_updates(&self) -> Vec<SettingsUpdate> {
@@ -294,6 +385,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
                 import_include_subfolders INTEGER NOT NULL DEFAULT 0,
                 import_raw_only INTEGER NOT NULL DEFAULT 0,
                 library_sort TEXT NOT NULL,
+                library_sort_asc INTEGER NOT NULL DEFAULT 0,
                 lensfun_dir BLOB,
                 export_dir BLOB,
                 export_same_as_original INTEGER NOT NULL DEFAULT 0,
@@ -310,7 +402,8 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
             );",
         )?;
         transaction.execute_batch(IMPORT_HISTORY_SCHEMA_SQL)?;
-        transaction.execute_batch("PRAGMA user_version = 6;")?;
+        transaction.execute_batch(COLLECTIONS_SCHEMA_SQL)?;
+        transaction.execute_batch("PRAGMA user_version = 7;")?;
     } else {
         if version < 2 {
             transaction.execute_batch("ALTER TABLE app_preferences ADD COLUMN lensfun_dir BLOB;")?;
@@ -340,7 +433,13 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
                 ALTER TABLE app_preferences ADD COLUMN import_raw_only INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
-        transaction.execute_batch("PRAGMA user_version = 6;")?;
+        if version < 7 {
+            transaction.execute_batch(
+                "ALTER TABLE app_preferences ADD COLUMN library_sort_asc INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            transaction.execute_batch(COLLECTIONS_SCHEMA_SQL)?;
+        }
+        transaction.execute_batch("PRAGMA user_version = 7;")?;
     }
     transaction.commit()?;
     Ok(())
@@ -412,19 +511,146 @@ fn record_import_batch(
     Ok(())
 }
 
-fn remove_import_history_paths(
+fn remove_trashed_paths_tx(
     connection: &mut Connection,
     paths: &[PathBuf],
-) -> Result<(), SettingsError> {
+) -> Result<bool, SettingsError> {
     let transaction = connection.transaction()?;
+    let mut collections_changed = false;
     {
-        let mut delete = transaction.prepare("DELETE FROM import_history WHERE path = ?1")?;
+        let mut del_import = transaction.prepare("DELETE FROM import_history WHERE path = ?1")?;
+        let mut del_col = transaction.prepare("DELETE FROM collection_items WHERE path = ?1")?;
         for path in paths {
-            delete.execute(params![path_to_bytes(path)])?;
+            let bytes = path_to_bytes(path);
+            del_import.execute(params![bytes])?;
+            if del_col.execute(params![bytes])? > 0 {
+                collections_changed = true;
+            }
         }
     }
     transaction.commit()?;
-    Ok(())
+    Ok(collections_changed)
+}
+
+fn load_collections(connection: &Connection) -> Result<Vec<CollectionRecord>, SettingsError> {
+    let mut stmt = connection.prepare(
+        "SELECT id, name FROM collections ORDER BY name COLLATE NOCASE ASC, id ASC",
+    )?;
+    let mut records = stmt
+        .query_map([], |row| {
+            Ok(CollectionRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                paths: Vec::new(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut item_stmt = connection.prepare(
+        "SELECT path FROM collection_items
+         WHERE collection_id = ?1
+         ORDER BY added_at ASC, rowid ASC",
+    )?;
+    for record in &mut records {
+        let paths = item_stmt
+            .query_map(params![record.id], |row| row.get::<_, Vec<u8>>(0))?
+            .map(|res| res.map(path_from_bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        record.paths = paths;
+    }
+    Ok(records)
+}
+
+fn create_collection_tx(
+    connection: &mut Connection,
+    raw_name: &str,
+    initial_paths: &[PathBuf],
+    created_at: i64,
+) -> Result<(i64, Vec<CollectionRecord>), SettingsError> {
+    let existing = load_collections(connection)?;
+    let name = collections::validate_collection_name(raw_name, &existing, None)
+        .map_err(SettingsError::Invalid)?;
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "INSERT INTO collections (name, created_at) VALUES (?1, ?2)",
+        params![name, created_at],
+    )?;
+    let id = transaction.last_insert_rowid();
+    {
+        let mut insert_item = transaction.prepare(
+            "INSERT OR IGNORE INTO collection_items (collection_id, path, added_at)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for path in initial_paths {
+            insert_item.execute(params![id, path_to_bytes(path), created_at])?;
+        }
+    }
+    transaction.commit()?;
+    Ok((id, load_collections(connection)?))
+}
+
+fn rename_collection_tx(
+    connection: &mut Connection,
+    id: i64,
+    raw_name: &str,
+) -> Result<Vec<CollectionRecord>, SettingsError> {
+    let existing = load_collections(connection)?;
+    let name = collections::validate_collection_name(raw_name, &existing, Some(id))
+        .map_err(SettingsError::Invalid)?;
+    let updated = connection.execute(
+        "UPDATE collections SET name = ?1 WHERE id = ?2",
+        params![name, id],
+    )?;
+    if updated == 0 {
+        return Err(SettingsError::Invalid("Collection no longer exists".to_string()));
+    }
+    load_collections(connection)
+}
+
+fn delete_collection_tx(
+    connection: &mut Connection,
+    id: i64,
+) -> Result<Vec<CollectionRecord>, SettingsError> {
+    connection.execute("DELETE FROM collections WHERE id = ?1", params![id])?;
+    load_collections(connection)
+}
+
+fn add_to_collection_tx(
+    connection: &mut Connection,
+    id: i64,
+    paths: &[PathBuf],
+    added_at: i64,
+) -> Result<Vec<CollectionRecord>, SettingsError> {
+    let transaction = connection.transaction()?;
+    {
+        let mut insert_item = transaction.prepare(
+            "INSERT OR IGNORE INTO collection_items (collection_id, path, added_at)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for path in paths {
+            insert_item.execute(params![id, path_to_bytes(path), added_at])?;
+        }
+    }
+    transaction.commit()?;
+    load_collections(connection)
+}
+
+fn remove_from_collection_tx(
+    connection: &mut Connection,
+    id: i64,
+    paths: &[PathBuf],
+) -> Result<Vec<CollectionRecord>, SettingsError> {
+    let transaction = connection.transaction()?;
+    {
+        let mut del = transaction.prepare(
+            "DELETE FROM collection_items WHERE collection_id = ?1 AND path = ?2",
+        )?;
+        for path in paths {
+            del.execute(params![id, path_to_bytes(path)])?;
+        }
+    }
+    transaction.commit()?;
+    load_collections(connection)
 }
 
 fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsError> {
@@ -437,6 +663,7 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         import_include_subfolders: bool,
         import_raw_only: bool,
         sort: String,
+        sort_asc: bool,
         lensfun_dir_bytes: Option<Vec<u8>>,
         export_dir_bytes: Option<Vec<u8>>,
         export_same_as_original: bool,
@@ -452,7 +679,7 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         .query_row(
             "SELECT folders_only, include_subfolders, separate_by_folder,
                     show_only_images, import_mode, import_include_subfolders,
-                    import_raw_only, library_sort, lensfun_dir,
+                    import_raw_only, library_sort, library_sort_asc, lensfun_dir,
                     export_dir, export_same_as_original, export_quality,
                     export_max_long_edge, export_dpi, export_remove_metadata,
                     export_remove_gps, export_collision
@@ -468,15 +695,16 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
                     import_include_subfolders: row.get(5)?,
                     import_raw_only: row.get(6)?,
                     sort: row.get(7)?,
-                    lensfun_dir_bytes: row.get(8)?,
-                    export_dir_bytes: row.get(9)?,
-                    export_same_as_original: row.get(10)?,
-                    export_quality_raw: row.get(11)?,
-                    export_max_long_edge_raw: row.get(12)?,
-                    export_dpi_raw: row.get(13)?,
-                    export_remove_metadata: row.get(14)?,
-                    export_remove_gps: row.get(15)?,
-                    export_collision_raw: row.get(16)?,
+                    sort_asc: row.get(8)?,
+                    lensfun_dir_bytes: row.get(9)?,
+                    export_dir_bytes: row.get(10)?,
+                    export_same_as_original: row.get(11)?,
+                    export_quality_raw: row.get(12)?,
+                    export_max_long_edge_raw: row.get(13)?,
+                    export_dpi_raw: row.get(14)?,
+                    export_remove_metadata: row.get(15)?,
+                    export_remove_gps: row.get(16)?,
+                    export_collision_raw: row.get(17)?,
                 })
             },
         )
@@ -527,6 +755,7 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         import_include_subfolders: stored.import_include_subfolders,
         import_raw_only: stored.import_raw_only,
         library_sort: LibrarySort::parse(&stored.sort)?,
+        library_sort_asc: stored.sort_asc,
         lensfun_dir: stored.lensfun_dir_bytes.map(path_from_bytes),
         export_dir: stored.export_dir_bytes.map(path_from_bytes),
         export_same_as_original: stored.export_same_as_original,
@@ -570,11 +799,11 @@ fn write_preferences_transaction(
         "INSERT INTO app_preferences
             (singleton, folders_only, include_subfolders, separate_by_folder,
              show_only_images, import_mode, import_include_subfolders,
-             import_raw_only, library_sort, lensfun_dir,
+             import_raw_only, library_sort, library_sort_asc, lensfun_dir,
              export_dir, export_same_as_original, export_quality,
              export_max_long_edge, export_dpi, export_remove_metadata,
              export_remove_gps, export_collision)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(singleton) DO UPDATE SET
             folders_only=excluded.folders_only,
             include_subfolders=excluded.include_subfolders,
@@ -584,6 +813,7 @@ fn write_preferences_transaction(
             import_include_subfolders=excluded.import_include_subfolders,
             import_raw_only=excluded.import_raw_only,
             library_sort=excluded.library_sort,
+            library_sort_asc=excluded.library_sort_asc,
             lensfun_dir=excluded.lensfun_dir,
             export_dir=excluded.export_dir,
             export_same_as_original=excluded.export_same_as_original,
@@ -605,6 +835,7 @@ fn write_preferences_transaction(
             preferences.import_include_subfolders,
             preferences.import_raw_only,
             preferences.library_sort.as_db_value(),
+            preferences.library_sort_asc,
             lensfun_dir_bytes,
             export_dir_bytes,
             preferences.export_same_as_original,
@@ -671,14 +902,94 @@ fn settings_worker(
                     &updates,
                 );
             }
-            Request::RemoveImportedPaths(paths) => {
-                report_write(
-                    remove_import_history_paths(&mut connection, &paths),
-                    &updates,
-                );
+            Request::RemoveTrashedPaths(paths) => {
+                match remove_trashed_paths_tx(&mut connection, &paths) {
+                    Ok(true) => match load_collections(&connection) {
+                        Ok(collections) => {
+                            let _ = updates.send(SettingsUpdate::CollectionsUpdated {
+                                collections,
+                                created_id: None,
+                            });
+                        }
+                        Err(error) => {
+                            let _ = updates.send(SettingsUpdate::SaveFailed(error.to_string()));
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(error) => {
+                        let _ = updates.send(SettingsUpdate::SaveFailed(error.to_string()));
+                    }
+                }
             }
             Request::PruneImportHistory { now_secs } => {
                 report_write(prune_expired_import_history(&connection, now_secs), &updates);
+            }
+            Request::CreateCollection {
+                name,
+                initial_paths,
+                created_at,
+            } => match create_collection_tx(&mut connection, &name, &initial_paths, created_at) {
+                Ok((id, collections)) => {
+                    let _ = updates.send(SettingsUpdate::CollectionsUpdated {
+                        collections,
+                        created_id: Some(id),
+                    });
+                }
+                Err(error) => {
+                    let _ = updates.send(SettingsUpdate::CollectionError(error.to_string()));
+                }
+            },
+            Request::RenameCollection { id, name } => {
+                match rename_collection_tx(&mut connection, id, &name) {
+                    Ok(collections) => {
+                        let _ = updates.send(SettingsUpdate::CollectionsUpdated {
+                            collections,
+                            created_id: None,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = updates.send(SettingsUpdate::CollectionError(error.to_string()));
+                    }
+                }
+            }
+            Request::DeleteCollection { id } => match delete_collection_tx(&mut connection, id) {
+                Ok(collections) => {
+                    let _ = updates.send(SettingsUpdate::CollectionsUpdated {
+                        collections,
+                        created_id: None,
+                    });
+                }
+                Err(error) => {
+                    let _ = updates.send(SettingsUpdate::CollectionError(error.to_string()));
+                }
+            },
+            Request::AddToCollection {
+                id,
+                paths,
+                added_at,
+            } => match add_to_collection_tx(&mut connection, id, &paths, added_at) {
+                Ok(collections) => {
+                    let _ = updates.send(SettingsUpdate::CollectionsUpdated {
+                        collections,
+                        created_id: None,
+                    });
+                }
+                Err(error) => {
+                    let _ = updates.send(SettingsUpdate::CollectionError(error.to_string()));
+                }
+            },
+            Request::RemoveFromCollection { id, paths } => {
+                match remove_from_collection_tx(&mut connection, id, &paths) {
+                    Ok(collections) => {
+                        let _ = updates.send(SettingsUpdate::CollectionsUpdated {
+                            collections,
+                            created_id: None,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = updates.send(SettingsUpdate::CollectionError(error.to_string()));
+                    }
+                }
             }
             Request::Shutdown => {
                 flush(&mut connection, pending.take(), &updates);
@@ -759,7 +1070,8 @@ mod tests {
             import_mode: ImportMode::Copy,
             import_include_subfolders: true,
             import_raw_only: true,
-            library_sort: LibrarySort::Rating,
+            library_sort: LibrarySort::Filename,
+            library_sort_asc: true,
             lensfun_dir: Some(PathBuf::from("/custom/lensfun")),
             export_dir: Some(PathBuf::from("/exports/web")),
             export_same_as_original: true,
@@ -942,7 +1254,7 @@ mod tests {
                 PathBuf::from("/photos/delete_me.nef"),
             ],
         );
-        worker.remove_imported_paths(vec![PathBuf::from("/photos/delete_me.nef")]);
+        worker.remove_trashed_paths(vec![PathBuf::from("/photos/delete_me.nef")]);
         drop(worker);
 
         // Within 24h of both: deleted path is gone, old + keep remain.
@@ -1095,6 +1407,81 @@ mod tests {
             .unwrap();
         drop(connection);
         assert!(SettingsWorker::open_at(&path).is_err());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_v6_to_v7_and_persists_collections_crud_and_trash_cleanup() {
+        let path = temporary_database();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        import_include_subfolders INTEGER NOT NULL DEFAULT 0,
+                        import_raw_only INTEGER NOT NULL DEFAULT 0,
+                        library_sort TEXT NOT NULL,
+                        lensfun_dir BLOB,
+                        export_dir BLOB,
+                        export_same_as_original INTEGER NOT NULL DEFAULT 0,
+                        export_quality INTEGER NOT NULL DEFAULT 90,
+                        export_max_long_edge INTEGER,
+                        export_dpi INTEGER,
+                        export_remove_metadata INTEGER NOT NULL DEFAULT 0,
+                        export_remove_gps INTEGER NOT NULL DEFAULT 0,
+                        export_collision TEXT NOT NULL DEFAULT 'auto_rename'
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    INSERT INTO app_preferences VALUES (
+                        1, 0, 1, 1, 1, 'move', 1, 1, 'capture_date', NULL, NULL, 0, 90, NULL, NULL, 0, 0, 'auto_rename'
+                    );
+                    PRAGMA user_version = 6;",
+                )
+                .unwrap();
+            connection.execute_batch(IMPORT_HISTORY_SCHEMA_SQL).unwrap();
+        }
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert!(!loaded.preferences.library_sort_asc);
+        assert!(loaded.collections.is_empty());
+
+        let p1 = PathBuf::from("/photos/a.nef");
+        let p2 = PathBuf::from("/photos/b.nef");
+        worker.create_collection("Portfolio".to_string(), vec![p1.clone()]);
+        // Duplicate case-insensitive name should error without clobbering.
+        worker.create_collection("portfolio".to_string(), Vec::new());
+        drop(worker);
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.collections.len(), 1);
+        let col_id = loaded.collections[0].id;
+        assert_eq!(loaded.collections[0].name, "Portfolio");
+        assert_eq!(loaded.collections[0].paths, vec![p1.clone()]);
+
+        worker.add_to_collection(col_id, vec![p1.clone(), p2.clone()]);
+        worker.rename_collection(col_id, "Best 2026".to_string());
+        worker.remove_trashed_paths(vec![p1.clone()]);
+        drop(worker);
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.collections.len(), 1);
+        assert_eq!(loaded.collections[0].name, "Best 2026");
+        assert_eq!(loaded.collections[0].paths, vec![p2]);
+
+        worker.delete_collection(col_id);
+        drop(worker);
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert!(loaded.collections.is_empty());
+        drop(worker);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

@@ -125,6 +125,15 @@ pub struct AppState {
     lens_db: Option<Arc<LensDatabase>>,
     /// Id of the most recent request sent; stale responses carry older ids.
     generation: u64,
+    /// Generation id of the most recent `open_file_with_adjustments` request.
+    /// Allows `Loaded` to populate `current` even if a same-path
+    /// `RenderAdjustments` (e.g. sidecar edits arriving mid-decode) bumped
+    /// `generation` while the worker was already decoding.
+    open_generation: u64,
+    /// True after `open_file_with_adjustments` until the newest generation
+    /// delivers the first visible frame (or fails), so the viewport re-fits on
+    /// first display even when `Loaded` was followed by `Rendered`.
+    pending_first_frame: bool,
     /// Separate generation counter for WB pipette sampling requests.
     wb_sample_generation: u64,
     /// Latest completed WB pipette sample waiting to be consumed by `ui::app`.
@@ -163,6 +172,8 @@ impl AppState {
                 startup_error: None,
                 lens_db: None,
                 generation: 0,
+                open_generation: 0,
+                pending_first_frame: false,
                 wb_sample_generation: 0,
                 pending_wb_sample: None,
                 preset_thumb_generation: 0,
@@ -181,6 +192,8 @@ impl AppState {
                 startup_error: Some(format!("failed to start the decode worker: {error}")),
                 lens_db: None,
                 generation: 0,
+                open_generation: 0,
+                pending_first_frame: false,
                 wb_sample_generation: 0,
                 pending_wb_sample: None,
                 preset_thumb_generation: 0,
@@ -271,6 +284,8 @@ impl AppState {
     /// immediately so the previous file does not linger while decoding.
     pub fn open_file_with_adjustments(&mut self, path: PathBuf, adjustments: AdjustmentState) {
         self.generation = self.generation.wrapping_add(1);
+        self.open_generation = self.generation;
+        self.pending_first_frame = true;
         self.current = None;
         self.content_generation = self.content_generation.wrapping_add(1);
         self.clear_mask_overlay();
@@ -431,116 +446,160 @@ impl AppState {
 
     /// Drains worker responses without blocking.
     pub fn poll_worker(&mut self) -> PollOutcome {
-        let Some(worker) = self.worker.as_ref() else {
+        let Some(responses) = self.worker.as_ref().map(WorkerHandle::drain_responses) else {
             return PollOutcome::None;
         };
 
         let mut outcome = PollOutcome::None;
-        for response in worker.drain_responses() {
-            match response {
-                WorkerResponse::LensDbReady(db) => {
-                    self.lens_db = Some(db);
-                }
-                WorkerResponse::WhiteBalanceSampled {
-                    generation,
+        for response in responses {
+            self.handle_worker_response(response, &mut outcome);
+        }
+        outcome
+    }
+
+    fn handle_worker_response(&mut self, response: WorkerResponse, outcome: &mut PollOutcome) {
+        match response {
+            WorkerResponse::LensDbReady(db) => {
+                self.lens_db = Some(db);
+            }
+            WorkerResponse::WhiteBalanceSampled {
+                generation,
+                path,
+                multipliers,
+                sampled_rgb,
+            } if generation == self.wb_sample_generation => {
+                self.pending_wb_sample = Some(WbSample {
                     path,
                     multipliers,
                     sampled_rgb,
-                } if generation == self.wb_sample_generation => {
-                    self.pending_wb_sample = Some(WbSample {
-                        path,
-                        multipliers,
-                        sampled_rgb,
-                    });
-                }
-                WorkerResponse::PresetThumbReady {
-                    generation,
+                });
+            }
+            WorkerResponse::PresetThumbReady {
+                generation,
+                path,
+                preset_id,
+                preview_rgb,
+                preview_size,
+            } if generation == self.preset_thumb_generation => {
+                self.preset_thumbs_remaining = self.preset_thumbs_remaining.saturating_sub(1);
+                self.pending_preset_thumbs.push(PresetThumbReady {
                     path,
                     preset_id,
                     preview_rgb,
                     preview_size,
-                } if generation == self.preset_thumb_generation => {
-                    self.preset_thumbs_remaining = self.preset_thumbs_remaining.saturating_sub(1);
-                    self.pending_preset_thumbs.push(PresetThumbReady {
-                        path,
-                        preset_id,
-                        preview_rgb,
-                        preview_size,
-                    });
-                }
-                WorkerResponse::Loaded {
-                    generation,
+                });
+            }
+            WorkerResponse::Loaded {
+                generation,
+                decode_time,
+                adjustment_state,
+                content,
+                mask_overlay,
+            } if generation == self.generation => {
+                self.current = Some(CurrentImage {
+                    content: *content,
                     decode_time,
-                    adjustment_state,
-                    content,
-                } if generation == self.generation => {
-                    self.current = Some(CurrentImage {
-                        content: *content,
-                        decode_time,
-                        render_time: None,
-                        edit_state: adjustment_state,
-                    });
-                    self.content_generation = self.content_generation.wrapping_add(1);
-                    self.status = LoadStatus::Idle;
-                    self.rendering = false;
-                    outcome = PollOutcome::NewImage;
+                    render_time: None,
+                    edit_state: adjustment_state,
+                });
+                self.content_generation = self.content_generation.wrapping_add(1);
+                if self.mask_overlay != mask_overlay {
+                    self.mask_overlay = mask_overlay;
+                    self.mask_overlay_generation = self.mask_overlay_generation.wrapping_add(1);
                 }
-                WorkerResponse::Rendered {
-                    generation,
-                    path,
-                    render_time,
-                    adjustment_state,
-                    preview_rgb,
-                    preview_size,
-                    applied_lens_label,
-                    histogram,
-                    mask_overlay,
-                } if generation == self.generation => {
-                    if let Some(current) = self.current.as_mut() {
-                        if let LoadedContent::Raw {
-                            path: current_path,
-                            preview_rgb: current_rgb,
-                            preview_size: current_size,
-                            applied_lens_label: current_lens_label,
-                            histogram: current_histogram,
-                            ..
-                        } = &mut current.content
-                        {
-                            if *current_path == path {
-                                let size_changed = *current_size != preview_size;
-                                *current_rgb = preview_rgb;
-                                *current_size = preview_size;
-                                *current_lens_label = applied_lens_label;
-                                *current_histogram = *histogram;
-                                current.render_time = Some(render_time);
-                                current.edit_state = adjustment_state;
-                                self.content_generation = self.content_generation.wrapping_add(1);
-                                if self.mask_overlay != mask_overlay {
-                                    self.mask_overlay = mask_overlay;
-                                    self.mask_overlay_generation =
-                                        self.mask_overlay_generation.wrapping_add(1);
-                                }
-                                outcome = PollOutcome::PreviewUpdated { size_changed };
+                self.status = LoadStatus::Idle;
+                self.rendering = false;
+                self.pending_first_frame = false;
+                *outcome = PollOutcome::NewImage;
+            }
+            WorkerResponse::Loaded {
+                generation,
+                decode_time,
+                adjustment_state,
+                content,
+                ..
+            } if generation == self.open_generation && self.current.is_none() => {
+                // `OpenFile` finished after a same-path `RenderAdjustments`
+                // (e.g. sidecar edits arriving mid-decode) bumped `generation`.
+                // Retain `current` so the imminent `Rendered` response has
+                // metadata/target state to update, without flashing the
+                // unedited frame or clearing `LoadStatus::Loading`.
+                self.current = Some(CurrentImage {
+                    content: *content,
+                    decode_time,
+                    render_time: None,
+                    edit_state: adjustment_state,
+                });
+            }
+            WorkerResponse::Rendered {
+                generation,
+                path,
+                render_time,
+                adjustment_state,
+                preview_rgb,
+                preview_size,
+                applied_lens_label,
+                histogram,
+                mask_overlay,
+            } if generation == self.generation => {
+                let mut updated = false;
+                if let Some(current) = self.current.as_mut() {
+                    if let LoadedContent::Raw {
+                        path: current_path,
+                        preview_rgb: current_rgb,
+                        preview_size: current_size,
+                        applied_lens_label: current_lens_label,
+                        histogram: current_histogram,
+                        ..
+                    } = &mut current.content
+                    {
+                        if *current_path == path {
+                            let size_changed = *current_size != preview_size;
+                            *current_rgb = preview_rgb;
+                            *current_size = preview_size;
+                            *current_lens_label = applied_lens_label;
+                            *current_histogram = *histogram;
+                            current.render_time = Some(render_time);
+                            current.edit_state = adjustment_state.clone();
+                            self.content_generation = self.content_generation.wrapping_add(1);
+                            if self.mask_overlay != mask_overlay {
+                                self.mask_overlay = mask_overlay;
+                                self.mask_overlay_generation =
+                                    self.mask_overlay_generation.wrapping_add(1);
                             }
+                            if self.pending_first_frame {
+                                self.pending_first_frame = false;
+                                *outcome = PollOutcome::NewImage;
+                            } else if *outcome != PollOutcome::NewImage {
+                                *outcome = PollOutcome::PreviewUpdated { size_changed };
+                            }
+                            updated = true;
                         }
                     }
-                    self.status = LoadStatus::Idle;
-                    self.rendering = false;
                 }
-                WorkerResponse::Failed {
-                    generation,
-                    path,
-                    message,
-                } if generation == self.generation => {
-                    self.status = LoadStatus::Failed { path, message };
-                    self.rendering = false;
+                if !updated && self.current.is_none() {
+                    // Defensive self-healing fallback: never transition to
+                    // `Idle` with `current == None` if a `Rendered` ever arrives
+                    // without a preceding `Loaded`.
+                    self.open_file_with_adjustments(path, adjustment_state);
+                    return;
                 }
-                _ => {
-                    // Stale response from a superseded request: ignore.
-                }
+                self.status = LoadStatus::Idle;
+                self.rendering = false;
+            }
+            WorkerResponse::Failed {
+                generation,
+                path,
+                message,
+            } if generation == self.generation => {
+                self.status = LoadStatus::Failed { path, message };
+                self.rendering = false;
+                self.pending_first_frame = false;
+            }
+            _ => {
+                // Stale response from a superseded request: ignore.
             }
         }
-        outcome
     }
 
     pub fn shutdown(&mut self) {
@@ -648,5 +707,174 @@ mod tests {
         assert!(state.is_rendering());
 
         let _ = fs::remove_file(path);
+    }
+
+    fn dummy_loaded_raw(path: PathBuf, rgb: Vec<u8>) -> Box<LoadedContent> {
+        use crate::core::loader::{ImageMetadata, RawMetadata};
+        use crate::pipeline::ColorMatrix;
+
+        Box::new(LoadedContent::Raw {
+            path,
+            metadata: RawMetadata {
+                image: ImageMetadata::default(),
+                sensor_width: 4,
+                sensor_height: 4,
+                camera_wb: [1.0, 1.0, 1.0],
+                camera_to_srgb: ColorMatrix::IDENTITY,
+                iso_speed: 100,
+                shutter: 0.01,
+                aperture: 2.8,
+                focal_len: 50.0,
+                focal_len_35mm_equiv: None,
+                focus_distance: None,
+                gps: None,
+            },
+            preview_rgb: rgb,
+            preview_size: [2, 2],
+            pre_crop_size: [2, 2],
+            applied_lens_label: None,
+            histogram: Histogram::default(),
+        })
+    }
+
+    #[test]
+    fn loaded_response_for_superseded_open_populates_current_for_followup_render() {
+        let mut state = AppState {
+            worker: None,
+            startup_error: None,
+            lens_db: None,
+            generation: 0,
+            open_generation: 0,
+            pending_first_frame: false,
+            wb_sample_generation: 0,
+            pending_wb_sample: None,
+            preset_thumb_generation: 0,
+            preset_thumbs_remaining: 0,
+            pending_preset_thumbs: Vec::new(),
+            content_generation: 0,
+            mask_overlay: None,
+            mask_overlay_generation: 0,
+            status: LoadStatus::Idle,
+            rendering: false,
+            current: None,
+            last_request: None,
+        };
+        let path = PathBuf::from("/photos/edited.NEF");
+        let edited = AdjustmentState {
+            normalization: NormalizationState {
+                exposure_ev: 1.5,
+                ..NormalizationState::default()
+            },
+            ..AdjustmentState::default()
+        };
+
+        // Simulate OpenFile(gen=1) followed immediately by sidecar-driven
+        // RenderAdjustments(gen=2) while OpenFile is still decoding on the worker.
+        state.generation = 1;
+        state.open_generation = 1;
+        state.pending_first_frame = true;
+        state.status = LoadStatus::Loading { path: path.clone() };
+        state.last_request = Some((path.clone(), AdjustmentState::default(), RenderMode::Final));
+
+        state.generation = 2;
+        state.rendering = true;
+        state.last_request = Some((path.clone(), edited.clone(), RenderMode::Final));
+
+        let content_gen_before = state.content_generation();
+        let mut outcome = PollOutcome::None;
+
+        // 1. OpenFile finishes -> Loaded(gen=1) arrives.
+        state.handle_worker_response(
+            WorkerResponse::Loaded {
+                generation: 1,
+                decode_time: Duration::from_millis(400),
+                adjustment_state: AdjustmentState::default(),
+                content: dummy_loaded_raw(path.clone(), vec![10; 2 * 2 * 3]),
+                mask_overlay: None,
+            },
+            &mut outcome,
+        );
+        // `current` is populated for the imminent Rendered response, but we
+        // stay in Loading without flashing the unedited preview.
+        assert!(state.current().is_some());
+        assert!(matches!(state.status(), LoadStatus::Loading { .. }));
+        assert_eq!(state.content_generation(), content_gen_before);
+        assert_eq!(outcome, PollOutcome::None);
+
+        // 2. RenderAdjustments finishes -> Rendered(gen=2) arrives.
+        state.handle_worker_response(
+            WorkerResponse::Rendered {
+                generation: 2,
+                path: path.clone(),
+                render_time: Duration::from_millis(15),
+                adjustment_state: edited.clone(),
+                preview_rgb: vec![200; 2 * 2 * 3],
+                preview_size: [2, 2],
+                applied_lens_label: None,
+                histogram: Box::new(Histogram::default()),
+                mask_overlay: None,
+            },
+            &mut outcome,
+        );
+        assert_eq!(outcome, PollOutcome::NewImage);
+        assert!(matches!(state.status(), LoadStatus::Idle));
+        assert!(!state.is_rendering());
+        assert!(state.content_generation() > content_gen_before);
+        let current = state.current().expect("current image should be populated");
+        assert_eq!(current.path(), path.as_path());
+        assert_eq!(current.edit_state, edited);
+        assert_eq!(current.preview_bytes().0, &[200u8; 12][..]);
+    }
+
+    #[test]
+    fn stale_loaded_from_previous_file_is_ignored_after_switching_files() {
+        let mut state = AppState {
+            worker: None,
+            startup_error: None,
+            lens_db: None,
+            generation: 0,
+            open_generation: 0,
+            pending_first_frame: false,
+            wb_sample_generation: 0,
+            pending_wb_sample: None,
+            preset_thumb_generation: 0,
+            preset_thumbs_remaining: 0,
+            pending_preset_thumbs: Vec::new(),
+            content_generation: 0,
+            mask_overlay: None,
+            mask_overlay_generation: 0,
+            status: LoadStatus::Idle,
+            rendering: false,
+            current: None,
+            last_request: None,
+        };
+        let path_a = PathBuf::from("/photos/a.NEF");
+        let path_b = PathBuf::from("/photos/b.NEF");
+
+        // Opened A (gen=1), sidecar rendered A (gen=2), then user opened B (gen=3).
+        state.generation = 3;
+        state.open_generation = 3;
+        state.pending_first_frame = true;
+        state.status = LoadStatus::Loading {
+            path: path_b.clone(),
+        };
+
+        let mut outcome = PollOutcome::None;
+        state.handle_worker_response(
+            WorkerResponse::Loaded {
+                generation: 1,
+                decode_time: Duration::from_millis(300),
+                adjustment_state: AdjustmentState::default(),
+                content: dummy_loaded_raw(path_a, vec![10; 12]),
+                mask_overlay: None,
+            },
+            &mut outcome,
+        );
+        assert!(state.current().is_none());
+        assert_eq!(outcome, PollOutcome::None);
+        assert!(matches!(
+            state.status(),
+            LoadStatus::Loading { path } if path == &path_b
+        ));
     }
 }

@@ -1756,6 +1756,57 @@ pub struct AdjustmentState {
     pub preset: Option<AppliedPreset>,
 }
 
+/// Selects which Develop step components are copied during Library Paste
+/// Adjustments (`Ctrl+V` / `Ctrl+Shift+V`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdjustmentPasteMask {
+    pub lens: bool,
+    pub crop: bool,
+    pub spots: bool,
+    pub normalization: bool,
+    pub color_and_preset: bool,
+    pub masks: bool,
+    pub effects: bool,
+}
+
+impl Default for AdjustmentPasteMask {
+    fn default() -> Self {
+        Self {
+            lens: true,
+            crop: false,
+            spots: false,
+            normalization: true,
+            color_and_preset: true,
+            masks: false,
+            effects: true,
+        }
+    }
+}
+
+impl AdjustmentPasteMask {
+    pub const fn all() -> Self {
+        Self {
+            lens: true,
+            crop: true,
+            spots: true,
+            normalization: true,
+            color_and_preset: true,
+            masks: true,
+            effects: true,
+        }
+    }
+
+    pub const fn any_selected(self) -> bool {
+        self.lens
+            || self.crop
+            || self.spots
+            || self.normalization
+            || self.color_and_preset
+            || self.masks
+            || self.effects
+    }
+}
+
 impl AdjustmentState {
     pub fn is_neutral(&self) -> bool {
         self.technical.is_neutral()
@@ -1764,6 +1815,40 @@ impl AdjustmentState {
             && self.masks.is_neutral()
             && self.effects.is_neutral()
             && self.preset.is_none()
+    }
+
+    /// Replaces every component enabled in `mask` with a clone from `source`,
+    /// leaving unchecked components untouched. Pasted local masks receive fresh
+    /// `Uuid`s so target images never alias mask or component identities.
+    pub fn apply_paste(&mut self, source: &AdjustmentState, mask: AdjustmentPasteMask) {
+        if mask.lens {
+            self.technical.lens = source.technical.lens.clone();
+        }
+        if mask.crop {
+            self.technical.crop = source.technical.crop.clone();
+        }
+        if mask.spots {
+            self.technical.spots = source.technical.spots.clone();
+        }
+        if mask.normalization {
+            self.normalization = source.normalization.clone();
+        }
+        if mask.color_and_preset {
+            self.color = source.color.clone();
+            self.preset = source.preset.clone();
+        }
+        if mask.masks {
+            self.masks = clone_masks_with_fresh_ids(&source.masks);
+        }
+        if mask.effects {
+            self.effects = source.effects.clone();
+        }
+    }
+
+    /// Replaces only the frozen Step 3/5 preset snapshot, keeping all per-photo
+    /// normalization, geometry, masks, and user slider corrections intact.
+    pub fn apply_preset_snapshot(&mut self, preset: Option<AppliedPreset>) {
+        self.preset = preset;
     }
 
     pub fn validate(&self) -> Result<(), SidecarError> {
@@ -1777,6 +1862,22 @@ impl AdjustmentState {
         }
         Ok(())
     }
+}
+
+fn clone_masks_with_fresh_ids(source: &MasksState) -> MasksState {
+    let items = source
+        .items
+        .iter()
+        .map(|mask| {
+            let mut copy = mask.clone();
+            copy.id = Uuid::new_v4();
+            for comp in &mut copy.components {
+                comp.id = Uuid::new_v4();
+            }
+            copy
+        })
+        .collect();
+    MasksState { items }
 }
 
 fn validate_range(name: &str, value: f32, min: f32, max: f32) -> Result<(), SidecarError> {
@@ -1890,10 +1991,21 @@ pub struct SidecarMetadata {
     /// coordinates; `Some(Cleared)` strips GPS non-destructively.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gps_override: Option<GpsOverride>,
+    /// Optional user-created Image Group identifier shared across grouped
+    /// images (ADR-0003).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Uuid>,
+    /// True when this image is the designated Group Cover for `group_id`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub group_cover: bool,
 }
 
 fn is_default_cull(flag: &CullFlag) -> bool {
     *flag == CullFlag::None
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2028,6 +2140,19 @@ impl ImageSidecar {
         Ok(())
     }
 
+    pub fn set_group(&mut self, group_id: Option<Uuid>, group_cover: bool) {
+        self.metadata.group_id = group_id;
+        self.metadata.group_cover = group_id.is_some() && group_cover;
+    }
+
+    /// Resets the active virtual edit's develop adjustments back to neutral
+    /// while preserving global metadata (rating, cull flag, GPS, and group).
+    pub fn reset_active_edits(&mut self) {
+        if let Some(edit) = self.active_edit_mut() {
+            edit.adjustments = AdjustmentState::default();
+        }
+    }
+
     pub fn validate(&self) -> Result<(), SidecarError> {
         if self.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(SidecarError::UnsupportedVersion(self.schema_version));
@@ -2048,6 +2173,11 @@ impl ImageSidecar {
         }
         if let Some(ref gps) = self.metadata.gps_override {
             gps.validate()?;
+        }
+        if self.metadata.group_cover && self.metadata.group_id.is_none() {
+            return Err(SidecarError::Invalid(
+                "group_cover cannot be true without group_id".to_string(),
+            ));
         }
         let mut ids = std::collections::HashSet::with_capacity(self.edits.len());
         for edit in &self.edits {
@@ -2992,5 +3122,109 @@ mod tests {
             .is_err());
 
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn group_metadata_round_trips_and_omits_when_ungrouped() {
+        let directory = temp_dir();
+        let path = directory.join("grouped.NEF.lowlab");
+        let mut sidecar = ImageSidecar::new();
+        let gid = Uuid::new_v4();
+        sidecar.set_group(Some(gid), true);
+        assert!(
+            !sidecar.has_edits(),
+            "grouping alone must not mark Develop as edited"
+        );
+        write_sidecar(&path, &sidecar).unwrap();
+
+        let (loaded, exists) = read_sidecar(&path).unwrap();
+        assert!(exists);
+        assert_eq!(loaded.metadata.group_id, Some(gid));
+        assert!(loaded.metadata.group_cover);
+
+        sidecar.set_group(None, true);
+        assert_eq!(sidecar.metadata.group_id, None);
+        assert!(!sidecar.metadata.group_cover);
+        write_sidecar(&path, &sidecar).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("group_id"));
+        assert!(!raw.contains("group_cover"));
+
+        let mut invalid = ImageSidecar::new();
+        invalid.metadata.group_cover = true;
+        assert!(invalid.validate().is_err());
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn adjustment_paste_respects_mask_and_mints_fresh_mask_ids() {
+        let mut source = AdjustmentState::default();
+        source.technical.lens.enabled = true;
+        source.technical.crop.left = 0.1;
+        source.technical.spots.push(BlemishSpot {
+            x: 0.5,
+            y: 0.5,
+            radius: 0.02,
+            feather: DEFAULT_SPOT_FEATHER,
+            opacity: DEFAULT_SPOT_OPACITY,
+            mode: BlemishMode::Heal,
+            source_x: None,
+            source_y: None,
+        });
+        source.normalization.exposure_ev = 1.25;
+        source.color.vibrance = 30.0;
+        source.effects.grain.amount = 22.0;
+        let source_mask = LocalMask::new(
+            "mask1",
+            MaskShape::LinearGradient(LinearGradientMask {
+                start_x: 0.5,
+                start_y: 0.0,
+                end_x: 0.5,
+                end_y: 0.5,
+            }),
+        );
+        let original_mask_id = source_mask.id;
+        let original_comp_id = source_mask.components[0].id;
+        source.masks.items.push(source_mask);
+
+        // Default mask: copies lens, normalization, color+preset, effects; skips crop, spots, masks.
+        let mut target = AdjustmentState::default();
+        target.technical.crop.right = 0.8;
+        target.apply_paste(&source, AdjustmentPasteMask::default());
+        assert!(target.technical.lens.enabled);
+        assert_eq!(target.technical.crop.right, 0.8);
+        assert_eq!(target.technical.crop.left, 0.0);
+        assert!(target.technical.spots.is_empty());
+        assert_eq!(target.normalization.exposure_ev, 1.25);
+        assert_eq!(target.color.vibrance, 30.0);
+        assert_eq!(target.effects.grain.amount, 22.0);
+        assert!(target.masks.items.is_empty());
+
+        // Full mask: copies crop, spots, and masks with brand-new UUIDs.
+        target.apply_paste(&source, AdjustmentPasteMask::all());
+        assert_eq!(target.technical.crop.left, 0.1);
+        assert_eq!(target.technical.spots.len(), 1);
+        assert_eq!(target.masks.items.len(), 1);
+        assert_ne!(target.masks.items[0].id, original_mask_id);
+        assert_ne!(target.masks.items[0].components[0].id, original_comp_id);
+    }
+
+    #[test]
+    fn reset_active_edits_preserves_global_metadata() {
+        let mut sidecar = ImageSidecar::new();
+        let gid = Uuid::new_v4();
+        sidecar.set_rating_override(Some(5)).unwrap();
+        sidecar.set_cull_flag(CullFlag::Green);
+        sidecar.set_group(Some(gid), true);
+        sidecar.active_edit_mut().unwrap().adjustments.normalization.exposure_ev = 1.5;
+        assert!(sidecar.has_edits());
+
+        sidecar.reset_active_edits();
+        assert!(!sidecar.has_edits());
+        assert_eq!(sidecar.metadata.rating_override, Some(5));
+        assert_eq!(sidecar.metadata.cull_flag, CullFlag::Green);
+        assert_eq!(sidecar.metadata.group_id, Some(gid));
+        assert!(sidecar.metadata.group_cover);
     }
 }

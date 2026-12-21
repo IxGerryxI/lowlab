@@ -31,6 +31,9 @@ const MASK_OP_ADD: &[u8] = include_bytes!("../../assets/icons/mask-op-add.svg");
 const MASK_OP_SUBTRACT: &[u8] = include_bytes!("../../assets/icons/mask-op-subtract.svg");
 const MASK_OP_INTERSECT: &[u8] = include_bytes!("../../assets/icons/mask-op-intersect.svg");
 const MAP_PIN: &[u8] = include_bytes!("../../assets/icons/map-pin.svg");
+const EDITED: &[u8] = include_bytes!("../../assets/icons/edited.svg");
+const ARROW_UP: &[u8] = include_bytes!("../../assets/icons/arrow-up.svg");
+const ARROW_DOWN: &[u8] = include_bytes!("../../assets/icons/arrow-down.svg");
 
 fn svg_image(
     uri: &'static str,
@@ -513,4 +516,106 @@ pub fn paint_gps_pin_badge(ui: &mut egui::Ui, thumb_rect: egui::Rect, preview_on
     painter.rect_stroke(badge_rect, 4.0, stroke, egui::StrokeKind::Inside);
     let icon_rect = egui::Rect::from_center_size(badge_rect.center(), egui::vec2(12.0, 12.0));
     map_pin_icon(12.0, tint).paint_at(ui, icon_rect);
+}
+
+/// Compact sort-direction toggle button (up/down SVG arrow) matching the
+/// height of adjacent `ComboBox` controls in the Library toolbar.
+pub fn sort_direction_button(ui: &mut egui::Ui, ascending: bool) -> egui::Response {
+    let tooltip = if ascending {
+        "Ascending (click for Descending)"
+    } else {
+        "Descending (click for Ascending)"
+    };
+    let size = egui::vec2(24.0, 20.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+
+    let visuals = ui.visuals();
+    let (fill, stroke, tint) = if response.hovered() {
+        (
+            visuals.widgets.hovered.bg_fill,
+            visuals.widgets.hovered.bg_stroke,
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            visuals.widgets.inactive.bg_fill,
+            visuals.widgets.inactive.bg_stroke,
+            visuals.text_color(),
+        )
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, visuals.widgets.inactive.corner_radius, fill);
+    painter.rect_stroke(
+        rect,
+        visuals.widgets.inactive.corner_radius,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let (uri, bytes) = if ascending {
+        ("bytes://arrow-up.svg", ARROW_UP)
+    } else {
+        ("bytes://arrow-down.svg", ARROW_DOWN)
+    };
+    let icon_size = egui::vec2(13.0, 13.0);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), icon_size);
+    svg_image(uri, bytes, icon_size, tint).paint_at(ui, icon_rect);
+    response
+}
+
+/// Paints a compact, icon-only edited badge (sliders glyph, no text) in the
+/// bottom-left corner of a thumbnail rect.
+pub fn paint_edited_badge(ui: &mut egui::Ui, thumb_rect: egui::Rect) {
+    let badge_size = 18.0;
+    let inset = 4.0;
+    let badge_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            thumb_rect.left() + inset,
+            thumb_rect.bottom() - badge_size - inset,
+        ),
+        egui::vec2(badge_size, badge_size),
+    );
+    let fill = egui::Color32::from_rgba_unmultiplied(15, 24, 34, 210);
+    let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(110, 175, 235));
+    let tint = egui::Color32::from_rgb(155, 210, 255);
+    let painter = ui.painter();
+    painter.rect_filled(badge_rect, 4.0, fill);
+    painter.rect_stroke(badge_rect, 4.0, stroke, egui::StrokeKind::Inside);
+    let icon_rect = egui::Rect::from_center_size(badge_rect.center(), egui::vec2(12.0, 12.0));
+    svg_image("bytes://edited.svg", EDITED, egui::vec2(12.0, 12.0), tint).paint_at(ui, icon_rect);
+}
+
+/// Paints a compact star-rating badge (`"4★"`) in the bottom-left corner of a
+/// thumbnail rect (opposite the bottom-right GPS pin badge). No-op for `0` or
+/// out-of-range ratings.
+pub fn paint_rating_badge(ui: &mut egui::Ui, thumb_rect: egui::Rect, rating: u8) {
+    if !(1..=5).contains(&rating) {
+        return;
+    }
+    let gold = egui::Color32::from_rgb(0xE0, 0xB4, 0x00);
+    let fill = egui::Color32::from_rgba_unmultiplied(18, 16, 12, 210);
+    let stroke = egui::Stroke::new(1.0, gold.gamma_multiply(0.85));
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(
+        format!("{rating}★"),
+        egui::FontId::proportional(10.5),
+        gold,
+    );
+    let inset = 3.0;
+    let badge_w = (galley.size().x + 6.0).max(20.0);
+    let badge_h = 16.0;
+    let badge_rect = egui::Rect::from_min_size(
+        egui::pos2(thumb_rect.left() + inset, thumb_rect.bottom() - badge_h - inset),
+        egui::vec2(badge_w, badge_h),
+    );
+    painter.rect_filled(badge_rect, 4.0, fill);
+    painter.rect_stroke(badge_rect, 4.0, stroke, egui::StrokeKind::Inside);
+    let text_pos = egui::pos2(
+        badge_rect.center().x - galley.size().x * 0.5,
+        badge_rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, gold);
 }

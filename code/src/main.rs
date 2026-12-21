@@ -27,12 +27,9 @@ fn main() -> ExitCode {
                 )
             }
         };
-    let crate::core::settings::LoadedSettings {
-        preferences,
-        import_history,
-    } = loaded_settings;
-
-    let state = crate::core::AppState::with_lensfun_dir(preferences.lensfun_dir.clone());
+    let state = crate::core::AppState::with_lensfun_dir(
+        loaded_settings.preferences.lensfun_dir.clone(),
+    );
     if let Some(error) = state.startup_error() {
         eprintln!("[lowlab] worker failed: {error}");
         return ExitCode::FAILURE;
@@ -64,8 +61,7 @@ fn main() -> ExitCode {
                 initial_file,
                 ctx,
                 settings_worker,
-                preferences,
-                import_history,
+                loaded_settings,
                 settings_error,
             )))
         }),

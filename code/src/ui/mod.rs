@@ -17,6 +17,8 @@ mod histogram;
 mod icons;
 mod import;
 mod library;
+mod library_dialogs;
+mod library_inspector;
 mod mask_overlay;
 mod mounts;
 mod preset_dialog;

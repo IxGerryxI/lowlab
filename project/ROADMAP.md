@@ -41,7 +41,7 @@
 ## Later
 
 - **Full-spectrum presets:** Curated built-in presets tailored for full-spectrum / IR photography (e.g., false-color channel-swap grades, high-contrast IR B&W, Aerochrome-inspired looks).
-- **Image Stacking (Exposure / HDR Stacking & Focus Stacking):** Post-Export (reuses Phase 6 full-res RAW decode). Library multi-select → modal preview/merge dialog on a background worker → pure-Rust alignment (Ward MTB + affine/scale for focus breathing) and camera-linear `f32` merging (exposure/HDR radiance merge + deghosting; Laplacian-pyramid / depth-map focus stacking) → saves floating-point **Linear DNG** (`f16`/`f32` Deflate) and adds a LibRaw `float3_image` read path so stacked files open directly in the full 5-step Develop pipeline.
+- **Image Stacking (Exposure / HDR Stacking & Focus Stacking):** Post-Export (reuses Phase 6 full-res RAW decode). Library multi-select → modal preview/merge dialog on a background worker → pure-Rust alignment (Ward MTB + affine/scale for focus breathing) and camera-linear `f32` merging (exposure/HDR radiance merge + deghosting; Laplacian-pyramid / depth-map focus stacking) → saves floating-point **Linear DNG** (`f16`/`f32` Deflate) and adds a LibRaw `float3_image` read path so stacked files open directly in the full 5-step Develop pipeline; also evaluate generating/exposing a **depth mask** from focus stacks for Step 4 `Masks` (to be evaluated).
 - **Scanned Negative Inversion (Develop Step 1 — Technical):** Non-destructive color inversion in Step 1 (`Technical`) so users can develop scanned film negatives into positives and continue normally through Steps 2–5 (`Exposure & WB`, `Color Grading`, `Masks`, `Effects`).
 - Multiple-edits (virtual copies) UI.
 - Optional AI Subject/Sky masking add-on (on-demand models).

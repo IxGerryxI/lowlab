@@ -29,6 +29,18 @@ pub const DEFAULT_SPOT_FEATHER: f32 = 0.35;
 pub const DEFAULT_SPOT_OPACITY: f32 = 1.0;
 pub const MAX_BLEMISH_SPOTS: usize = 512;
 
+pub const NEGATIVE_D_MIN_MIN: f32 = -0.30;
+pub const NEGATIVE_D_MIN_MAX: f32 = 0.50;
+pub const DEFAULT_NEGATIVE_D_MIN: f32 = 0.0;
+pub const NEGATIVE_D_MAX_MIN: f32 = 0.50;
+pub const NEGATIVE_D_MAX_MAX: f32 = 3.50;
+pub const DEFAULT_NEGATIVE_D_MAX: f32 = 1.80;
+pub const NEGATIVE_GAMMA_MIN: f32 = 0.50;
+pub const NEGATIVE_GAMMA_MAX: f32 = 2.00;
+pub const DEFAULT_NEGATIVE_GAMMA: f32 = 1.0;
+pub const NEGATIVE_BASE_MIN: f32 = 1e-4;
+pub const NEGATIVE_BASE_MAX: f32 = 64.0;
+
 pub const WB_MUL_MIN: f32 = 0.01;
 pub const WB_MUL_MAX: f32 = 64.0;
 pub const MIXER_MIN: f32 = -200.0;
@@ -115,6 +127,97 @@ fn default_spot_feather() -> f32 {
 
 fn default_spot_opacity() -> f32 {
     DEFAULT_SPOT_OPACITY
+}
+
+fn default_negative_d_min() -> f32 {
+    DEFAULT_NEGATIVE_D_MIN
+}
+
+fn default_negative_d_max() -> f32 {
+    DEFAULT_NEGATIVE_D_MAX
+}
+
+fn default_negative_gamma() -> f32 {
+    DEFAULT_NEGATIVE_GAMMA
+}
+
+/// Film emulsion kind for Step 1 Scanned Negative Inversion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilmType {
+    #[default]
+    ColorNegative,
+    BlackAndWhite,
+}
+
+impl FilmType {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ColorNegative => "Color (C-41)",
+            Self::BlackAndWhite => "B&W",
+        }
+    }
+}
+
+/// Step 1d — Non-destructive scanned film negative optical-density inversion.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NegativeInversionState {
+    pub enabled: bool,
+    pub film_type: FilmType,
+    /// Sampled pre-inversion camera-linear RGB transmittance of the clear film
+    /// base / orange mask. `None` triggers one-shot Auto-Analyze on enable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film_base_rgb: Option<[f32; 3]>,
+    /// Optical density floor offset (`-0.30..=0.50`, default `0.0`).
+    #[serde(default = "default_negative_d_min")]
+    pub d_min: f32,
+    /// Optical density dynamic range span (`0.50..=3.50`, default `1.80`).
+    #[serde(default = "default_negative_d_max")]
+    pub d_max: f32,
+    /// Midtone contrast gamma (`0.50..=2.00`, default `1.0`).
+    #[serde(default = "default_negative_gamma")]
+    pub gamma: f32,
+}
+
+impl Default for NegativeInversionState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            film_type: FilmType::ColorNegative,
+            film_base_rgb: None,
+            d_min: DEFAULT_NEGATIVE_D_MIN,
+            d_max: DEFAULT_NEGATIVE_D_MAX,
+            gamma: DEFAULT_NEGATIVE_GAMMA,
+        }
+    }
+}
+
+impl NegativeInversionState {
+    pub fn is_neutral(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        if let Some(base) = self.film_base_rgb {
+            validate_range("negative.film_base_rgb[0]", base[0], NEGATIVE_BASE_MIN, NEGATIVE_BASE_MAX)?;
+            validate_range("negative.film_base_rgb[1]", base[1], NEGATIVE_BASE_MIN, NEGATIVE_BASE_MAX)?;
+            validate_range("negative.film_base_rgb[2]", base[2], NEGATIVE_BASE_MIN, NEGATIVE_BASE_MAX)?;
+        }
+        validate_range("negative.d_min", self.d_min, NEGATIVE_D_MIN_MIN, NEGATIVE_D_MIN_MAX)?;
+        validate_range("negative.d_max", self.d_max, NEGATIVE_D_MAX_MIN, NEGATIVE_D_MAX_MAX)?;
+        if self.d_max <= self.d_min + 0.05 {
+            return Err(SidecarError::Invalid(
+                "negative.d_max must exceed negative.d_min by at least 0.05".to_string(),
+            ));
+        }
+        validate_range("negative.gamma", self.gamma, NEGATIVE_GAMMA_MIN, NEGATIVE_GAMMA_MAX)?;
+        Ok(())
+    }
 }
 
 /// Identifies a Lensfun XML lens profile by maker and model string.
@@ -428,7 +531,8 @@ impl BlemishSpot {
 }
 
 /// Step 1 — Technical Corrections (lens profile, sensor dust/blemishes, crop &
-/// straighten). Per-photo geometry/optics; never overwritten by Presets.
+/// straighten, scanned negative inversion). Per-photo geometry/optics; never
+/// overwritten by Presets.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TechnicalState {
@@ -438,11 +542,16 @@ pub struct TechnicalState {
     pub crop: CropState,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub spots: Vec<BlemishSpot>,
+    #[serde(skip_serializing_if = "NegativeInversionState::is_neutral")]
+    pub negative: NegativeInversionState,
 }
 
 impl TechnicalState {
     pub fn is_neutral(&self) -> bool {
-        self.lens.is_neutral() && self.crop.is_neutral() && self.spots.is_empty()
+        self.lens.is_neutral()
+            && self.crop.is_neutral()
+            && self.spots.is_empty()
+            && self.negative.is_neutral()
     }
 
     pub fn validate(&self) -> Result<(), SidecarError> {
@@ -456,6 +565,7 @@ impl TechnicalState {
         for spot in &self.spots {
             spot.validate()?;
         }
+        self.negative.validate()?;
         Ok(())
     }
 }
@@ -1763,6 +1873,7 @@ pub struct AdjustmentPasteMask {
     pub lens: bool,
     pub crop: bool,
     pub spots: bool,
+    pub negative: bool,
     pub normalization: bool,
     pub color_and_preset: bool,
     pub masks: bool,
@@ -1775,6 +1886,7 @@ impl Default for AdjustmentPasteMask {
             lens: true,
             crop: false,
             spots: false,
+            negative: true,
             normalization: true,
             color_and_preset: true,
             masks: false,
@@ -1789,6 +1901,7 @@ impl AdjustmentPasteMask {
             lens: true,
             crop: true,
             spots: true,
+            negative: true,
             normalization: true,
             color_and_preset: true,
             masks: true,
@@ -1800,6 +1913,7 @@ impl AdjustmentPasteMask {
         self.lens
             || self.crop
             || self.spots
+            || self.negative
             || self.normalization
             || self.color_and_preset
             || self.masks
@@ -1829,6 +1943,9 @@ impl AdjustmentState {
         }
         if mask.spots {
             self.technical.spots = source.technical.spots.clone();
+        }
+        if mask.negative {
+            self.technical.negative = source.technical.negative.clone();
         }
         if mask.normalization {
             self.normalization = source.normalization.clone();
@@ -2530,6 +2647,14 @@ mod tests {
                     source_y: Some(0.45),
                 },
             ],
+            negative: NegativeInversionState {
+                enabled: true,
+                film_type: FilmType::ColorNegative,
+                film_base_rgb: Some([0.82, 0.41, 0.19]),
+                d_min: 0.05,
+                d_max: 2.1,
+                gamma: 1.15,
+            },
         };
         assert!(!technical.is_neutral());
         edited.active_edit_mut().unwrap().adjustments.technical = technical.clone();

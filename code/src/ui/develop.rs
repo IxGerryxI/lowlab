@@ -14,22 +14,25 @@ use crate::core::lens_db::LensDatabase;
 use crate::core::loader::RawMetadata;
 use crate::core::sidecar::{
     AdjustmentState, AppliedPreset, BlemishMode, BlemishSpot, BrushMask, ChannelMixerState,
-    ColorGradingState, ColorProfile, CropAspectRatio, CropState, EffectsState, HslState,
+    ColorGradingState, ColorProfile, CropAspectRatio, CropState, EffectsState, FilmType, HslState,
     ImageSidecar, LensCorrectionState, LinearGradientMask, LocalAdjustments, LocalMask,
-    LuminanceRangeMask, MaskCombineOp, MaskComponent, MaskShape, MasksState, NormalizationState,
-    RadialGradientMask, SplitToningState, TechnicalState, ToneTint, WbRange, BRUSH_FLOW_MAX,
-    BRUSH_FLOW_MIN, CUSTOM_ASPECT_MAX, CUSTOM_ASPECT_MIN, DEFAULT_BRUSH_FLOW,
-    DEFAULT_GRAIN_ROUGHNESS, DEFAULT_GRAIN_SIZE, DEFAULT_LUMA_FEATHER, DEFAULT_MASK_BRUSH_RADIUS,
-    DEFAULT_MASK_FEATHER, DEFAULT_MASK_OPACITY, DEFAULT_SHARP_RADIUS, DEFAULT_SPOT_FEATHER,
-    DEFAULT_SPOT_OPACITY, DEFAULT_VIGNETTE_FEATHER, DEFAULT_VIGNETTE_MIDPOINT, EXPOSURE_MAX,
-    EXPOSURE_MIN, GRAIN_AMOUNT_MAX, GRAIN_AMOUNT_MIN, GRAIN_ROUGHNESS_MAX, GRAIN_ROUGHNESS_MIN,
-    GRAIN_SIZE_MAX, GRAIN_SIZE_MIN, MASK_BRUSH_RADIUS_MAX, MASK_BRUSH_RADIUS_MIN, MASK_FEATHER_MAX,
-    MASK_FEATHER_MIN, MASK_OPACITY_MAX, MASK_OPACITY_MIN, MAX_MASKS, MAX_MASK_COMPONENTS,
-    MIXER_MAX, MIXER_MIN, SHARP_AMOUNT_MAX, SHARP_AMOUNT_MIN, SHARP_MASKING_MAX, SHARP_MASKING_MIN,
-    SHARP_RADIUS_MAX, SHARP_RADIUS_MIN, SLIDER_MAX, SLIDER_MIN, SPOT_RADIUS_MAX, SPOT_RADIUS_MIN,
-    STRAIGHTEN_MAX, STRAIGHTEN_MIN, TONE_HUE_MAX, TONE_HUE_MIN, TONE_SAT_MAX, TONE_SAT_MIN,
-    VIGNETTE_FEATHER_MAX, VIGNETTE_FEATHER_MIN, VIGNETTE_MIDPOINT_MAX, VIGNETTE_MIDPOINT_MIN,
-    WB_MUL_MAX, WB_MUL_MIN,
+    LuminanceRangeMask, MaskCombineOp, MaskComponent, MaskShape, MasksState,
+    NegativeInversionState, NormalizationState, RadialGradientMask, SplitToningState,
+    TechnicalState, ToneTint, WbRange, BRUSH_FLOW_MAX, BRUSH_FLOW_MIN, CUSTOM_ASPECT_MAX,
+    CUSTOM_ASPECT_MIN, DEFAULT_BRUSH_FLOW, DEFAULT_GRAIN_ROUGHNESS, DEFAULT_GRAIN_SIZE,
+    DEFAULT_LUMA_FEATHER, DEFAULT_MASK_BRUSH_RADIUS, DEFAULT_MASK_FEATHER, DEFAULT_MASK_OPACITY,
+    DEFAULT_NEGATIVE_D_MAX, DEFAULT_NEGATIVE_D_MIN, DEFAULT_NEGATIVE_GAMMA, DEFAULT_SHARP_RADIUS,
+    DEFAULT_SPOT_FEATHER, DEFAULT_SPOT_OPACITY, DEFAULT_VIGNETTE_FEATHER,
+    DEFAULT_VIGNETTE_MIDPOINT, EXPOSURE_MAX, EXPOSURE_MIN, GRAIN_AMOUNT_MAX, GRAIN_AMOUNT_MIN,
+    GRAIN_ROUGHNESS_MAX, GRAIN_ROUGHNESS_MIN, GRAIN_SIZE_MAX, GRAIN_SIZE_MIN,
+    MASK_BRUSH_RADIUS_MAX, MASK_BRUSH_RADIUS_MIN, MASK_FEATHER_MAX, MASK_FEATHER_MIN,
+    MASK_OPACITY_MAX, MASK_OPACITY_MIN, MAX_MASKS, MAX_MASK_COMPONENTS, MIXER_MAX, MIXER_MIN,
+    NEGATIVE_D_MAX_MAX, NEGATIVE_D_MAX_MIN, NEGATIVE_D_MIN_MAX, NEGATIVE_D_MIN_MIN,
+    NEGATIVE_GAMMA_MAX, NEGATIVE_GAMMA_MIN, SHARP_AMOUNT_MAX, SHARP_AMOUNT_MIN, SHARP_MASKING_MAX,
+    SHARP_MASKING_MIN, SHARP_RADIUS_MAX, SHARP_RADIUS_MIN, SLIDER_MAX, SLIDER_MIN,
+    SPOT_RADIUS_MAX, SPOT_RADIUS_MIN, STRAIGHTEN_MAX, STRAIGHTEN_MIN, TONE_HUE_MAX, TONE_HUE_MIN,
+    TONE_SAT_MAX, TONE_SAT_MIN, VIGNETTE_FEATHER_MAX, VIGNETTE_FEATHER_MIN, VIGNETTE_MIDPOINT_MAX,
+    VIGNETTE_MIDPOINT_MIN, WB_MUL_MAX, WB_MUL_MIN,
 };
 use crate::pipeline;
 use crate::ui::curve_widget::{self, CurveWidgetState};
@@ -67,6 +70,7 @@ pub enum TechnicalTool {
     None,
     Crop,
     SpotRemoval,
+    NegativeBasePipette,
 }
 
 /// Ephemeral UI-only state for Step 1 tools (never persisted in sidecars).
@@ -224,6 +228,9 @@ pub struct DevelopUiResult {
     pub tool_changed: bool,
     /// User clicked the Step 3 "Presets…" button to open the modal dialog.
     pub open_presets_modal: bool,
+    /// Request an off-UI-thread Film Negative Auto-Analyze pass (on first enable
+    /// or clicking "Auto").
+    pub analyze_negative: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,6 +352,7 @@ pub fn show(
             result.changed |= step_res.changed;
             result.needs_render |= step_res.needs_render;
             result.tool_changed |= step_res.tool_changed;
+            result.analyze_negative |= step_res.analyze_negative;
         }
         DevelopStep::ExposureWb => {
             let camera_wb = tech_ctx
@@ -692,7 +700,23 @@ fn show_technical_step(
     ui.separator();
     ui.add_space(6.0);
 
-    // 2. Lens Profile Corrections (Pure-Rust Lensfun XML).
+    // 2. Scanned Film Negative Inversion.
+    let neg_res = show_negative_section(
+        ui,
+        &mut technical.negative,
+        !technical.crop.is_neutral(),
+        tech_ui,
+    );
+    res.changed |= neg_res.changed;
+    res.needs_render |= neg_res.needs_render;
+    res.tool_changed |= neg_res.tool_changed;
+    res.analyze_negative |= neg_res.analyze_negative;
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    // 3. Lens Profile Corrections (Pure-Rust Lensfun XML).
     let lens_changed = show_lens_section(ui, &mut technical.lens, tech_ui, tech_ctx);
     res.changed |= lens_changed;
     res.needs_render |= lens_changed;
@@ -733,6 +757,217 @@ fn indented_section<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::U
             add_contents(ui)
         })
         .inner
+}
+
+fn show_negative_section(
+    ui: &mut egui::Ui,
+    negative: &mut NegativeInversionState,
+    has_crop: bool,
+    tech_ui: &mut TechnicalUiState,
+) -> DevelopUiResult {
+    let mut res = DevelopUiResult::default();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Film Negative")
+                .size(GROUP_HEADER_SIZE)
+                .weak()
+                .strong(),
+        );
+        if !negative.is_neutral() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                if ui
+                    .button(egui::RichText::new("Reset").size(11.5))
+                    .on_hover_text("Reset film negative inversion to neutral")
+                    .clicked()
+                {
+                    *negative = NegativeInversionState::default();
+                    if tech_ui.active_tool == TechnicalTool::NegativeBasePipette {
+                        tech_ui.active_tool = TechnicalTool::None;
+                        res.tool_changed = true;
+                    }
+                    res.changed = true;
+                    res.needs_render = true;
+                }
+            });
+        }
+    });
+    ui.add_space(4.0);
+
+    indented_section(ui, |ui| {
+        if ui
+            .checkbox(&mut negative.enabled, "Invert film negative")
+            .on_hover_text(
+                "Non-destructive optical-density inversion for scanned color (C-41) and B&W film negatives",
+            )
+            .changed()
+        {
+            res.changed = true;
+            res.needs_render = true;
+            if negative.enabled && negative.film_base_rgb.is_none() {
+                res.analyze_negative = true;
+            }
+            if !negative.enabled && tech_ui.active_tool == TechnicalTool::NegativeBasePipette {
+                tech_ui.active_tool = TechnicalTool::None;
+                res.tool_changed = true;
+            }
+        }
+
+        if !negative.enabled {
+            return;
+        }
+
+        ui.add_space(6.0);
+
+        // Film type segmented toggle.
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Film type").size(12.0).weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for ft in [FilmType::BlackAndWhite, FilmType::ColorNegative] {
+                    let selected = negative.film_type == ft;
+                    if ui
+                        .selectable_label(selected, egui::RichText::new(ft.label()).size(12.0))
+                        .clicked()
+                        && !selected
+                    {
+                        negative.film_type = ft;
+                        res.changed = true;
+                        res.needs_render = true;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Film base swatch + Pick base pipette + Auto-analyze.
+        let pipette_active = tech_ui.active_tool == TechnicalTool::NegativeBasePipette;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(egui::RichText::new("Film base").size(12.0).weak());
+
+            let swatch_color = negative_base_swatch(negative.film_base_rgb);
+            let (swatch_rect, swatch_resp) =
+                ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+            ui.painter().rect_filled(swatch_rect, 3.0, swatch_color);
+            ui.painter().rect_stroke(
+                swatch_rect,
+                3.0,
+                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+            if let Some(base) = negative.film_base_rgb {
+                swatch_resp.on_hover_text(format!(
+                    "Sampled camera-linear film base: R {:.3} · G {:.3} · B {:.3}",
+                    base[0], base[1], base[2]
+                ));
+            } else {
+                swatch_resp.on_hover_text("Film base not sampled yet (default neutral)");
+            }
+
+            if icons::icon_toggle_button(
+                ui,
+                StepIcon::Pipette,
+                pipette_active,
+                true,
+                "Pick film base / orange mask from the clear film border",
+            )
+            .clicked()
+            {
+                tech_ui.active_tool = if pipette_active {
+                    TechnicalTool::None
+                } else {
+                    TechnicalTool::NegativeBasePipette
+                };
+                tech_ui.horizon_drawing = false;
+                res.tool_changed = true;
+            }
+
+            if ui
+                .button(egui::RichText::new("Auto").size(11.5))
+                .on_hover_text("Auto-estimate film base and dynamic range from frame")
+                .clicked()
+            {
+                res.analyze_negative = true;
+            }
+        });
+
+        if has_crop {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(
+                    "Tip: sample clear film border before cropping, or click Auto.",
+                )
+                .size(11.0)
+                .weak(),
+            );
+        }
+
+        ui.add_space(6.0);
+
+        // Density controls: D-min (Black point), D-max (Dynamic range), Gamma.
+        if adjustment_slider_default(
+            ui,
+            "Black point (D-min)",
+            &mut negative.d_min,
+            DEFAULT_NEGATIVE_D_MIN,
+            NEGATIVE_D_MIN_MIN..=NEGATIVE_D_MIN_MAX,
+            0.01,
+            SliderFormat::Decimal2,
+        ) {
+            if negative.d_max <= negative.d_min + 0.05 {
+                negative.d_max = (negative.d_min + 0.05).min(NEGATIVE_D_MAX_MAX);
+            }
+            res.changed = true;
+            res.needs_render = true;
+        }
+        ui.add_space(4.0);
+        if adjustment_slider_default(
+            ui,
+            "Dynamic range (D-max)",
+            &mut negative.d_max,
+            DEFAULT_NEGATIVE_D_MAX,
+            NEGATIVE_D_MAX_MIN..=NEGATIVE_D_MAX_MAX,
+            0.02,
+            SliderFormat::Decimal2,
+        ) {
+            if negative.d_max <= negative.d_min + 0.05 {
+                negative.d_min = (negative.d_max - 0.05).max(NEGATIVE_D_MIN_MIN);
+            }
+            res.changed = true;
+            res.needs_render = true;
+        }
+        ui.add_space(4.0);
+        if adjustment_slider_default(
+            ui,
+            "Gamma",
+            &mut negative.gamma,
+            DEFAULT_NEGATIVE_GAMMA,
+            NEGATIVE_GAMMA_MIN..=NEGATIVE_GAMMA_MAX,
+            0.02,
+            SliderFormat::Decimal2,
+        ) {
+            res.changed = true;
+            res.needs_render = true;
+        }
+    });
+
+    res
+}
+
+fn negative_base_swatch(film_base: Option<[f32; 3]>) -> egui::Color32 {
+    let Some([r, g, b]) = film_base else {
+        return egui::Color32::from_rgb(0x88, 0x88, 0x88);
+    };
+    let max_c = r.max(g).max(b).max(1e-5);
+    let to_u8 = |v: f32| -> u8 {
+        let norm = (v / max_c).clamp(0.0, 1.0);
+        let srgb = norm.powf(1.0 / 2.2);
+        (srgb * 255.0 + 0.5) as u8
+    };
+    egui::Color32::from_rgb(to_u8(r), to_u8(g), to_u8(b))
 }
 
 fn show_lens_section(

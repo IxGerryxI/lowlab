@@ -125,6 +125,7 @@ fn show_paste_dialog(
 
         ui.label(egui::RichText::new("Step 1 · Technical Corrections").strong());
         ui.indent("paste-step-1", |ui| {
+            ui.checkbox(&mut mask.negative, "Film Negative Inversion");
             ui.checkbox(&mut mask.lens, "Lens Corrections");
             ui.checkbox(&mut mask.crop, "Crop & Straighten");
             ui.checkbox(&mut mask.spots, "Dust / Blemish Spots");

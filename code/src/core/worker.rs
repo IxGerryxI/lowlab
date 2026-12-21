@@ -37,7 +37,7 @@ use crate::core::lens_db::LensDatabase;
 use crate::core::loader::{self, LoadedContent, RawMetadata};
 use crate::core::sidecar::{
     AdjustmentState, AppliedPreset, BlemishSpot, ColorGradingState, EffectsState,
-    LensCorrectionState, NormalizationState, TechnicalState,
+    LensCorrectionState, NegativeInversionState, NormalizationState, TechnicalState,
 };
 use crate::pipeline::{self, Histogram, LinearRgbImage};
 
@@ -89,6 +89,24 @@ pub enum WorkerRequest {
         norm_y: f32,
         technical: TechnicalState,
     },
+    /// Samples a 5×5 pre-inversion camera-linear patch for the Step 1 Film
+    /// Negative base pipette.
+    SampleNegativeBase {
+        generation: u64,
+        path: PathBuf,
+        norm_x: f32,
+        norm_y: f32,
+        technical: TechnicalState,
+        mode: RenderMode,
+    },
+    /// Estimates film base transmittance and optical density span (`d_min`,
+    /// `d_max`) from the pre-inversion camera-linear buffer.
+    AnalyzeNegative {
+        generation: u64,
+        path: PathBuf,
+        technical: TechnicalState,
+        mode: RenderMode,
+    },
     /// Renders Step 3 Preset gallery thumbnails (`<=220 px`) from a shared
     /// post-Step-2 base, streaming one thumbnail per idle loop turn so urgent
     /// main-viewport renders preempt immediately.
@@ -135,6 +153,18 @@ pub enum WorkerResponse {
         multipliers: [f32; 3],
         sampled_rgb: [f32; 3],
     },
+    NegativeBaseSampled {
+        generation: u64,
+        path: PathBuf,
+        film_base_rgb: [f32; 3],
+    },
+    NegativeAnalyzed {
+        generation: u64,
+        path: PathBuf,
+        film_base_rgb: [f32; 3],
+        d_min: f32,
+        d_max: f32,
+    },
     PresetThumbReady {
         generation: u64,
         path: PathBuf,
@@ -170,9 +200,30 @@ impl LensCacheKey {
     }
 }
 
+/// Canonical cache key for Step 1d (Negative Inversion). Ignores sub-fields
+/// when `enabled == false` so tweaking disabled fields never busts the cache.
+#[derive(Clone, Debug, PartialEq)]
+struct NegativeCacheKey {
+    effective: NegativeInversionState,
+}
+
+impl NegativeCacheKey {
+    fn from_state(negative: &NegativeInversionState) -> Self {
+        if negative.is_active() {
+            Self {
+                effective: negative.clone(),
+            }
+        } else {
+            Self {
+                effective: NegativeInversionState::default(),
+            }
+        }
+    }
+}
+
 /// Canonical cache key for the full Step 1 output (`post_step1`).
 /// Ignores UI-only crop aspect-ratio lock preferences, ignores crop rectangle
-/// bounds in `CropPreview` mode, and ignores disabled lens sub-toggles.
+/// bounds in `CropPreview` mode, and ignores disabled lens/negative sub-fields.
 #[derive(Clone, Debug, PartialEq)]
 struct Step1CacheKey {
     lens: LensCacheKey,
@@ -185,6 +236,7 @@ struct Step1CacheKey {
     quarter_turns: u8,
     flip_horizontal: bool,
     flip_vertical: bool,
+    negative: NegativeCacheKey,
     mode: RenderMode,
 }
 
@@ -210,6 +262,7 @@ impl Step1CacheKey {
             quarter_turns: technical.crop.quarter_turns,
             flip_horizontal: technical.crop.flip_horizontal,
             flip_vertical: technical.crop.flip_vertical,
+            negative: NegativeCacheKey::from_state(&technical.negative),
             mode,
         }
     }
@@ -299,6 +352,7 @@ impl CachedRaw {
 
         let lens_key = key.lens.clone();
         let has_post_lens_work = !technical.spots.is_empty()
+            || technical.negative.is_active()
             || match mode {
                 RenderMode::Final => !technical.crop.is_neutral(),
                 RenderMode::CropPreview => technical.crop.has_orientation_or_straighten(),
@@ -379,12 +433,26 @@ impl CachedRaw {
             high_quality,
         ) {
             working = Some(cropped);
-        } else if working.is_none() && self.post_lens.is_some() {
+        } else if working.is_none() && self.post_lens.is_some() && !technical.negative.is_active() {
             // Only lens ran, and it is stored in `post_lens`: move it to
             // `post_step1` and clear `post_lens` to avoid holding two copies.
             if let Some(cached_lens) = self.post_lens.take() {
                 working = Some(cached_lens.image);
             }
+        }
+
+        // Step 1d: Scanned Negative Inversion (camera-linear transmittance -> positive linear).
+        if technical.negative.is_active() {
+            let mut buf = match working.take() {
+                Some(img) => img,
+                None => self
+                    .post_lens
+                    .as_ref()
+                    .map(|cached| cached.image.clone())
+                    .unwrap_or_else(|| self.preview_base.clone()),
+            };
+            pipeline::apply_negative_inversion(&mut buf, &technical.negative);
+            working = Some(buf);
         }
 
         self.post_step1 = Some(PostStep1Cache {
@@ -445,6 +513,7 @@ impl CachedRaw {
             camera_wb,
             &color_matrix,
             normalization,
+            technical.negative.is_active(),
         );
         self.post_step2 = Some(PostStep2Cache { key, image });
     }
@@ -550,6 +619,24 @@ struct PendingWbSample {
 }
 
 #[derive(Debug, PartialEq)]
+struct PendingNegativeSample {
+    generation: u64,
+    path: PathBuf,
+    norm_x: f32,
+    norm_y: f32,
+    technical: TechnicalState,
+    mode: RenderMode,
+}
+
+#[derive(Debug, PartialEq)]
+struct PendingNegativeAnalyze {
+    generation: u64,
+    path: PathBuf,
+    technical: TechnicalState,
+    mode: RenderMode,
+}
+
+#[derive(Debug, PartialEq)]
 struct PendingPresetThumbs {
     generation: u64,
     path: PathBuf,
@@ -580,6 +667,8 @@ struct DrainedBatch {
     work: Option<PendingWork>,
     reload_lens_db: Option<Option<PathBuf>>,
     wb_sample: Option<PendingWbSample>,
+    negative_sample: Option<PendingNegativeSample>,
+    negative_analyze: Option<PendingNegativeAnalyze>,
     preset_thumbs: Option<PresetThumbCommand>,
 }
 
@@ -737,6 +826,12 @@ fn worker_loop(
         if let Some(sample) = batch.wb_sample {
             process_sample_white_balance(&lens_db, &mut cached_raw, &responses, sample);
         }
+        if let Some(sample) = batch.negative_sample {
+            process_sample_negative_base(&lens_db, &mut cached_raw, &responses, sample);
+        }
+        if let Some(analyze) = batch.negative_analyze {
+            process_analyze_negative(&lens_db, &mut cached_raw, &responses, analyze);
+        }
 
         match batch.preset_thumbs {
             Some(PresetThumbCommand::Cancel) => {
@@ -846,6 +941,36 @@ fn absorb_request(request: WorkerRequest, batch: &mut DrainedBatch) -> bool {
                 technical,
             });
         }
+        WorkerRequest::SampleNegativeBase {
+            generation,
+            path,
+            norm_x,
+            norm_y,
+            technical,
+            mode,
+        } => {
+            batch.negative_sample = Some(PendingNegativeSample {
+                generation,
+                path,
+                norm_x,
+                norm_y,
+                technical,
+                mode,
+            });
+        }
+        WorkerRequest::AnalyzeNegative {
+            generation,
+            path,
+            technical,
+            mode,
+        } => {
+            batch.negative_analyze = Some(PendingNegativeAnalyze {
+                generation,
+                path,
+                technical,
+                mode,
+            });
+        }
         WorkerRequest::RenderPresetThumbs {
             generation,
             path,
@@ -935,6 +1060,60 @@ fn process_sample_white_balance(
             path: sample.path,
             multipliers,
             sampled_rgb,
+        });
+    }
+}
+
+fn process_sample_negative_base(
+    lens_db: &LensDatabase,
+    cached_raw: &mut Option<CachedRaw>,
+    responses: &mpsc::Sender<WorkerResponse>,
+    sample: PendingNegativeSample,
+) {
+    let Some(cached) = cached_raw
+        .as_mut()
+        .filter(|raw| raw.path == sample.path)
+    else {
+        return;
+    };
+    let mut pre_inv = sample.technical;
+    pre_inv.negative.enabled = false;
+    cached.ensure_post_step1(lens_db, &pre_inv, sample.mode);
+    let (pre_inv_image, _) = cached.post_step1_image();
+    if let Some(film_base_rgb) =
+        pipeline::sample_film_base_from_linear(pre_inv_image, sample.norm_x, sample.norm_y, 2)
+    {
+        let _ = responses.send(WorkerResponse::NegativeBaseSampled {
+            generation: sample.generation,
+            path: sample.path,
+            film_base_rgb,
+        });
+    }
+}
+
+fn process_analyze_negative(
+    lens_db: &LensDatabase,
+    cached_raw: &mut Option<CachedRaw>,
+    responses: &mpsc::Sender<WorkerResponse>,
+    analyze: PendingNegativeAnalyze,
+) {
+    let Some(cached) = cached_raw
+        .as_mut()
+        .filter(|raw| raw.path == analyze.path)
+    else {
+        return;
+    };
+    let mut pre_inv = analyze.technical;
+    pre_inv.negative.enabled = false;
+    cached.ensure_post_step1(lens_db, &pre_inv, analyze.mode);
+    let (pre_inv_image, _) = cached.post_step1_image();
+    if let Some(result) = pipeline::analyze_negative_from_linear(pre_inv_image) {
+        let _ = responses.send(WorkerResponse::NegativeAnalyzed {
+            generation: analyze.generation,
+            path: analyze.path,
+            film_base_rgb: result.film_base_rgb,
+            d_min: result.d_min,
+            d_max: result.d_max,
         });
     }
 }

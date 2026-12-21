@@ -3,6 +3,7 @@
 
 mod app_state;
 pub mod collections;
+pub mod dng;
 pub mod export;
 pub mod export_metadata;
 pub mod export_presets;
@@ -20,6 +21,7 @@ pub mod presets;
 pub mod settings;
 pub mod sidecar;
 pub mod sidecar_worker;
+pub mod stack_worker;
 pub mod thumb_worker;
 pub mod trash;
 mod worker;

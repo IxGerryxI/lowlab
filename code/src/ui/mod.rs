@@ -26,6 +26,7 @@ mod settings;
 mod sidebar;
 mod sidecar_controls;
 mod spot_overlay;
+mod stack_dialog;
 mod viewport;
 mod wb_overlay;
 mod workflow_bar;

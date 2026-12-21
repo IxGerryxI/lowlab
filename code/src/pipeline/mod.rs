@@ -18,8 +18,12 @@ mod image;
 mod lens;
 mod mask;
 mod mask_eval;
+mod negative;
 mod parallel;
 mod preview;
+mod stack_align;
+mod stack_focus;
+mod stack_hdr;
 mod tone;
 
 pub use blemish::apply_blemish_removal;
@@ -39,8 +43,22 @@ pub use lens::{
     DistortionCalib, DistortionModel, ResolvedLensProfile, TcaCalib, TcaModel, VignettingCalib,
     VignettingModel,
 };
+pub use negative::{
+    analyze_negative_from_linear, apply_negative_inversion, sample_film_base_from_linear,
+};
 pub use preview::{
     apply_color_grading_into, apply_normalization_into, render_full_export_srgb,
     render_post_step2_into, render_post_step3_into, render_preset_thumb_into, render_preview_into,
     PRESET_THUMB_MAX_EDGE,
+};
+pub use stack_align::{
+    align_focus_sequence, align_hdr_sequence, common_valid_crop_rect, crop_linear_subrect,
+    warp_linear_image, AlignTransform,
+};
+pub use stack_focus::{
+    merge_focus_frames, render_depth_map_rgb8, FocusAccumulator, FocusSmoothness,
+};
+pub use stack_hdr::{
+    blend_ghost_mask_overlay, estimate_exposure_ratios, merge_hdr_frames,
+    render_stack_preview_srgb, DeghostStrength, HdrAccumulator,
 };

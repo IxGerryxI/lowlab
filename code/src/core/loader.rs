@@ -37,6 +37,7 @@ use std::time::UNIX_EPOCH;
 use exif::{In, Reader as ExifReader, Tag, Value};
 use rsraw::{RawImage, BIT_DEPTH_16};
 
+use crate::core::dng;
 use crate::core::gps::{self, GpsCoordinates};
 use crate::pipeline::{ColorMatrix, Histogram, LinearRgbImage};
 
@@ -333,6 +334,22 @@ pub fn load_full_raw(path: &Path) -> Result<LoadedRaw, LoadError> {
     load_raw_camera_linear(path, false)
 }
 
+/// Computes camera exposure value `EV_100 = log2(N^2 / t) - log2(ISO / 100)`
+/// when valid shutter, aperture, and ISO metadata were recorded.
+pub fn exposure_ev_from_metadata(meta: &RawMetadata) -> Option<f32> {
+    if !meta.shutter.is_finite()
+        || meta.shutter <= 0.0
+        || !meta.aperture.is_finite()
+        || meta.aperture <= 0.0
+        || meta.iso_speed == 0
+    {
+        return None;
+    }
+    let ev = (meta.aperture * meta.aperture / meta.shutter).log2()
+        - (meta.iso_speed as f32 / 100.0).log2();
+    ev.is_finite().then_some(ev)
+}
+
 fn load_raw_camera_linear(path: &Path, half_size: bool) -> Result<LoadedRaw, LoadError> {
     let file_bytes = fs::read(path).map_err(|source| LoadError::Io {
         path: path.to_path_buf(),
@@ -344,15 +361,38 @@ fn load_raw_camera_linear(path: &Path, half_size: bool) -> Result<LoadedRaw, Loa
         message: error.to_string(),
     })?;
 
+    let exif_metadata = read_exif_metadata_from_bytes(&file_bytes);
+    let mut metadata = read_raw_metadata(&raw, exif_metadata);
+    metadata.focus_distance = read_exif_focus_distance(&file_bytes);
+
+    // Pure-Rust fast path for floating-point LinearRaw DNGs (e.g. LowLab HDR &
+    // Focus stacks and Lightroom HDR DNGs): preserves unbounded f32 HDR headroom
+    // (> 1.0) and decodes Deflate+FP predictor without requiring C zlib in LibRaw.
+    let is_dng = path
+        .extension()
+        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("dng"));
+    if is_dng {
+        if let Some(image) =
+            dng::try_decode_float_linear_dng(&file_bytes, half_size).map_err(|message| {
+                LoadError::Decode {
+                    path: path.to_path_buf(),
+                    message,
+                }
+            })?
+        {
+            return Ok(LoadedRaw {
+                path: path.to_path_buf(),
+                metadata,
+                image,
+            });
+        }
+    }
+
     configure_camera_linear_output(&mut raw, half_size);
     raw.unpack().map_err(|error| LoadError::Decode {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
-
-    let exif_metadata = read_exif_metadata_from_bytes(&file_bytes);
-    let mut metadata = read_raw_metadata(&raw, exif_metadata);
-    metadata.focus_distance = read_exif_focus_distance(&file_bytes);
 
     let processed = raw
         .process::<BIT_DEPTH_16>()

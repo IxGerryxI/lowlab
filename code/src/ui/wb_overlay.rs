@@ -17,6 +17,14 @@ pub struct WbOverlayResult {
 }
 
 pub fn show(ui: &mut egui::Ui, frame: &ViewportFrame) -> WbOverlayResult {
+    show_with_hint(
+        ui,
+        frame,
+        "WB Pipette · Click neutral area (5×5 linear sample) · Esc or Right-click to exit",
+    )
+}
+
+pub fn show_with_hint(ui: &mut egui::Ui, frame: &ViewportFrame, hint: &str) -> WbOverlayResult {
     let mut result = WbOverlayResult::default();
     let img_rect = frame.image_rect;
     if img_rect.width() <= 1.0 || img_rect.height() <= 1.0 {
@@ -122,7 +130,6 @@ pub fn show(ui: &mut egui::Ui, frame: &ViewportFrame) -> WbOverlayResult {
     }
 
     // Subtle bottom hint pill inside viewport.
-    let hint = "WB Pipette · Click neutral area (5×5 linear sample) · Esc or Right-click to exit";
     let galley = painter.layout_no_wrap(
         hint.to_string(),
         egui::FontId::proportional(11.5),

@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
@@ -40,6 +41,7 @@ use crate::core::sidecar::{
     self, AdjustmentPasteMask, AdjustmentState, AppliedPreset, CullFlag, ImageSidecar,
 };
 use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
+use crate::core::stack_worker::{StackJobHandle, StackJobRequest, StackJobUpdate, StackMode};
 use crate::core::{AppState, LoadStatus, PollOutcome, PresetThumbJob, RenderMode};
 use crate::ui::crop_overlay::{self, CropOverlayState};
 use crate::ui::cull::{CullOutcome, CullWorkspace};
@@ -69,6 +71,7 @@ use crate::ui::settings::{self, SettingsDialogState};
 use crate::ui::sidebar::{self, SidebarAction, SidebarState};
 use crate::ui::sidecar_controls::{self, SidecarUiResult};
 use crate::ui::spot_overlay::{self, SpotOverlayState, SpotToolSettings};
+use crate::ui::stack_dialog::{self, StackDialogAction, StackDialogState};
 use crate::ui::viewport::ViewportState;
 use crate::ui::wb_overlay;
 use crate::ui::workflow_bar::{self, DevelopStep};
@@ -137,6 +140,8 @@ pub struct LowLabApp {
     adjustment_clipboard: Option<AdjustmentState>,
     paste_mask: AdjustmentPasteMask,
     library_dialog: LibraryDialogState,
+    stack_dialog: StackDialogState,
+    stack_job: Option<RunningStackJob>,
     multi_selection_bytes: Option<(Vec<PathBuf>, u64)>,
     filmstrip: FilmstripState,
     /// Metadata of the currently selected file, snapshotted at selection
@@ -176,6 +181,14 @@ struct RunningImport {
     current_file: String,
     mode: ImportMode,
     handle: ImportHandle,
+}
+
+struct RunningStackJob {
+    mode: StackMode,
+    stage: String,
+    done: usize,
+    total: usize,
+    handle: StackJobHandle,
 }
 
 struct RunningExport {
@@ -287,6 +300,8 @@ impl LowLabApp {
             adjustment_clipboard: None,
             paste_mask: AdjustmentPasteMask::default(),
             library_dialog: LibraryDialogState::None,
+            stack_dialog: StackDialogState::default(),
+            stack_job: None,
             multi_selection_bytes: None,
             filmstrip: FilmstripState::new(),
             settings_worker,
@@ -354,6 +369,66 @@ impl eframe::App for LowLabApp {
                     sample.sampled_rgb[0],
                     sample.sampled_rgb[1],
                     sample.sampled_rgb[2],
+                ));
+                ctx.request_repaint();
+            }
+        }
+        if let Some(sample) = self.state.take_negative_base_sample() {
+            let mut applied = false;
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == sample.path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        edit.adjustments.technical.negative.enabled = true;
+                        edit.adjustments.technical.negative.film_base_rgb =
+                            Some(sample.film_base_rgb);
+                        applied = true;
+                    }
+                }
+            }
+            if applied {
+                self.tech_ui.active_tool = TechnicalTool::None;
+                let mode = self.active_render_mode();
+                self.dispatch_active_render(mode);
+                self.save_active_sidecar();
+                self.footer_message = Some(format!(
+                    "Film base sampled · R {:.3} · G {:.3} · B {:.3}",
+                    sample.film_base_rgb[0], sample.film_base_rgb[1], sample.film_base_rgb[2],
+                ));
+                ctx.request_repaint();
+            }
+        }
+        if let Some(analysis) = self.state.take_negative_analysis() {
+            let mut applied = false;
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == analysis.path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        edit.adjustments.technical.negative.enabled = true;
+                        edit.adjustments.technical.negative.film_base_rgb =
+                            Some(analysis.film_base_rgb);
+                        edit.adjustments.technical.negative.d_min = analysis.d_min;
+                        edit.adjustments.technical.negative.d_max = analysis.d_max;
+                        applied = true;
+                    }
+                }
+            }
+            if applied {
+                let mode = self.active_render_mode();
+                self.dispatch_active_render(mode);
+                self.save_active_sidecar();
+                self.footer_message = Some(format!(
+                    "Film negative analyzed · base ({:.3}, {:.3}, {:.3}) · D-max {:.2}",
+                    analysis.film_base_rgb[0],
+                    analysis.film_base_rgb[1],
+                    analysis.film_base_rgb[2],
+                    analysis.d_max,
                 ));
                 ctx.request_repaint();
             }
@@ -441,6 +516,8 @@ impl eframe::App for LowLabApp {
             ws.poll(ctx);
         }
         self.poll_export_job(ctx);
+        self.poll_stack_job(ctx);
+        self.stack_dialog.poll_worker(ctx);
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -448,6 +525,7 @@ impl eframe::App for LowLabApp {
             || self.preset_dialog.open
             || self.sidebar.is_modal_open()
             || self.library_dialog.is_open()
+            || self.stack_dialog.is_open()
             || self.import_completion_dialog.is_some()
             || self.gps.as_ref().is_some_and(GpsWorkspace::is_modal_open);
 
@@ -492,9 +570,28 @@ impl eframe::App for LowLabApp {
             .exact_size(FOOTER_HEIGHT)
             .resizable(false)
             .show(root_ui, |ui| {
-                if let Some(message) = self.footer_message.as_ref() {
-                    ui.label(egui::RichText::new(message).weak().small());
-                }
+                ui.horizontal(|ui| {
+                    if let Some(job) = self.stack_job.as_ref() {
+                        ui.spinner();
+                        let frac = if job.total > 0 {
+                            (job.done as f32 / job.total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(170.0)
+                                .text(format!("{} · {}", job.mode.title(), job.stage)),
+                        );
+                        if ui.small_button("Cancel").clicked() {
+                            job.handle.cancel();
+                        }
+                        ui.separator();
+                    }
+                    if let Some(message) = self.footer_message.as_ref() {
+                        ui.label(egui::RichText::new(message).weak().small());
+                    }
+                });
             });
 
         let in_import = self.workspace == Workspace::Stage(Stage::Import);
@@ -673,6 +770,7 @@ impl eframe::App for LowLabApp {
         let mut sidecar_result = SidecarUiResult::default();
         let mut develop_result = DevelopUiResult::default();
         let mut multi_select_action: Option<MultiSelectionAction> = None;
+        let mut single_group_stack: Option<(StackMode, Vec<PathBuf>)> = None;
         let mut advance_next_photo = false;
         let mut go_to_export = false;
         let show_right_sidebar = self.workspace == Workspace::Library
@@ -817,6 +915,40 @@ impl eframe::App for LowLabApp {
                                                             embedded_rating,
                                                         );
                                                     }
+                                                    if let Some(group_members) = self
+                                                        .library
+                                                        .collapsed_group_members_for_stack(&path)
+                                                    {
+                                                        let raw_cnt = group_members
+                                                            .iter()
+                                                            .filter(|p| loader::is_raw_path(p))
+                                                            .count();
+                                                        ui.add_space(8.0);
+                                                        ui.separator();
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "Image Group ({raw_cnt} RAWs)"
+                                                            ))
+                                                            .size(13.5)
+                                                            .strong(),
+                                                        );
+                                                        ui.add_space(2.0);
+                                                        ui.horizontal(|ui| {
+                                                            if ui.button("HDR Stack…").clicked() {
+                                                                single_group_stack = Some((
+                                                                    StackMode::Hdr,
+                                                                    group_members.clone(),
+                                                                ));
+                                                            }
+                                                            if ui.button("Focus Stack…").clicked() {
+                                                                single_group_stack = Some((
+                                                                    StackMode::Focus,
+                                                                    group_members,
+                                                                ));
+                                                            }
+                                                        });
+                                                    }
                                                 }
                                             }
                                         }
@@ -836,6 +968,9 @@ impl eframe::App for LowLabApp {
         self.handle_sidecar_ui_result(sidecar_result);
         if let Some(action) = multi_select_action {
             self.handle_multi_selection_action(action, root_ui.ctx());
+        }
+        if let Some((mode, paths)) = single_group_stack {
+            self.open_stack_dialog(mode, paths, root_ui.ctx());
         }
         if advance_next_photo {
             if let Some(next_path) = next_develop_photo {
@@ -869,6 +1004,12 @@ impl eframe::App for LowLabApp {
             &self.collections,
         ) {
             self.handle_library_dialog_action(dialog_action, root_ui.ctx());
+        }
+
+        if let Some(StackDialogAction::StartMerge(request)) =
+            stack_dialog::show(root_ui.ctx(), &mut self.stack_dialog)
+        {
+            self.start_stack_job(*request, root_ui.ctx());
         }
 
         if go_to_export {
@@ -1083,6 +1224,126 @@ impl LowLabApp {
             Err(error) => {
                 self.footer_message = Some(format!("Could not start import: {error}"));
             }
+        }
+    }
+
+    fn open_stack_dialog(&mut self, mode: StackMode, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        if self.stack_job.is_some() {
+            self.footer_message =
+                Some("A stack merge is already running in the background.".to_string());
+            return;
+        }
+        let total = paths.len();
+        let raw_paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| loader::is_raw_path(p))
+            .collect();
+        let skipped_non_raw = total.saturating_sub(raw_paths.len());
+        if raw_paths.len() < 2 {
+            self.footer_message =
+                Some("Select at least 2 RAW/DNG images to stack.".to_string());
+            return;
+        }
+        self.stack_dialog.open(mode, raw_paths, skipped_non_raw, ctx);
+        ctx.request_repaint();
+    }
+
+    fn start_stack_job(&mut self, request: StackJobRequest, ctx: &egui::Context) {
+        if self.stack_job.is_some() {
+            self.footer_message =
+                Some("A stack merge is already running in the background.".to_string());
+            return;
+        }
+        let mode = request.mode;
+        let total = request.source_paths.len() * 2 + 1;
+        let wake_ctx = ctx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+        match StackJobHandle::spawn(request, Some(wake)) {
+            Ok(handle) => {
+                self.stack_job = Some(RunningStackJob {
+                    mode,
+                    stage: "Starting…".to_string(),
+                    done: 0,
+                    total,
+                    handle,
+                });
+                self.footer_message = Some(format!("{} started in background…", mode.title()));
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                self.footer_message = Some(format!("Could not start {}: {err}", mode.title()));
+            }
+        }
+    }
+
+    fn poll_stack_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.stack_job.as_mut() else {
+            return;
+        };
+        let mut finished: Option<StackJobUpdate> = None;
+        for update in job.handle.drain_updates() {
+            match update {
+                StackJobUpdate::Progress { stage, done, total } => {
+                    job.stage = stage;
+                    job.done = done;
+                    job.total = total;
+                    ctx.request_repaint();
+                }
+                terminal @ (StackJobUpdate::Completed { .. }
+                | StackJobUpdate::Cancelled
+                | StackJobUpdate::Failed(_)) => {
+                    finished = Some(terminal);
+                }
+            }
+        }
+        let Some(terminal) = finished else {
+            return;
+        };
+        self.stack_job = None;
+        match terminal {
+            StackJobUpdate::Completed {
+                mode,
+                output_path,
+                source_paths,
+                group_with_sources,
+                open_in_develop,
+                elapsed,
+            } => {
+                let name = file_label(&output_path).to_string();
+                if group_with_sources {
+                    let mut group_targets = Vec::with_capacity(source_paths.len() + 1);
+                    group_targets.push(output_path.clone());
+                    group_targets.extend(source_paths);
+                    let empty_collapsed = HashSet::new();
+                    let mutations = library_groups::plan_group_selection(
+                        &group_targets,
+                        Some(&output_path),
+                        &empty_collapsed,
+                        self.library.all_groups(),
+                    );
+                    self.apply_group_mutations(mutations);
+                }
+                self.library.refresh_listing();
+                self.footer_message = Some(format!(
+                    "{} saved {} ({:.1}s)",
+                    mode.title(),
+                    name,
+                    elapsed.as_secs_f32()
+                ));
+                if open_in_develop && self.workspace == Workspace::Library {
+                    self.open_file(output_path);
+                }
+                ctx.request_repaint();
+            }
+            StackJobUpdate::Cancelled => {
+                self.footer_message = Some("Stack merge cancelled".to_string());
+                ctx.request_repaint();
+            }
+            StackJobUpdate::Failed(err) => {
+                self.footer_message = Some(format!("Stack merge failed: {err}"));
+                ctx.request_repaint();
+            }
+            StackJobUpdate::Progress { .. } => {}
         }
     }
 
@@ -1892,6 +2153,9 @@ impl LowLabApp {
                     self.apply_batch_reset_edits(paths);
                 }
             }
+            LibraryAction::OpenStackDialog { mode, paths } => {
+                self.open_stack_dialog(mode, paths, ctx);
+            }
             LibraryAction::GroupPaths {
                 paths,
                 primary,
@@ -2025,6 +2289,9 @@ impl LowLabApp {
                 LibraryAction::OpenBatchPresetPicker(paths)
             }
             MultiSelectionAction::RequestResetEdits => LibraryAction::RequestResetEdits(paths),
+            MultiSelectionAction::OpenStackDialog(mode) => {
+                LibraryAction::OpenStackDialog { mode, paths }
+            }
             MultiSelectionAction::GroupSelected => {
                 let collapsed_groups = self
                     .library
@@ -2817,6 +3084,21 @@ impl LowLabApp {
                 self.state.request_preset_thumbs(path, adjustments, jobs);
             } else {
                 self.preset_dialog.open_with(None, None);
+            }
+        }
+        if result.analyze_negative {
+            let info = self
+                .active_sidecar
+                .as_ref()
+                .and_then(|active| match &active.state {
+                    ActiveSidecarState::Ready { sidecar, .. } => sidecar
+                        .active_edit()
+                        .map(|e| (active.path.clone(), e.adjustments.technical.clone())),
+                    _ => None,
+                });
+            if let Some((path, technical)) = info {
+                let mode = self.active_render_mode();
+                self.state.analyze_negative(path, technical, mode);
             }
         }
         if result.tool_changed {
@@ -3794,6 +4076,37 @@ impl LowLabApp {
                         if spot_res.changed {
                             self.dispatch_active_render(RenderMode::Final);
                             self.save_active_sidecar();
+                        }
+                    }
+                    TechnicalTool::NegativeBasePipette => {
+                        let neg_res = wb_overlay::show_with_hint(
+                            ui,
+                            &frame,
+                            "Film Base Pipette · Click clear film border (5×5 linear sample) · Esc or Right-click to exit",
+                        );
+                        if neg_res.exit_requested {
+                            self.tech_ui.active_tool = TechnicalTool::None;
+                        }
+                        if let Some((norm_x, norm_y)) = neg_res.sample_point {
+                            let technical = self
+                                .active_sidecar
+                                .as_ref()
+                                .filter(|active| active.path == current_path)
+                                .and_then(|active| match &active.state {
+                                    ActiveSidecarState::Ready { sidecar, .. } => sidecar
+                                        .active_edit()
+                                        .map(|e| e.adjustments.technical.clone()),
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            let mode = self.active_render_mode();
+                            self.state.sample_negative_base(
+                                current_path.clone(),
+                                norm_x,
+                                norm_y,
+                                technical,
+                                mode,
+                            );
                         }
                     }
                     TechnicalTool::None => {}

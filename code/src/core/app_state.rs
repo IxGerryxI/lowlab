@@ -27,6 +27,23 @@ pub struct WbSample {
     pub sampled_rgb: [f32; 3],
 }
 
+/// Result of a Step 1 Film Negative base pipette sample computed on the worker
+/// thread from the pre-inversion camera-linear buffer.
+#[derive(Debug, Clone)]
+pub struct NegativeBaseSample {
+    pub path: PathBuf,
+    pub film_base_rgb: [f32; 3],
+}
+
+/// Result of a Step 1 Film Negative Auto-Analyze pass computed on the worker.
+#[derive(Debug, Clone)]
+pub struct NegativeAutoAnalysis {
+    pub path: PathBuf,
+    pub film_base_rgb: [f32; 3],
+    pub d_min: f32,
+    pub d_max: f32,
+}
+
 /// One rendered Step 3 Preset gallery thumbnail delivered off the UI thread.
 #[derive(Debug, Clone)]
 pub struct PresetThumbReady {
@@ -138,6 +155,12 @@ pub struct AppState {
     wb_sample_generation: u64,
     /// Latest completed WB pipette sample waiting to be consumed by `ui::app`.
     pending_wb_sample: Option<WbSample>,
+    /// Separate generation counter for Step 1 Film Negative base pipette samples.
+    negative_sample_generation: u64,
+    pending_negative_sample: Option<NegativeBaseSample>,
+    /// Separate generation counter for Step 1 Film Negative Auto-Analyze requests.
+    negative_analyze_generation: u64,
+    pending_negative_analysis: Option<NegativeAutoAnalysis>,
     /// Generation counter for Step 3 Preset preview gallery thumbnails.
     preset_thumb_generation: u64,
     /// Number of preset thumbnails still expected for `preset_thumb_generation`.
@@ -176,6 +199,10 @@ impl AppState {
                 pending_first_frame: false,
                 wb_sample_generation: 0,
                 pending_wb_sample: None,
+                negative_sample_generation: 0,
+                pending_negative_sample: None,
+                negative_analyze_generation: 0,
+                pending_negative_analysis: None,
                 preset_thumb_generation: 0,
                 preset_thumbs_remaining: 0,
                 pending_preset_thumbs: Vec::new(),
@@ -196,6 +223,10 @@ impl AppState {
                 pending_first_frame: false,
                 wb_sample_generation: 0,
                 pending_wb_sample: None,
+                negative_sample_generation: 0,
+                pending_negative_sample: None,
+                negative_analyze_generation: 0,
+                pending_negative_analysis: None,
                 preset_thumb_generation: 0,
                 preset_thumbs_remaining: 0,
                 pending_preset_thumbs: Vec::new(),
@@ -392,6 +423,58 @@ impl AppState {
         self.pending_wb_sample.take()
     }
 
+    /// Requests a pre-inversion 5×5 Film Negative base pipette sample.
+    pub fn sample_negative_base(
+        &mut self,
+        path: PathBuf,
+        norm_x: f32,
+        norm_y: f32,
+        technical: TechnicalState,
+        mode: RenderMode,
+    ) {
+        self.negative_sample_generation = self.negative_sample_generation.wrapping_add(1);
+        let generation = self.negative_sample_generation;
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send_request(WorkerRequest::SampleNegativeBase {
+                generation,
+                path,
+                norm_x,
+                norm_y,
+                technical,
+                mode,
+            });
+        }
+    }
+
+    /// Consumes the latest completed Film Negative base pipette sample, if any.
+    pub fn take_negative_base_sample(&mut self) -> Option<NegativeBaseSample> {
+        self.pending_negative_sample.take()
+    }
+
+    /// Requests an off-UI-thread Auto-Analyze pass for Film Negative inversion.
+    pub fn analyze_negative(
+        &mut self,
+        path: PathBuf,
+        technical: TechnicalState,
+        mode: RenderMode,
+    ) {
+        self.negative_analyze_generation = self.negative_analyze_generation.wrapping_add(1);
+        let generation = self.negative_analyze_generation;
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send_request(WorkerRequest::AnalyzeNegative {
+                generation,
+                path,
+                technical,
+                mode,
+            });
+        }
+    }
+
+    /// Consumes the latest completed Film Negative Auto-Analyze result, if any.
+    pub fn take_negative_analysis(&mut self) -> Option<NegativeAutoAnalysis> {
+        self.pending_negative_analysis.take()
+    }
+
     /// Requests streaming `<=220 px` gallery thumbnails for the Step 3 Presets
     /// dialog from the worker's cached `post_step1` buffer.
     pub fn request_preset_thumbs(
@@ -472,6 +555,30 @@ impl AppState {
                     path,
                     multipliers,
                     sampled_rgb,
+                });
+            }
+            WorkerResponse::NegativeBaseSampled {
+                generation,
+                path,
+                film_base_rgb,
+            } if generation == self.negative_sample_generation => {
+                self.pending_negative_sample = Some(NegativeBaseSample {
+                    path,
+                    film_base_rgb,
+                });
+            }
+            WorkerResponse::NegativeAnalyzed {
+                generation,
+                path,
+                film_base_rgb,
+                d_min,
+                d_max,
+            } if generation == self.negative_analyze_generation => {
+                self.pending_negative_analysis = Some(NegativeAutoAnalysis {
+                    path,
+                    film_base_rgb,
+                    d_min,
+                    d_max,
                 });
             }
             WorkerResponse::PresetThumbReady {
@@ -748,6 +855,10 @@ mod tests {
             pending_first_frame: false,
             wb_sample_generation: 0,
             pending_wb_sample: None,
+            negative_sample_generation: 0,
+            pending_negative_sample: None,
+            negative_analyze_generation: 0,
+            pending_negative_analysis: None,
             preset_thumb_generation: 0,
             preset_thumbs_remaining: 0,
             pending_preset_thumbs: Vec::new(),
@@ -837,6 +948,10 @@ mod tests {
             pending_first_frame: false,
             wb_sample_generation: 0,
             pending_wb_sample: None,
+            negative_sample_generation: 0,
+            pending_negative_sample: None,
+            negative_analyze_generation: 0,
+            pending_negative_analysis: None,
             preset_thumb_generation: 0,
             preset_thumbs_remaining: 0,
             pending_preset_thumbs: Vec::new(),

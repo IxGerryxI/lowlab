@@ -1000,4 +1000,63 @@ mod tests {
         sel.select_all(&files);
         assert_eq!(sel.len(), 6);
     }
+
+    #[test]
+    fn post_stack_grouping_promotes_new_dng_as_cover_and_reuses_existing_group() {
+        let a = PathBuf::from("/shoot/DSC_0001.NEF");
+        let b = PathBuf::from("/shoot/DSC_0002.NEF");
+        let c = PathBuf::from("/shoot/DSC_0003.NEF");
+        let jpg = PathBuf::from("/shoot/DSC_0001.JPG");
+        let hdr = PathBuf::from("/shoot/DSC_0001-HDR.dng");
+        let empty = HashSet::new();
+
+        // 1. Ungrouped sources -> fresh group with stacked DNG as Cover.
+        let muts = plan_group_selection(
+            &[hdr.clone(), a.clone(), b.clone(), c.clone()],
+            Some(&hdr),
+            &empty,
+            &HashMap::new(),
+        );
+        assert_eq!(muts.len(), 4);
+        let new_gid = muts[0].group_id.expect("new group id");
+        assert!(muts.iter().all(|m| m.group_id == Some(new_gid)));
+        assert!(muts.iter().find(|m| m.path == hdr).unwrap().group_cover);
+        assert!(!muts.iter().find(|m| m.path == a).unwrap().group_cover);
+
+        // 2. Already-grouped sources (plus companion JPEG) -> reuses existing
+        //    group_id, promotes new DNG as Cover, demotes old cover, keeps JPEG.
+        let existing_gid = Uuid::new_v4();
+        let mut existing = HashMap::new();
+        existing.insert(
+            a.clone(),
+            GroupMembership {
+                group_id: existing_gid,
+                is_cover: true,
+            },
+        );
+        existing.insert(
+            b.clone(),
+            GroupMembership {
+                group_id: existing_gid,
+                is_cover: false,
+            },
+        );
+        existing.insert(
+            jpg.clone(),
+            GroupMembership {
+                group_id: existing_gid,
+                is_cover: false,
+            },
+        );
+        let muts2 = plan_group_selection(
+            &[hdr.clone(), a.clone(), b.clone()],
+            Some(&hdr),
+            &empty,
+            &existing,
+        );
+        assert!(muts2.iter().all(|m| m.group_id == Some(existing_gid)));
+        assert!(muts2.iter().find(|m| m.path == hdr).unwrap().group_cover);
+        assert!(!muts2.iter().find(|m| m.path == a).unwrap().group_cover);
+        assert!(muts2.iter().all(|m| m.path != jpg)); // companion JPEG stays in group untouched
+    }
 }

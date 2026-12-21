@@ -55,6 +55,7 @@ use crate::pipeline::grade::{apply_channel_mixer, apply_hsl, apply_split_toning}
 use crate::pipeline::image::LinearRgbImage;
 use crate::pipeline::lens::{apply_lens_correction, ResolvedLensProfile};
 use crate::pipeline::mask_eval::apply_masks_stage;
+use crate::pipeline::negative::apply_negative_inversion;
 use crate::pipeline::parallel::for_each_row_band_mut;
 use crate::pipeline::tone::{apply_exposure_compensation, apply_global_tone_fused};
 
@@ -93,18 +94,26 @@ pub fn apply_technical_stage(
         current = Some(cropped);
     }
 
+    if technical.negative.is_active() {
+        let mut working = current.take().unwrap_or_else(|| source.clone());
+        apply_negative_inversion(&mut working, &technical.negative);
+        current = Some(working);
+    }
+
     current
 }
 
-/// Runs Step 2 (Normalization) from a post-Step-1 camera-linear image into a
-/// caller-owned reusable `dst` buffer, returning a working-linear Rec.709/sRGB
-/// image whose buffer can be cached across Step 3/5 and Preset edits.
+/// Runs Step 2 (Normalization) from a post-Step-1 camera-linear (or
+/// negative-inverted positive linear) image into a caller-owned reusable `dst`
+/// buffer, returning a working-linear Rec.709/sRGB image whose buffer can be
+/// cached across Step 3/5 and Preset edits.
 pub fn apply_normalization_into(
     post_step1: &LinearRgbImage,
     dst: &mut Vec<f32>,
     camera_wb: [f32; 3],
     color_matrix: &ColorMatrix,
     normalization: &NormalizationState,
+    negative_inverted: bool,
 ) -> LinearRgbImage {
     dst.clear();
     dst.extend_from_slice(&post_step1.data);
@@ -114,7 +123,13 @@ pub fn apply_normalization_into(
         height: post_step1.height,
         data: std::mem::take(dst),
     };
-    apply_normalization_stage(&mut working, camera_wb, color_matrix, normalization);
+    apply_normalization_stage(
+        &mut working,
+        camera_wb,
+        color_matrix,
+        normalization,
+        negative_inverted,
+    );
     working
 }
 
@@ -235,6 +250,7 @@ pub fn render_post_step1_into(
         camera_wb,
         color_matrix,
         &adjustments.normalization,
+        adjustments.technical.negative.is_active(),
     );
 
     apply_steps_3_4_and_5(&mut working, adjustments);
@@ -332,12 +348,16 @@ pub fn render_full_export_srgb(
     {
         image = cropped;
     }
+    if adjustments.technical.negative.is_active() {
+        apply_negative_inversion(&mut image, &adjustments.technical.negative);
+    }
 
     apply_normalization_stage(
         &mut image,
         camera_wb,
         color_matrix,
         &adjustments.normalization,
+        adjustments.technical.negative.is_active(),
     );
     apply_steps_3_4_and_5(&mut image, adjustments);
 
@@ -365,9 +385,16 @@ pub fn build_preset_thumb_base(
     camera_wb: [f32; 3],
     color_matrix: &ColorMatrix,
     normalization: &NormalizationState,
+    negative_inverted: bool,
 ) -> LinearRgbImage {
     let mut thumb = downscale_linear_to_max_edge(post_step1, PRESET_THUMB_MAX_EDGE);
-    apply_normalization_stage(&mut thumb, camera_wb, color_matrix, normalization);
+    apply_normalization_stage(
+        &mut thumb,
+        camera_wb,
+        color_matrix,
+        normalization,
+        negative_inverted,
+    );
     thumb
 }
 
@@ -411,15 +438,28 @@ pub fn render_preset_thumb_into(
 /// Step 2 pipeline stage: converts camera-linear RGB into white-balanced
 /// working linear Rec.709/sRGB, then applies exposure, dehaze, tone shaping,
 /// and presence adjustments.
+///
+/// When `negative_inverted` is true, Step 1d has already neutralized the film
+/// base / scanning backlight and inverted into positive linear RGB, so the
+/// scanning camera's raw `camera_wb` and Bayer `color_matrix` are bypassed
+/// (neutral `[1.0, 1.0, 1.0]` base WB and `ColorMatrix::IDENTITY`), letting
+/// Step 2's Temperature/Tint, WB Pipette, and Exposure work intuitively on the
+/// positive image.
 pub(crate) fn apply_normalization_stage(
     image: &mut LinearRgbImage,
     camera_wb: [f32; 3],
     color_matrix: &ColorMatrix,
     normalization: &NormalizationState,
+    negative_inverted: bool,
 ) {
+    let effective_camera_wb = if negative_inverted {
+        [1.0, 1.0, 1.0]
+    } else {
+        camera_wb
+    };
     // Camera-linear RGB -> white-balanced camera-linear RGB.
     let wb_multipliers = compute_white_balance_multipliers(
-        camera_wb,
+        effective_camera_wb,
         normalization.wb_custom_mul,
         normalization.wb_temperature,
         normalization.wb_tint,
@@ -428,7 +468,11 @@ pub(crate) fn apply_normalization_stage(
     apply_white_balance(image, wb_multipliers, None);
 
     // White-balanced camera-linear RGB -> working linear Rec.709/sRGB.
-    let effective_matrix = resolve_color_matrix(color_matrix, normalization.color_profile);
+    let effective_matrix = if negative_inverted {
+        ColorMatrix::IDENTITY
+    } else {
+        resolve_color_matrix(color_matrix, normalization.color_profile)
+    };
     apply_color_matrix(image, &effective_matrix);
 
     // Exposure + physical-space atmospheric dehaze in working linear RGB.
@@ -651,6 +695,7 @@ mod tests {
             [1.0, 1.0, 1.0],
             &ColorMatrix::IDENTITY,
             &NormalizationState::default(),
+            false,
         );
         assert_eq!(base.width, PRESET_THUMB_MAX_EDGE);
         assert_eq!(base.height, 180);

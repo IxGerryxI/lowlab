@@ -8,6 +8,7 @@ use eframe::egui;
 
 use crate::core::collections::CollectionRecord;
 use crate::core::sidecar::CullFlag;
+use crate::core::stack_worker::StackMode;
 
 const STAR_ACTIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xB4, 0x00);
 
@@ -36,6 +37,7 @@ pub enum MultiSelectionAction {
     PasteAdjustments { open_picker: bool },
     OpenBatchPresetPicker,
     RequestResetEdits,
+    OpenStackDialog(StackMode),
     GroupSelected,
     UngroupSelected,
     AddToCollection(i64),
@@ -180,6 +182,29 @@ pub fn show(
             .clicked()
         {
             action = Some(MultiSelectionAction::RequestResetEdits);
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+
+    // Computational Image Stacking (HDR / Focus -> Linear DNG)
+    ui.label(egui::RichText::new("Stack").size(14.0).strong());
+    let can_stack = summary.raw_count >= 2;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(can_stack, egui::Button::new("HDR Stack…"))
+            .on_hover_text("Merge selected RAW/DNG exposure brackets into a floating-point Linear DNG")
+            .clicked()
+        {
+            action = Some(MultiSelectionAction::OpenStackDialog(StackMode::Hdr));
+        }
+        if ui
+            .add_enabled(can_stack, egui::Button::new("Focus Stack…"))
+            .on_hover_text("Fuse selected RAW/DNG focus slices into a floating-point Linear DNG")
+            .clicked()
+        {
+            action = Some(MultiSelectionAction::OpenStackDialog(StackMode::Focus));
         }
     });
 

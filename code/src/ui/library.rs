@@ -18,6 +18,7 @@ use crate::core::library_groups::{
 use crate::core::loader::{self, ImageMetadata};
 use crate::core::settings::LibrarySort;
 use crate::core::sidecar::{self, CullFlag, GpsOverride};
+use crate::core::stack_worker::StackMode;
 use crate::core::thumb_worker::{ListingOptions, ThumbResponse, ThumbWorker};
 use crate::ui::icons;
 use crate::ui::library_dialogs::CollapsedTrashGroup;
@@ -277,6 +278,10 @@ pub enum LibraryAction {
     },
     OpenBatchPresetPicker(Vec<PathBuf>),
     RequestResetEdits(Vec<PathBuf>),
+    OpenStackDialog {
+        mode: StackMode,
+        paths: Vec<PathBuf>,
+    },
     GroupPaths {
         paths: Vec<PathBuf>,
         primary: Option<PathBuf>,
@@ -580,6 +585,29 @@ impl LibraryState {
             }
         }
         out
+    }
+
+    /// When `cover_path` currently represents a collapsed `Image Group`
+    /// containing at least 2 RAW/DNG members, returns all of its members so
+    /// the user can launch HDR or Focus stacking directly on an existing group.
+    pub fn collapsed_group_members_for_stack(&self, cover_path: &Path) -> Option<Vec<PathBuf>> {
+        for slot in &self.display_slots {
+            if let DisplaySlot::CollapsedGroup { cover, members, .. } = slot {
+                if cover == cover_path {
+                    let raw_count = members.iter().filter(|p| loader::is_raw_path(p)).count();
+                    if raw_count >= 2 {
+                        return Some(members.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Reloads the active Library folder/source listing from disk while keeping
+    /// the user's current filters and expanded groups intact.
+    pub fn refresh_listing(&mut self) {
+        self.request_listing();
     }
 
     pub fn selection_stats(&mut self) -> SelectionStats {
@@ -2651,6 +2679,38 @@ impl LibraryState {
         {
             *ops.action = Some(LibraryAction::RequestResetEdits(selected_paths.clone()));
             ui.close();
+        }
+
+        // Computational Image Stacking (multi-select RAW/DNG OR single collapsed Image Group).
+        let stack_targets: Option<Vec<PathBuf>> = if selected_paths.len() >= 2 {
+            let raw_count = selected_paths
+                .iter()
+                .filter(|p| loader::is_raw_path(p))
+                .count();
+            (raw_count >= 2).then(|| selected_paths.clone())
+        } else if slot_is_collapsed {
+            self.collapsed_group_members_for_stack(clicked_path)
+        } else {
+            None
+        };
+        if let Some(targets) = stack_targets {
+            ui.separator();
+            ui.menu_button("Stack", |ui| {
+                if ui.button("HDR Stack…").clicked() {
+                    *ops.action = Some(LibraryAction::OpenStackDialog {
+                        mode: StackMode::Hdr,
+                        paths: targets.clone(),
+                    });
+                    ui.close();
+                }
+                if ui.button("Focus Stack…").clicked() {
+                    *ops.action = Some(LibraryAction::OpenStackDialog {
+                        mode: StackMode::Focus,
+                        paths: targets.clone(),
+                    });
+                    ui.close();
+                }
+            });
         }
 
         ui.separator();

@@ -20,7 +20,7 @@ pub fn show(ui: &mut egui::Ui, frame: &ViewportFrame) -> WbOverlayResult {
     show_with_hint(
         ui,
         frame,
-        "WB Pipette · Click neutral area (5×5 linear sample) · Esc or Right-click to exit",
+        "WB Pipette · Click neutral area (5×5 linear sample) · W / Esc or Right-click to exit",
     )
 }
 

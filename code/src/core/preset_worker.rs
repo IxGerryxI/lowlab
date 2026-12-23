@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use crate::core::export_presets::{self, ExportPresetDefinition, ExportPresetValues};
+use crate::core::ir_profiles::{self, IrProfileDefinition, IrProfileSaveInput};
 use crate::core::presets::{self, PresetDefinition};
 use crate::core::sidecar::{ColorGradingState, EffectsState};
 
@@ -30,6 +31,14 @@ enum Request {
         existing: Option<(String, PathBuf)>,
     },
     DeleteExportPreset {
+        id: String,
+        path: PathBuf,
+    },
+    LoadIrProfiles,
+    SaveIrProfile {
+        input: Box<IrProfileSaveInput>,
+    },
+    DeleteIrProfile {
         id: String,
         path: PathBuf,
     },
@@ -56,6 +65,15 @@ pub enum PresetUpdate {
         id: String,
         result: Result<(), String>,
     },
+    IrProfilesLoaded {
+        profiles: Vec<IrProfileDefinition>,
+        warning: Option<String>,
+    },
+    IrProfileSaved(Result<Box<IrProfileDefinition>, String>),
+    IrProfileDeleted {
+        id: String,
+        result: Result<(), String>,
+    },
 }
 
 pub struct PresetWorker {
@@ -73,6 +91,7 @@ impl PresetWorker {
             .spawn(move || worker_loop(request_rx, update_tx))?;
         let _ = request_tx.send(Request::LoadAll);
         let _ = request_tx.send(Request::LoadExportPresets);
+        let _ = request_tx.send(Request::LoadIrProfiles);
         Ok(Self {
             requests: request_tx,
             updates: update_rx,
@@ -109,6 +128,16 @@ impl PresetWorker {
         let _ = self
             .requests
             .send(Request::DeleteExportPreset { id, path });
+    }
+
+    pub fn save_ir_profile(&self, input: IrProfileSaveInput) {
+        let _ = self.requests.send(Request::SaveIrProfile {
+            input: Box::new(input),
+        });
+    }
+
+    pub fn delete_ir_profile(&self, id: String, path: PathBuf) {
+        let _ = self.requests.send(Request::DeleteIrProfile { id, path });
     }
 
     pub fn drain_updates(&self) -> Vec<PresetUpdate> {
@@ -194,6 +223,32 @@ fn worker_loop(requests: mpsc::Receiver<Request>, updates: mpsc::Sender<PresetUp
                 let result =
                     export_presets::delete_user_export_preset(&path).map_err(|e| e.to_string());
                 let _ = updates.send(PresetUpdate::ExportPresetDeleted { id, result });
+            }
+            Request::LoadIrProfiles => {
+                let mut all = ir_profiles::builtin_ir_profiles();
+                let warning = match ir_profiles::user_ir_profiles_dir() {
+                    Ok(dir) => {
+                        let (user, warnings) = ir_profiles::load_user_ir_profiles_from(&dir);
+                        all.extend(user);
+                        (!warnings.is_empty()).then(|| warnings.join("; "))
+                    }
+                    Err(error) => Some(error.to_string()),
+                };
+                let _ = updates.send(PresetUpdate::IrProfilesLoaded {
+                    profiles: all,
+                    warning,
+                });
+            }
+            Request::SaveIrProfile { input } => {
+                let result = ir_profiles::user_ir_profiles_dir()
+                    .and_then(|dir| ir_profiles::save_user_ir_profile_in(&dir, *input))
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let _ = updates.send(PresetUpdate::IrProfileSaved(result));
+            }
+            Request::DeleteIrProfile { id, path } => {
+                let result = ir_profiles::delete_user_ir_profile(&path).map_err(|e| e.to_string());
+                let _ = updates.send(PresetUpdate::IrProfileDeleted { id, result });
             }
         }
     }

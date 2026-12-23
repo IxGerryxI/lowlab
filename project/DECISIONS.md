@@ -729,5 +729,68 @@ Users needed reusable export presets (including built-in `"Web"` and `"Print"` p
 
 Zero new crates, zero UI-thread disk I/O, safe handling of rotated/cropped exports and multi-folder batches, and practical distinction between Web and Print export workflows.
 
+---
+
+## Monochrome mode: Step 2 UI toggle, Step 3 pipeline collapse & unified B&W presets
+
+**Date:** 2026-12-23
+**Status:** Accepted (user-confirmed for Phase 7.1)
+
+### Context
+
+Users need a dedicated one-click way to develop photos in monochrome rather than dragging Saturation to `-100` in Step 3, while preserving color-filter tonal separation, darkroom toning, and clean interaction with B&W presets (including upcoming IR B&W presets).
+
+### Decision
+
+1. **UI placement:** Place a `Color | Monochrome` toggle at the very top of Step 2 (`Exposure & WB`) so photographers choose monochrome before shaping Exposure, Contrast, Highlights, and Shadows.
+2. **Pipeline placement:** Keep Step 2 (`Normalization`) and the worker `post_step2` cache in full linear RGB. Perform the Rec.709 linear luminance collapse inside Step 3 (`apply_color_grading_stage`) **after** Channel Mixer & 8-band HSL and **before** Split Toning & Tone Curves (replacing Vibrance & Saturation when monochrome is active).
+3. **Downstream UI adaptation:** When effective monochrome is active, Step 3 hides/disables Vibrance & Saturation and presents HSL as an 8-band Luminance-only `B&W Mix`; Step 4 (`Masks`) hides/gates local WB (`Temperature`/`Tint`), `Vibrance`, and `Saturation` so dodging & burning stays pure monochrome.
+4. **Unified preset interaction (Option 1):** Add `monochrome: bool` to both `NormalizationState` (Step 2) and `ColorGradingState` (Step 3, used by B&W presets instead of `saturation = -100.0`), composed as `effective_monochrome = normalization.monochrome || preset.color.monochrome`. Step 2 indicates when Monochrome is active via the applied preset.
+
+### Rationale
+
+Keeping full RGB through Step 2, Channel Mixer, and HSL preserves WB tonal shifting, optical color-filter emulation, and 8-band B&W Mix, while running collapse before Split Toning enables sepia/selenium toning. Unifying Step 2 and B&W presets avoids two parallel B&W paths and prevents the neutral Saturation slider from leaking color back into B&W presets.
+
+### Consequences
+
+- Scheduled at the start of Phase 7.1 in `ROADMAP.md` and `TASKS.md` alongside Full-Spectrum / IR built-in presets and the built-in preset audit.
+
+---
+
+## Full-Spectrum & Profile UX Redesign: Decoupled Step 2 IR/Filter Presets, Auto WB & Per-Camera Defaults
+
+**Date:** 2026-12-23
+**Status:** Accepted (user-approved design & plan, implemented)
+
+### Context
+
+Phase 3's initial Step 2 `Full-Spectrum & Profile` section tucked `Color Profile`, `WB Slider Range`, and `R/G/B Channel Multipliers` inside a collapsed drawer below `Temperature`/`Tint` with no tooltips, an abrupt `3.33× / 4×` visual jump when toggling `Standard ↔ Wide`, conflicting WB reset buttons, coarse all-or-nothing Step 2 batch pasting, and no per-camera defaults for dedicated converted bodies. Putting IR white-balance setups inside Step 3 creative presets (`$XDG_CONFIG_HOME/lowlab/presets/`) would also violate Step 3/5 preset isolation.
+
+### Decision
+
+1. **Promoted 1-line `Color Profile` row & redesigned Step 2 drawer (`ui/develop.rs`, `pipeline/color.rs`):**
+   - Place a compact 1-line `Color Profile` selector (`[Camera]` `[Raw Sensor]` + compact `[⋯]` camera-default menu) directly above `White Balance`, with plain-language tooltips and explicit indicators for silent no-ops (active Step 1d `Film Negative` inversion or missing LibRaw `rgb_cam` matrix).
+   - Keep `Standard | Wide` inside `Full-Spectrum & Advanced WB`, auto-enabling `Wide` when switching to `Raw Sensor` (reverting to `Standard` on `Camera` when lossless) and rescaling `wb_temperature`/`wb_tint` proportionally on every toggle so the preview never jumps.
+   - Auto-expand `Full-Spectrum & Advanced WB` on `Raw Sensor` (keeping it collapsed for ordinary visible-light `Camera` shots and excluding normal visible-light pipette clicks from the `•` active dot).
+   - Unify WB resets into `Reset WB`, align the 3 `Red/Green/Blue Gain` sliders to `WB_MUL_MIN..=WB_MUL_MAX` (`0.01..=64.0`) with a 1-line `Effective: R · G · B` readout, and add the `W` pipette shortcut, IR-specific viewport hint, and clipped/near-black sample warnings.
+2. **Off-thread `Auto` WB & Extreme IR Cast Auto-Switch (`pipeline/color.rs`, `core/worker.rs`, `ui/app.rs`):**
+   - Add `WorkerRequest::AutoWhiteBalance` running a strided 20%-trimmed midtone camera-linear neutralizer on `post_step1`.
+   - When either WB Pipette or `Auto` WB samples an extreme IR/UV cast (`max / min > 4.0`) while `Color Profile` is `Camera` (and the body has a real camera matrix), automatically switch to `Raw Sensor` + `Wide` and offer a one-click **`[Undo]`** button in the footer.
+   - Keep `normalize_white_balance_multipliers` highlight-safe and leave `exposure_ev` untouched.
+3. **Decoupled Step 2 IR / Filter Presets (`core/ir_profiles.rs`, `core/preset_worker.rs`):**
+   - Keep Step 3/5 creative presets strictly Color Grading + Effects (`$XDG_CONFIG_HOME/lowlab/presets/`).
+   - Add decoupled Step 2 IR / Filter Presets (`$XDG_CONFIG_HOME/lowlab/ir_profiles/` via the existing `PresetWorker` thread): camera-agnostic built-ins (`Visible (Standard)`, `IR False Color (R↔B)`, `IR Direct / Chrome` using `Auto WB`) plus user-saved TOML filter presets (`Name` + optional `"Use Auto WB instead of fixed channel gains"`).
+   - Apply one-shot into Step 2 `NormalizationState` + Step 3 `ChannelMixerState` with zero `.lowlab` sidecar schema version bump.
+4. **Per-Camera Defaults (`settings.sqlite3` v9) & Split Step 2 `Paste Adjustments` (`core/settings.rs`, `core/sidecar.rs`, `core/export.rs`, `ui/settings.rs`, `ui/library_dialogs.rs`):**
+   - Add `camera_defaults (make, model, color_profile, wb_range)` in `settings.sqlite3` v9, settable from Step 2 `[⋯]` and manageable in `Settings`.
+   - Dynamically inherit camera defaults for unedited/culled-only RAWs in both **Develop and Export** without writing sidecars from viewing; materialize `(color_profile, wb_range)` into `.lowlab` on edit; persist explicit `Camera` (hot-mirror) overrides via optional `color_profile_explicit: bool` (omitted from TOML when `false`); reset to camera default on Develop Reset.
+   - Split Step 2 in `AdjustmentPasteMask` / Library `Paste Adjustments` into `White Balance & Color Profile` and `Exposure, Tone & Presence` (both checked by default).
+
+### Rationale
+
+Separating optical/sensor calibration (Step 2 IR / Filter Presets + per-camera defaults) from creative looks (Step 3/5 Presets) lets full-spectrum photographers combine any filter setup with any creative grade, eliminates repetitive per-photo setup on converted bodies, and keeps `.lowlab` sidecar schema v1 backward-compatible.
+
+
+
 
 

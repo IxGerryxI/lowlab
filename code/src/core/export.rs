@@ -24,6 +24,7 @@ use crate::core::export_metadata;
 use crate::core::import::is_safe_subfolder;
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader;
+use crate::core::settings::{find_camera_default, CameraDefaultRecord};
 use crate::core::sidecar::{self, AdjustmentState, GpsOverride};
 use crate::pipeline;
 
@@ -216,6 +217,9 @@ pub struct ExportContext {
     /// In-memory sidecar GPS overrides overriding disk (covers recent GPS
     /// Space edits while `SidecarWorker`'s debounce is pending).
     pub in_memory_gps: HashMap<PathBuf, Option<GpsOverride>>,
+    /// Configured per-camera defaults (`ColorProfile` + `WbRange`) applied to
+    /// unedited RAWs so Export matches Develop identically.
+    pub camera_defaults: Vec<CameraDefaultRecord>,
 }
 
 /// Live updates from the export thread.
@@ -462,6 +466,7 @@ fn execute_export(
             context.lensfun_extra_dir.as_deref(),
             &context.in_memory_adjustments,
             &context.in_memory_gps,
+            &context.camera_defaults,
         ) {
             Ok(SingleExportOutcome::Exported) => {
                 exported += 1;
@@ -507,6 +512,7 @@ fn execute_export(
     finish(exported, skipped, failed, finished_destination);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_single_job(
     job: &ExportJob,
     destination_folder: &Path,
@@ -515,6 +521,7 @@ fn export_single_job(
     lensfun_extra_dir: Option<&Path>,
     in_memory_adjustments: &HashMap<PathBuf, AdjustmentState>,
     in_memory_gps: &HashMap<PathBuf, Option<GpsOverride>>,
+    camera_defaults: &[CameraDefaultRecord],
 ) -> Result<SingleExportOutcome, String> {
     let base_target = destination_folder.join(format!("{}.jpg", job.target_stem));
 
@@ -535,8 +542,15 @@ fn export_single_job(
 
     let max_long_edge = settings.clamped_max_long_edge();
     let (rgb8, size, raw_metadata) = if loader::is_raw_path(&job.source) {
-        let adjustments = resolve_adjustments(&job.source, in_memory_adjustments)?;
+        let (mut adjustments, has_edits) = resolve_adjustments(&job.source, in_memory_adjustments)?;
         let loaded = loader::load_full_raw(&job.source).map_err(|error| error.to_string())?;
+        apply_export_camera_default(
+            &mut adjustments,
+            has_edits,
+            &loaded.metadata.image.make,
+            &loaded.metadata.image.model,
+            camera_defaults,
+        );
         let lens_profile = if adjustments.technical.lens.is_active() {
             let db = lens_db.get_or_insert_with(|| {
                 Arc::new(LensDatabase::load_with_extra_dir(lensfun_extra_dir))
@@ -555,6 +569,7 @@ fn export_single_job(
             lens_profile.as_ref(),
             &adjustments,
             max_long_edge,
+            (!loaded.metadata.is_hdr_float).then_some(loaded.metadata.sensor_clip),
         );
         (rgb8, size, Some(loaded.metadata))
     } else {
@@ -651,16 +666,34 @@ fn resolve_gps_override(
 fn resolve_adjustments(
     source: &Path,
     in_memory_adjustments: &HashMap<PathBuf, AdjustmentState>,
-) -> Result<AdjustmentState, String> {
+) -> Result<(AdjustmentState, bool), String> {
     if let Some(adjustments) = in_memory_adjustments.get(source) {
-        return Ok(adjustments.clone());
+        return Ok((adjustments.clone(), true));
     }
     let (sidecar, _exists) = sidecar::read_for_image(source)
         .map_err(|error| format!("failed to read sidecar: {error}"))?;
-    Ok(sidecar
+    let has_edits = sidecar.has_edits();
+    let adjustments = sidecar
         .active_edit()
         .map(|edit| edit.adjustments.clone())
-        .unwrap_or_default())
+        .unwrap_or_default();
+    Ok((adjustments, has_edits))
+}
+
+fn apply_export_camera_default(
+    adjustments: &mut AdjustmentState,
+    has_edits: bool,
+    make: &str,
+    model: &str,
+    camera_defaults: &[CameraDefaultRecord],
+) {
+    if has_edits || adjustments.normalization.color_profile_explicit {
+        return;
+    }
+    if let Some(cam_default) = find_camera_default(camera_defaults, make, model) {
+        adjustments.normalization.color_profile = cam_default.color_profile;
+        adjustments.normalization.wb_range = cam_default.wb_range;
+    }
 }
 
 fn write_jpeg_temp_file(
@@ -1472,5 +1505,37 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn export_camera_default_applies_only_to_unedited_raws_without_explicit_override() {
+        use crate::core::sidecar::{ColorProfile, WbRange};
+
+        let defaults = vec![CameraDefaultRecord {
+            make: "SONY".to_string(),
+            model: "ILCE-6000".to_string(),
+            color_profile: ColorProfile::RawSensorIdentity,
+            wb_range: WbRange::Wide,
+        }];
+
+        // Unedited RAW inherits camera default.
+        let mut unedited = AdjustmentState::default();
+        apply_export_camera_default(&mut unedited, false, "SONY", "ILCE-6000", &defaults);
+        assert_eq!(unedited.normalization.color_profile, ColorProfile::RawSensorIdentity);
+        assert_eq!(unedited.normalization.wb_range, WbRange::Wide);
+
+        // Edited RAW keeps its sidecar profile verbatim.
+        let mut edited = AdjustmentState::default();
+        edited.normalization.exposure_ev = 0.5;
+        apply_export_camera_default(&mut edited, true, "SONY", "ILCE-6000", &defaults);
+        assert_eq!(edited.normalization.color_profile, ColorProfile::CameraDefault);
+        assert_eq!(edited.normalization.wb_range, WbRange::Standard);
+
+        // Explicit Camera override (hot-mirror filter) is preserved even if has_edits == false.
+        let mut hot_mirror = AdjustmentState::default();
+        hot_mirror.normalization.color_profile_explicit = true;
+        apply_export_camera_default(&mut hot_mirror, false, "SONY", "ILCE-6000", &defaults);
+        assert_eq!(hot_mirror.normalization.color_profile, ColorProfile::CameraDefault);
+        assert_eq!(hot_mirror.normalization.wb_range, WbRange::Standard);
     }
 }

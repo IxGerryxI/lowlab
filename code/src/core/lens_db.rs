@@ -949,6 +949,8 @@ mod tests {
             focal_len: focal,
             focal_len_35mm_equiv: None,
             focus_distance: None,
+            is_hdr_float: false,
+            sensor_clip: [1.0, 1.0, 1.0],
             gps: None,
         }
     }

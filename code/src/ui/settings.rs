@@ -9,6 +9,7 @@ use eframe::egui;
 
 use crate::core::lens_db::LensDatabase;
 use crate::core::library_index::IndexStats;
+use crate::core::settings::CameraDefaultRecord;
 
 /// Transient UI editing state for the Settings window.
 #[derive(Default)]
@@ -25,6 +26,8 @@ pub struct SettingsDialogResult {
     pub lensfun_dir_changed: Option<Option<PathBuf>>,
     /// `true` when the user clicked "Rebuild Index".
     pub rebuild_index: bool,
+    /// `(make, model)` when the user removed a configured per-camera default.
+    pub remove_camera_default: Option<(String, String)>,
 }
 
 pub fn show(
@@ -34,6 +37,7 @@ pub fn show(
     current_lensfun_dir: Option<&Path>,
     lens_db: Option<&LensDatabase>,
     index_stats: Option<&IndexStats>,
+    camera_defaults: &[CameraDefaultRecord],
 ) -> SettingsDialogResult {
     let mut result = SettingsDialogResult::default();
     let current_owned = current_lensfun_dir.map(Path::to_path_buf);
@@ -57,6 +61,9 @@ pub fn show(
         .movable(false)
         .collapsible(false)
         .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Lens Corrections (Lensfun XML)").size(16.0).strong());
             ui.add_space(4.0);
@@ -222,6 +229,64 @@ pub fn show(
             {
                 result.rebuild_index = true;
             }
+
+            ui.add_space(18.0);
+            ui.separator();
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new("Camera Defaults (Color Profile & WB)")
+                    .size(16.0)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Per-camera Step 2 defaults applied automatically to unedited RAWs in Develop and Export. Ideal for dedicated full-spectrum / infrared converted camera bodies.",
+                )
+                .size(12.5)
+                .weak(),
+            );
+            ui.add_space(8.0);
+            if camera_defaults.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "No per-camera defaults configured. Set one from Develop → Step 2 → Color Profile.",
+                    )
+                    .size(13.0)
+                    .weak(),
+                );
+            } else {
+                for record in camera_defaults {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(record.display_name()).size(13.5).strong());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "· {} · {} WB",
+                                record.color_profile.label(),
+                                record.wb_range.label()
+                            ))
+                            .size(12.5)
+                            .weak(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(10.0, 3.0);
+                            if ui
+                                .button("Remove")
+                                .on_hover_text(
+                                    "Clear default for this camera (previously edited photos keep their saved sidecar profile)",
+                                )
+                                .clicked()
+                            {
+                                result.remove_camera_default =
+                                    Some((record.make.clone(), record.model.clone()));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+            ui.add_space(8.0);
+                });
         });
 
     if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {

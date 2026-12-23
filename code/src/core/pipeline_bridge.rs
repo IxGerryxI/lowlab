@@ -13,6 +13,7 @@ pub fn render_cull_preview(loaded: &LoadedRaw) -> (Vec<u8>, [usize; 2]) {
         loaded.metadata.camera_wb,
         &loaded.metadata.camera_to_srgb,
         &AdjustmentState::default(),
+        (!loaded.metadata.is_hdr_float).then_some(loaded.metadata.sensor_clip),
     );
     (rgb8, [loaded.image.width, loaded.image.height])
 }

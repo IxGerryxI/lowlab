@@ -12,6 +12,7 @@ pub mod gps;
 pub mod import;
 pub mod import_history;
 pub mod index_worker;
+pub mod ir_profiles;
 pub mod lens_db;
 pub mod library_groups;
 pub mod library_index;
@@ -30,4 +31,4 @@ pub mod trash;
 mod worker;
 
 pub use app_state::{AppState, LoadStatus, PollOutcome};
-pub use worker::{PresetThumbJob, RenderMode};
+pub use worker::{PresetThumbJob, RenderMode, WbSampleSource};

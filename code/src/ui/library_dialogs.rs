@@ -131,7 +131,12 @@ fn show_paste_dialog(
             ui.checkbox(&mut mask.spots, "Dust / Blemish Spots");
         });
         ui.add_space(4.0);
-        ui.checkbox(&mut mask.normalization, "Step 2 · Exposure & White Balance");
+        ui.label(egui::RichText::new("Step 2 · Exposure & White Balance").strong());
+        ui.indent("paste-step-2", |ui| {
+            ui.checkbox(&mut mask.wb_and_profile, "White Balance & Color Profile");
+            ui.checkbox(&mut mask.exposure_and_tone, "Exposure, Tone & Presence");
+        });
+        ui.add_space(4.0);
         ui.checkbox(&mut mask.color_and_preset, "Step 3 · Color Grading & Preset");
         ui.checkbox(&mut mask.masks, "Step 4 · Local Masks");
         ui.checkbox(&mut mask.effects, "Step 5 · Output Effects");

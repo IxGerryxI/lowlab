@@ -6,10 +6,14 @@
 //! changes. Never touches image buffers or performs image processing.
 
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 
 use eframe::egui;
 use uuid::Uuid;
 
+use crate::core::ir_profiles::{
+    IrChannelSwap, IrProfileDefinition, IrProfileSaveInput, IrWbMode,
+};
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader::RawMetadata;
 use crate::core::sidecar::{
@@ -111,10 +115,40 @@ impl Default for TechnicalUiState {
     }
 }
 
-/// Ephemeral UI-only state for Step 2 (WB Pipette & Full-Spectrum panel).
+/// Ephemeral UI-only state for Step 2 (WB Pipette, Full-Spectrum drawer & IR preset save modal).
 #[derive(Clone, Debug, Default)]
 pub struct ExposureWbUiState {
     pub wb_pipette_active: bool,
+    /// Last seen `ColorProfile` for the active photo so switching into
+    /// `RawSensorIdentity` (or opening a photo inheriting a `Raw Sensor`
+    /// camera default) auto-expands `Full-Spectrum & Advanced WB` once without
+    /// fighting manual collapse.
+    pub last_seen_profile: Option<ColorProfile>,
+    /// One-shot open override passed to `egui::CollapsingHeader::open(...)`
+    /// and consumed on the next render frame.
+    pub pending_full_spectrum_open: Option<bool>,
+    pub save_ir_profile_open: bool,
+    pub save_ir_profile_name: String,
+    pub save_ir_profile_use_auto_wb: bool,
+    pub save_ir_profile_error: Option<String>,
+}
+
+impl ExposureWbUiState {
+    pub fn request_full_spectrum_open(&mut self, open: bool) {
+        self.pending_full_spectrum_open = Some(open);
+    }
+
+    pub fn reset_for_new_photo(&mut self) {
+        self.wb_pipette_active = false;
+        self.last_seen_profile = None;
+        self.pending_full_spectrum_open = Some(false);
+        self.save_ir_profile_open = false;
+        self.save_ir_profile_error = None;
+    }
+
+    pub fn is_modal_open(&self) -> bool {
+        self.save_ir_profile_open
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -216,6 +250,9 @@ pub struct TechnicalContext<'a> {
     pub raw_metadata: Option<&'a RawMetadata>,
     pub applied_lens_label: Option<&'a str>,
     pub pre_crop_size: Option<[usize; 2]>,
+    pub camera_default: Option<(ColorProfile, WbRange)>,
+    pub ir_profiles: &'a [IrProfileDefinition],
+    pub auto_wb_in_flight: bool,
 }
 
 #[derive(Default)]
@@ -231,6 +268,19 @@ pub struct DevelopUiResult {
     /// Request an off-UI-thread Film Negative Auto-Analyze pass (on first enable
     /// or clicking "Auto").
     pub analyze_negative: bool,
+    /// Request an off-UI-thread Step 2 Auto WB pass (from the `Auto` button or
+    /// applying an IR Filter Preset with `IrWbMode::Auto`).
+    pub auto_wb: bool,
+    /// User manually changed Step 2 Color Profile (clears any footer auto-switch Undo).
+    pub profile_manually_changed: bool,
+    /// User clicked "Set as default for [Camera]" in Step 2.
+    pub set_camera_default: Option<(ColorProfile, WbRange)>,
+    /// User clicked "Clear default for [Camera]" in Step 2.
+    pub clear_camera_default: bool,
+    /// User confirmed saving a custom Step 2 IR / Filter Preset.
+    pub save_ir_profile: Option<IrProfileSaveInput>,
+    /// User deleted a custom Step 2 IR / Filter Preset.
+    pub delete_ir_profile: Option<(String, PathBuf)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,20 +366,30 @@ pub fn show(
                 .size(SECTION_HEADER_SIZE)
                 .strong(),
         );
-        if has_user_edits_for_step(active_step, adjustments) {
+        if has_user_edits_for_step(active_step, adjustments, tech_ctx.camera_default) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+                let tooltip = if active_step == DevelopStep::ExposureWb
+                    && tech_ctx.camera_default.is_some()
+                {
+                    "Reset this step's adjustments back to the camera default"
+                } else {
+                    "Reset this step's user adjustments to neutral"
+                };
                 if ui
                     .add(egui::Button::new(
                         egui::RichText::new("Reset step").size(12.0),
                     ))
-                    .on_hover_text("Reset this step's user adjustments to neutral")
+                    .on_hover_text(tooltip)
                     .clicked()
                 {
-                    reset_step(active_step, adjustments);
+                    reset_step(active_step, adjustments, tech_ctx.camera_default);
                     tech_ui.selected_spot = None;
                     if active_step == DevelopStep::Masks {
                         masks_ui.reset_selection();
+                    }
+                    if active_step == DevelopStep::ExposureWb {
+                        result.profile_manually_changed = true;
                     }
                     result.changed = true;
                     result.needs_render = true;
@@ -355,14 +415,21 @@ pub fn show(
             result.analyze_negative |= step_res.analyze_negative;
         }
         DevelopStep::ExposureWb => {
-            let camera_wb = tech_ctx
-                .raw_metadata
-                .map(|m| m.camera_wb)
-                .unwrap_or([1.0, 1.0, 1.0]);
-            let changed =
-                show_normalization_step(ui, &mut adjustments.normalization, camera_wb, wb_ui);
-            result.changed |= changed;
-            result.needs_render |= changed;
+            let step_res = show_normalization_step(ui, adjustments, wb_ui, tech_ctx);
+            result.changed |= step_res.changed;
+            result.needs_render |= step_res.needs_render;
+            result.auto_wb |= step_res.auto_wb;
+            result.profile_manually_changed |= step_res.profile_manually_changed;
+            if step_res.set_camera_default.is_some() {
+                result.set_camera_default = step_res.set_camera_default;
+            }
+            result.clear_camera_default |= step_res.clear_camera_default;
+            if step_res.save_ir_profile.is_some() {
+                result.save_ir_profile = step_res.save_ir_profile;
+            }
+            if step_res.delete_ir_profile.is_some() {
+                result.delete_ir_profile = step_res.delete_ir_profile;
+            }
         }
         DevelopStep::ColorGrading => {
             let color_res = show_color_grading_step(
@@ -387,21 +454,32 @@ pub fn show(
         }
     }
 
-    if !adjustments.is_neutral() {
+    if !adjustments.is_neutral_for_camera_default(tech_ctx.camera_default) {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+                let tooltip = if tech_ctx.camera_default.is_some() {
+                    "Reset all steps back to the camera default"
+                } else {
+                    "Reset all steps to neutral"
+                };
                 if ui
                     .button(egui::RichText::new("Reset all").size(12.0))
-                    .on_hover_text("Reset all steps to neutral")
+                    .on_hover_text(tooltip)
                     .clicked()
                 {
-                    *adjustments = AdjustmentState::default();
+                    *adjustments = AdjustmentState {
+                        normalization: NormalizationState::from_camera_default_opt(
+                            tech_ctx.camera_default,
+                        ),
+                        ..AdjustmentState::default()
+                    };
                     tech_ui.selected_spot = None;
                     masks_ui.reset_selection();
+                    result.profile_manually_changed = true;
                     result.changed = true;
                     result.needs_render = true;
                 }
@@ -652,20 +730,33 @@ fn highlight_action_button(
     response.clicked()
 }
 
-fn has_user_edits_for_step(step: DevelopStep, adjustments: &AdjustmentState) -> bool {
+fn has_user_edits_for_step(
+    step: DevelopStep,
+    adjustments: &AdjustmentState,
+    camera_default: Option<(ColorProfile, WbRange)>,
+) -> bool {
     match step {
         DevelopStep::Technical => !adjustments.technical.is_neutral(),
-        DevelopStep::ExposureWb => !adjustments.normalization.is_neutral(),
+        DevelopStep::ExposureWb => {
+            adjustments.normalization
+                != NormalizationState::from_camera_default_opt(camera_default)
+        }
         DevelopStep::ColorGrading => !adjustments.color.is_neutral(),
         DevelopStep::Masks => !adjustments.masks.is_neutral(),
         DevelopStep::Effects => !adjustments.effects.is_neutral(),
     }
 }
 
-fn reset_step(step: DevelopStep, adjustments: &mut AdjustmentState) {
+fn reset_step(
+    step: DevelopStep,
+    adjustments: &mut AdjustmentState,
+    camera_default: Option<(ColorProfile, WbRange)>,
+) {
     match step {
         DevelopStep::Technical => adjustments.technical = TechnicalState::default(),
-        DevelopStep::ExposureWb => adjustments.normalization = NormalizationState::default(),
+        DevelopStep::ExposureWb => {
+            adjustments.normalization = NormalizationState::from_camera_default_opt(camera_default);
+        }
         DevelopStep::ColorGrading => adjustments.color = ColorGradingState::default(),
         DevelopStep::Masks => adjustments.masks = MasksState::default(),
         DevelopStep::Effects => adjustments.effects = EffectsState::default(),
@@ -1643,12 +1734,194 @@ fn straighten_slider(ui: &mut egui::Ui, value: &mut f32) -> (bool, bool) {
 
 fn show_normalization_step(
     ui: &mut egui::Ui,
-    normalization: &mut NormalizationState,
-    camera_wb: [f32; 3],
+    adjustments: &mut AdjustmentState,
     wb_ui: &mut ExposureWbUiState,
-) -> bool {
-    let mut changed = false;
+    tech_ctx: &TechnicalContext<'_>,
+) -> DevelopUiResult {
+    let mut res = DevelopUiResult::default();
+    let camera_wb = tech_ctx
+        .raw_metadata
+        .map(|m| m.camera_wb)
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let has_camera_matrix = tech_ctx
+        .raw_metadata
+        .map(|m| m.camera_to_srgb != pipeline::ColorMatrix::IDENTITY)
+        .unwrap_or(true);
+    let negative_inverted = adjustments.technical.negative.is_active();
+    let camera_model_label = tech_ctx.raw_metadata.and_then(|m| {
+        let model = m.image.model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        let make = m.image.make.trim();
+        if make.is_empty()
+            || model
+                .to_ascii_lowercase()
+                .starts_with(&make.to_ascii_lowercase())
+        {
+            Some(model.to_string())
+        } else {
+            Some(format!("{make} {model}"))
+        }
+    });
 
+    // Auto-expand Full-Spectrum & Advanced WB once when entering Raw Sensor
+    // (including opening a photo inheriting a Raw Sensor camera default), while
+    // respecting manual collapse afterwards.
+    let current_profile = adjustments.normalization.color_profile;
+    if wb_ui.last_seen_profile != Some(current_profile) {
+        if current_profile == ColorProfile::RawSensorIdentity {
+            wb_ui.request_full_spectrum_open(true);
+        }
+        wb_ui.last_seen_profile = Some(current_profile);
+    }
+
+    // 1. Promoted 1-line Color Profile selector above White Balance.
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Color Profile")
+                .size(GROUP_HEADER_SIZE)
+                .weak()
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            // Compact SVG camera-default menu button (`⋮`).
+            let has_model = camera_model_label.is_some();
+            let current_pair = (
+                adjustments.normalization.color_profile,
+                adjustments.normalization.wb_range,
+            );
+            let matches_default = tech_ctx.camera_default == Some(current_pair);
+            let menu_tooltip = match (&camera_model_label, tech_ctx.camera_default) {
+                (Some(name), Some((p, r))) => format!(
+                    "Camera default for {name}: {} · {} WB (click to change or clear)",
+                    p.short_label(),
+                    r.label()
+                ),
+                (Some(name), None) => format!("Save current Color Profile as default for {name}"),
+                (None, _) => "Camera model unavailable in EXIF".to_string(),
+            };
+            icons::more_menu_button(ui, has_model, matches_default, &menu_tooltip, |menu_ui| {
+                menu_ui.set_min_width(210.0);
+                if let Some(name) = camera_model_label.as_deref() {
+                    let set_label = format!(
+                        "Set {} ({} WB) as default for {name}",
+                        current_pair.0.short_label(),
+                        current_pair.1.label()
+                    );
+                    if menu_ui.button(set_label).clicked() {
+                        res.set_camera_default = Some(current_pair);
+                        menu_ui.close();
+                    }
+                    if let Some((def_p, def_r)) = tech_ctx.camera_default {
+                        let clear_label = format!(
+                            "Clear default for {name} ({} · {})",
+                            def_p.short_label(),
+                            def_r.label()
+                        );
+                        if menu_ui.button(clear_label).clicked() {
+                            res.clear_camera_default = true;
+                            menu_ui.close();
+                        }
+                    }
+                }
+            });
+
+            for profile in [ColorProfile::RawSensorIdentity, ColorProfile::CameraDefault] {
+                let tooltip = match profile {
+                    ColorProfile::CameraDefault if !has_camera_matrix => {
+                        "Standard visible-light color matrix from camera metadata. Note: LibRaw has no color matrix for this camera, so Camera already uses identity."
+                    }
+                    ColorProfile::CameraDefault => {
+                        "Standard visible-light color matrix from camera metadata (for unmodified cameras or full-spectrum bodies with a UV/IR-cut hot-mirror filter)."
+                    }
+                    ColorProfile::RawSensorIdentity => {
+                        "Bypasses the standard IR-cut color matrix so infrared, UV, and full-spectrum channels keep full separation without clipping. Automatically enables Wide WB range."
+                    }
+                };
+                let selected = adjustments.normalization.color_profile == profile;
+                let clicked = aspect_ratio_chip_with_tooltip(
+                    ui,
+                    profile.short_label(),
+                    selected,
+                    !negative_inverted,
+                    tooltip,
+                );
+                if clicked && !selected {
+                    let norm = &mut adjustments.normalization;
+                    norm.color_profile = profile;
+                    match profile {
+                        ColorProfile::RawSensorIdentity => {
+                            norm.color_profile_explicit = false;
+                            if norm.wb_range != WbRange::Wide {
+                                let (next_t, next_ti) = pipeline::rescale_wb_sliders_for_range(
+                                    norm.wb_temperature,
+                                    norm.wb_tint,
+                                    norm.wb_range,
+                                    WbRange::Wide,
+                                );
+                                norm.wb_temperature = next_t;
+                                norm.wb_tint = next_ti;
+                                norm.wb_range = WbRange::Wide;
+                            }
+                            wb_ui.request_full_spectrum_open(true);
+                            wb_ui.last_seen_profile = Some(ColorProfile::RawSensorIdentity);
+                        }
+                        ColorProfile::CameraDefault => {
+                            // Persist explicit Camera choice when overriding a RawSensor camera default.
+                            norm.color_profile_explicit = matches!(
+                                tech_ctx.camera_default,
+                                Some((ColorProfile::RawSensorIdentity, _))
+                            );
+                            if norm.wb_range == WbRange::Wide
+                                && pipeline::wb_sliders_fit_standard(
+                                    norm.wb_temperature,
+                                    norm.wb_tint,
+                                )
+                            {
+                                let (next_t, next_ti) = pipeline::rescale_wb_sliders_for_range(
+                                    norm.wb_temperature,
+                                    norm.wb_tint,
+                                    WbRange::Wide,
+                                    WbRange::Standard,
+                                );
+                                norm.wb_temperature = next_t;
+                                norm.wb_tint = next_ti;
+                                norm.wb_range = WbRange::Standard;
+                            }
+                            wb_ui.last_seen_profile = Some(ColorProfile::CameraDefault);
+                        }
+                    }
+                    res.profile_manually_changed = true;
+                    res.changed = true;
+                    res.needs_render = true;
+                }
+            }
+        });
+    });
+
+    if negative_inverted {
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("Film Negative inversion active — sensor matrix bypassed.")
+                .size(11.5)
+                .weak(),
+        );
+    } else if !has_camera_matrix {
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("Camera matrix unavailable in LibRaw (identity fallback).")
+                .size(11.5)
+                .weak(),
+        );
+    }
+
+    ui.add_space(8.0);
+
+    // 2. White Balance section (Reset WB, Auto, Pipette (W), Temp & Tint).
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("White Balance")
@@ -1657,10 +1930,11 @@ fn show_normalization_step(
                 .strong(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let pipette_tooltip = if wb_ui.wb_pipette_active {
-                "Exit White Balance Pipette (Esc)"
+                "Exit White Balance Pipette (W / Esc)"
             } else {
-                "Pick White Balance from a neutral area in the image"
+                "Pick White Balance from a neutral area in the image (W)"
             };
             if icons::icon_toggle_button(
                 ui,
@@ -1674,18 +1948,40 @@ fn show_normalization_step(
                 wb_ui.wb_pipette_active = !wb_ui.wb_pipette_active;
             }
 
-            if normalization.wb_custom_mul.is_some() {
-                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-                if ui
-                    .button(egui::RichText::new("Custom ×").size(11.0))
-                    .on_hover_text("Reset custom WB multipliers back to As Shot")
+            ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+            let auto_label = if tech_ctx.auto_wb_in_flight {
+                "Auto…"
+            } else {
+                "Auto"
+            };
+            if ui
+                .add_enabled(
+                    !tech_ctx.auto_wb_in_flight,
+                    egui::Button::new(egui::RichText::new(auto_label).size(11.0)),
+                )
+                .on_hover_text(
+                    "Automatically neutralize color cast in camera-linear RGB (works for both visible light and full-spectrum/IR)",
+                )
+                .clicked()
+            {
+                res.auto_wb = true;
+            }
+
+            let wb_modified = adjustments.normalization.wb_custom_mul.is_some()
+                || adjustments.normalization.wb_temperature != 0.0
+                || adjustments.normalization.wb_tint != 0.0;
+            if wb_modified
+                && ui
+                    .button(egui::RichText::new("Reset WB").size(11.0))
+                    .on_hover_text(
+                        "Reset white balance multipliers, Temperature, and Tint back to As Shot",
+                    )
                     .clicked()
-                {
-                    normalization.wb_custom_mul = None;
-                    normalization.wb_temperature = 0.0;
-                    normalization.wb_tint = 0.0;
-                    changed = true;
-                }
+            {
+                adjustments.normalization.wb_custom_mul = None;
+                adjustments.normalization.wb_temperature = 0.0;
+                adjustments.normalization.wb_tint = 0.0;
+                changed = true;
             }
         });
     });
@@ -1694,7 +1990,7 @@ fn show_normalization_step(
         changed |= gradient_slider(
             ui,
             "Temperature",
-            &mut normalization.wb_temperature,
+            &mut adjustments.normalization.wb_temperature,
             SLIDER_MIN..=SLIDER_MAX,
             1.0,
             SliderFormat::Integer,
@@ -1707,7 +2003,7 @@ fn show_normalization_step(
         changed |= gradient_slider(
             ui,
             "Tint",
-            &mut normalization.wb_tint,
+            &mut adjustments.normalization.wb_tint,
             SLIDER_MIN..=SLIDER_MAX,
             1.0,
             SliderFormat::Integer,
@@ -1718,91 +2014,307 @@ fn show_normalization_step(
             ],
         );
 
-        // Collapsible Full-Spectrum & Color Profile controls (cleanly tucked away
-        // for standard photography, highlighted when active).
-        let fs_active = normalization.color_profile != ColorProfile::CameraDefault
-            || normalization.wb_range != WbRange::Standard
-            || normalization.wb_custom_mul.is_some();
+        // 3. Collapsible Full-Spectrum & Advanced WB drawer.
+        // Active dot reflects actual Full-Spectrum/Wide configuration (not an
+        // ordinary visible-light WB pipette click).
+        let fs_active = adjustments.normalization.color_profile != ColorProfile::CameraDefault
+            || adjustments.normalization.wb_range != WbRange::Standard;
         let fs_header = if fs_active {
-            "Full-Spectrum & Profile •"
+            "Full-Spectrum & Advanced WB •"
         } else {
-            "Full-Spectrum & Profile"
+            "Full-Spectrum & Advanced WB"
         };
         ui.add_space(2.0);
-        egui::CollapsingHeader::new(egui::RichText::new(fs_header).size(12.5).weak().strong())
-            .id_salt("step2-full-spectrum")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.add_space(2.0);
-                ui.label(egui::RichText::new("Color Profile").size(12.0).weak());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for profile in [ColorProfile::CameraDefault, ColorProfile::RawSensorIdentity] {
-                        if aspect_ratio_chip(
-                            ui,
-                            profile.label(),
-                            normalization.color_profile == profile,
-                        ) && normalization.color_profile != profile
-                        {
-                            normalization.color_profile = profile;
-                            changed = true;
-                        }
-                    }
-                });
+        let forced_open = wb_ui.pending_full_spectrum_open.take();
+        let collapsing = egui::CollapsingHeader::new(
+            egui::RichText::new(fs_header).size(12.5).weak().strong(),
+        )
+        .id_salt("step2-full-spectrum-advanced")
+        .default_open(false)
+        .open(forced_open)
+        .show(ui, |ui| {
+                ui.add_space(3.0);
 
+                // 3a. Decoupled Step 2 IR / Filter Presets.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("IR / Filter Preset").size(12.0).weak())
+                        .on_hover_text(
+                            "Optical filter starting points (Profile, WB Range, WB, and Channel Swap). Completely independent from Step 3 creative look presets.",
+                        );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
+                        if ui
+                            .button(egui::RichText::new("Save…").size(11.0))
+                            .on_hover_text(
+                                "Save current Color Profile, WB Range, WB, and Channel Swap as a reusable Filter Preset",
+                            )
+                            .clicked()
+                        {
+                            wb_ui.save_ir_profile_open = true;
+                            wb_ui.save_ir_profile_name.clear();
+                            wb_ui.save_ir_profile_use_auto_wb = false;
+                            wb_ui.save_ir_profile_error = None;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                let mut applied_profile: Option<&IrProfileDefinition> = None;
+                let mut delete_target: Option<(String, PathBuf)> = None;
+                egui::ComboBox::from_id_salt("step2-ir-profile-combo")
+                    .width(ui.available_width())
+                    .selected_text("Apply IR / filter preset…")
+                    .show_ui(ui, |ui| {
+                        let builtins: Vec<&IrProfileDefinition> = tech_ctx
+                            .ir_profiles
+                            .iter()
+                            .filter(|p| p.builtin)
+                            .collect();
+                        let user_profiles: Vec<&IrProfileDefinition> = tech_ctx
+                            .ir_profiles
+                            .iter()
+                            .filter(|p| !p.builtin)
+                            .collect();
+
+                        for profile in builtins {
+                            let subtitle = match (&profile.wb, &profile.channel_swap) {
+                                (IrWbMode::Auto, IrChannelSwap::RedBlue) => "Auto WB · R↔B",
+                                (IrWbMode::Auto, _) => "Auto WB",
+                                (IrWbMode::AsShot, _) => "As Shot",
+                                (IrWbMode::Custom { .. }, _) => "Custom WB",
+                            };
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    format!("{}  ({})", profile.name, subtitle),
+                                )
+                                .clicked()
+                            {
+                                applied_profile = Some(profile);
+                            }
+                        }
+
+                        if !user_profiles.is_empty() {
+                            ui.separator();
+                            for profile in user_profiles {
+                                ui.horizontal(|ui| {
+                                    if ui.selectable_label(false, &profile.name).clicked() {
+                                        applied_profile = Some(profile);
+                                    }
+                                    if let Some(path) = profile.path.as_ref() {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().button_padding =
+                                                    egui::vec2(4.0, 0.0);
+                                                if ui
+                                                    .small_button("×")
+                                                    .on_hover_text("Delete saved filter preset")
+                                                    .clicked()
+                                                {
+                                                    delete_target =
+                                                        Some((profile.id.clone(), path.clone()));
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    });
+
+                if let Some(profile) = applied_profile {
+                    let needs_auto = profile.apply_to(adjustments, tech_ctx.camera_default);
+                    wb_ui.last_seen_profile = Some(adjustments.normalization.color_profile);
+                    if adjustments.normalization.color_profile == ColorProfile::RawSensorIdentity {
+                        wb_ui.request_full_spectrum_open(true);
+                    }
+                    res.profile_manually_changed = true;
+                    res.auto_wb |= needs_auto;
+                    changed = true;
+                }
+                if let Some(target) = delete_target {
+                    res.delete_ir_profile = Some(target);
+                }
+
+                // 3b. WB Slider Range (with seamless rescaling — zero visual jump).
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("WB Slider Range").size(12.0).weak());
+                    ui.label(egui::RichText::new("WB Slider Range").size(12.0).weak())
+                        .on_hover_text(
+                            "Standard (±0.6 EV Temp / ±0.25 EV Tint) for normal light; Wide (±2.0 EV / ±1.0 EV) for strong infrared/UV casts. Switching rescales sliders seamlessly.",
+                        );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         for range in [WbRange::Wide, WbRange::Standard] {
-                            if aspect_ratio_chip(ui, range.label(), normalization.wb_range == range)
-                                && normalization.wb_range != range
+                            let tooltip = match range {
+                                WbRange::Standard => {
+                                    "Fine precision (±0.6 EV Temp / ±0.25 EV Tint) for visible light"
+                                }
+                                WbRange::Wide => {
+                                    "Extended range (±2.0 EV Temp / ±1.0 EV Tint) for full-spectrum, IR, and UV casts"
+                                }
+                            };
+                            let selected = adjustments.normalization.wb_range == range;
+                            if aspect_ratio_chip_with_tooltip(
+                                ui,
+                                range.label(),
+                                selected,
+                                true,
+                                tooltip,
+                            ) && !selected
                             {
-                                normalization.wb_range = range;
+                                let prev = adjustments.normalization.wb_range;
+                                let (next_t, next_ti) = pipeline::rescale_wb_sliders_for_range(
+                                    adjustments.normalization.wb_temperature,
+                                    adjustments.normalization.wb_tint,
+                                    prev,
+                                    range,
+                                );
+                                adjustments.normalization.wb_temperature = next_t;
+                                adjustments.normalization.wb_tint = next_ti;
+                                adjustments.normalization.wb_range = range;
                                 changed = true;
                             }
                         }
                     });
                 });
 
+                // 3c. Direct R / G / B Channel Multipliers (0.01..=64.0) + Effective readout.
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Channel Multipliers (R / G / B)")
-                            .size(12.0)
-                            .weak(),
-                    );
-                    if normalization.wb_custom_mul.is_some() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
-                            if ui
-                                .button(egui::RichText::new("As Shot").size(11.0))
-                                .clicked()
-                            {
-                                normalization.wb_custom_mul = None;
-                                changed = true;
-                            }
-                        });
-                    }
-                });
+                ui.label(
+                    egui::RichText::new("Channel Multipliers (R / G / B)")
+                        .size(12.0)
+                        .weak(),
+                )
+                .on_hover_text(
+                    "Direct camera-linear RGB base gains (0.01–64.0). Temperature and Tint remain applied as a relative offset on top.",
+                );
                 ui.add_space(2.0);
                 let default_mul = pipeline::green_normalized_multipliers(camera_wb);
-                let mut mul = normalization.wb_custom_mul.unwrap_or(default_mul);
+                let mut mul = adjustments
+                    .normalization
+                    .wb_custom_mul
+                    .unwrap_or(default_mul);
                 let mut mul_changed = false;
                 mul_changed |= wb_gain_slider(ui, "Red Gain", &mut mul[0], default_mul[0]);
                 mul_changed |= wb_gain_slider(ui, "Green Gain", &mut mul[1], default_mul[1]);
                 mul_changed |= wb_gain_slider(ui, "Blue Gain", &mut mul[2], default_mul[2]);
                 if mul_changed {
-                    normalization.wb_custom_mul = Some([
+                    adjustments.normalization.wb_custom_mul = Some([
                         mul[0].clamp(WB_MUL_MIN, WB_MUL_MAX),
                         mul[1].clamp(WB_MUL_MIN, WB_MUL_MAX),
                         mul[2].clamp(WB_MUL_MIN, WB_MUL_MAX),
                     ]);
                     changed = true;
                 }
+
+                let effective = pipeline::effective_green_normalized_multipliers(
+                    camera_wb,
+                    adjustments.normalization.wb_custom_mul,
+                    adjustments.normalization.wb_temperature,
+                    adjustments.normalization.wb_tint,
+                    adjustments.normalization.wb_range,
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Effective: R {:.2} · G {:.2} · B {:.2}",
+                        effective[0], effective[1], effective[2]
+                    ))
+                    .size(11.5)
+                    .weak(),
+                )
+                .on_hover_text("Green-normalized effective WB multipliers after Temperature & Tint");
             });
+        collapsing
+            .header_response
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
     });
+
+    // Save IR / Filter Preset modal dialog (when open).
+    if wb_ui.save_ir_profile_open {
+        let mut close_modal = false;
+        let mut do_save = false;
+        egui::Modal::new(egui::Id::new("lowlab-save-ir-profile-modal")).show(ui.ctx(), |ui| {
+            ui.set_min_width(320.0);
+            ui.heading("Save Filter Preset");
+            ui.label(
+                egui::RichText::new(
+                    "Saves Color Profile, WB Range, White Balance, and Channel Swap into $XDG_CONFIG_HOME/lowlab/ir_profiles/.",
+                )
+                .weak()
+                .small(),
+            );
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Name").strong());
+            let name_resp = ui.add(
+                egui::TextEdit::singleline(&mut wb_ui.save_ir_profile_name)
+                    .hint_text("e.g. Sony A6000 · Kolari 590nm")
+                    .desired_width(f32::INFINITY),
+            );
+            if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                do_save = true;
+            }
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut wb_ui.save_ir_profile_use_auto_wb,
+                "Use Auto WB instead of fixed channel gains",
+            )
+            .on_hover_text(
+                "Leave unchecked to save this photo's exact calibrated WB gains, Temperature, and Tint.",
+            );
+            if let Some(err) = wb_ui.save_ir_profile_error.as_deref() {
+                ui.add_space(4.0);
+                ui.colored_label(egui::Color32::LIGHT_RED, err);
+            }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Save").clicked() {
+                    do_save = true;
+                }
+                if ui.button("Cancel").clicked()
+                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    close_modal = true;
+                }
+            });
+        });
+
+        if do_save {
+            let trimmed = wb_ui.save_ir_profile_name.trim();
+            if trimmed.is_empty() {
+                wb_ui.save_ir_profile_error = Some("Please enter a name.".to_string());
+            } else {
+                let wb = if wb_ui.save_ir_profile_use_auto_wb {
+                    IrWbMode::Auto
+                } else {
+                    let base_mul = adjustments
+                        .normalization
+                        .wb_custom_mul
+                        .unwrap_or_else(|| pipeline::green_normalized_multipliers(camera_wb));
+                    IrWbMode::Custom {
+                        multipliers: base_mul,
+                        temperature: adjustments.normalization.wb_temperature,
+                        tint: adjustments.normalization.wb_tint,
+                    }
+                };
+                res.save_ir_profile = Some(IrProfileSaveInput {
+                    name: trimmed.to_string(),
+                    color_profile: adjustments.normalization.color_profile,
+                    wb_range: adjustments.normalization.wb_range,
+                    wb,
+                    channel_swap: IrChannelSwap::from_mixer(&adjustments.color.channel_mixer),
+                });
+                close_modal = true;
+            }
+        }
+        if close_modal {
+            wb_ui.save_ir_profile_open = false;
+            wb_ui.save_ir_profile_error = None;
+        }
+    }
 
     ui.add_space(8.0);
     ui.label(
@@ -1812,6 +2324,7 @@ fn show_normalization_step(
             .strong(),
     );
     ui.add_space(3.0);
+    let normalization = &mut adjustments.normalization;
     indented_section(ui, |ui| {
         changed |= gradient_slider(
             ui,
@@ -1899,14 +2412,58 @@ fn show_normalization_step(
         );
     });
 
-    changed
+    res.changed |= changed;
+    res.needs_render |= changed;
+    res
 }
 
-/// Logarithmic channel-multiplier slider (`0.05..=16.0`) for full-spectrum WB.
+fn aspect_ratio_chip_with_tooltip(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let visuals = ui.visuals();
+    let (fill, stroke, text_color) = if selected {
+        (
+            visuals.selection.bg_fill,
+            visuals.selection.stroke,
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            visuals.widgets.inactive.bg_fill,
+            visuals.widgets.inactive.bg_stroke,
+            visuals.text_color(),
+        )
+    };
+    let original_padding = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = egui::vec2(7.0, 2.5);
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(label).size(11.5).color(text_color))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(3.0),
+    );
+    ui.spacing_mut().button_padding = original_padding;
+    let response = if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tooltip)
+    } else {
+        response.on_disabled_hover_text(tooltip)
+    };
+    enabled && response.clicked()
+}
+
+/// Logarithmic channel-multiplier slider (`WB_MUL_MIN..=WB_MUL_MAX`, `0.01..=64.0`)
+/// for full-spectrum WB.
 fn wb_gain_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, default_val: f32) -> bool {
     let mut changed = false;
-    let min = 0.05_f32;
-    let max = 16.0_f32;
+    let min = WB_MUL_MIN;
+    let max = WB_MUL_MAX;
     let clamped_default = default_val.clamp(min, max);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
@@ -4805,7 +5362,7 @@ mod tests {
             preset: None,
         };
 
-        reset_step(DevelopStep::ColorGrading, &mut adjustments);
+        reset_step(DevelopStep::ColorGrading, &mut adjustments, None);
         assert!(adjustments.color.is_neutral());
         assert_eq!(adjustments.normalization.exposure_ev, 1.25);
         assert_eq!(adjustments.normalization.contrast, 20.0);
@@ -4813,19 +5370,34 @@ mod tests {
         assert!(!adjustments.masks.is_neutral());
         assert!(!adjustments.effects.is_neutral());
 
-        reset_step(DevelopStep::Masks, &mut adjustments);
+        reset_step(DevelopStep::Masks, &mut adjustments, None);
         assert!(adjustments.masks.is_neutral());
 
-        reset_step(DevelopStep::Effects, &mut adjustments);
+        reset_step(DevelopStep::Effects, &mut adjustments, None);
         assert!(adjustments.effects.is_neutral());
 
-        reset_step(DevelopStep::Technical, &mut adjustments);
+        reset_step(DevelopStep::Technical, &mut adjustments, None);
         assert!(adjustments.technical.is_neutral());
         assert_eq!(adjustments.normalization.exposure_ev, 1.25);
 
-        reset_step(DevelopStep::ExposureWb, &mut adjustments);
+        reset_step(DevelopStep::ExposureWb, &mut adjustments, None);
         assert!(adjustments.normalization.is_neutral());
         assert!(adjustments.is_neutral());
+
+        let cam_default = Some((ColorProfile::RawSensorIdentity, WbRange::Wide));
+        adjustments.normalization.exposure_ev = 0.75;
+        reset_step(DevelopStep::ExposureWb, &mut adjustments, cam_default);
+        assert_eq!(adjustments.normalization.exposure_ev, 0.0);
+        assert_eq!(
+            adjustments.normalization.color_profile,
+            ColorProfile::RawSensorIdentity
+        );
+        assert_eq!(adjustments.normalization.wb_range, WbRange::Wide);
+        assert!(!has_user_edits_for_step(
+            DevelopStep::ExposureWb,
+            &adjustments,
+            cam_default
+        ));
     }
 
     #[test]
@@ -4979,5 +5551,282 @@ mod tests {
             output.textures_delta.clear();
         }
         assert_eq!(emitted, Some(StepNavAction::GoToExport));
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+        for clipped in shapes {
+            if let egui::Shape::Text(text_shape) = &clipped.shape {
+                if text_shape.galley.text().contains(needle) {
+                    return Some(text_shape.visual_bounding_rect());
+                }
+            }
+        }
+        None
+    }
+
+    fn mock_raw_metadata(make: &str, model: &str) -> RawMetadata {
+        RawMetadata {
+            image: crate::core::loader::ImageMetadata {
+                make: make.to_string(),
+                model: model.to_string(),
+                ..Default::default()
+            },
+            sensor_width: 6000,
+            sensor_height: 4000,
+            camera_wb: [2.0, 1.0, 1.5],
+            camera_to_srgb: pipeline::ColorMatrix([
+                [1.5, -0.3, -0.2],
+                [-0.2, 1.3, -0.1],
+                [0.0, -0.4, 1.4],
+            ]),
+            iso_speed: 100,
+            shutter: 0.01,
+            aperture: 2.8,
+            focal_len: 35.0,
+            focal_len_35mm_equiv: Some(35),
+            focus_distance: None,
+            is_hdr_float: false,
+            sensor_clip: [1.0, 1.0, 1.0],
+            gps: None,
+        }
+    }
+
+    #[test]
+    fn color_profile_more_menu_opens_and_emits_set_camera_default() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(310.0, 600.0));
+        let meta = mock_raw_metadata("SONY", "ILCE-6000");
+        let ir_profiles = crate::core::ir_profiles::builtin_ir_profiles();
+        let mut adjustments = AdjustmentState::default();
+        let mut wb_ui = ExposureWbUiState::default();
+        let mut panel_right = 0.0_f32;
+
+        let run_frame = |events: Vec<egui::Event>,
+                         adjustments: &mut AdjustmentState,
+                         wb_ui: &mut ExposureWbUiState,
+                         panel_right: &mut f32|
+         -> (egui::FullOutput, DevelopUiResult) {
+            let mut step_res = DevelopUiResult::default();
+            let tech_ctx = TechnicalContext {
+                raw_metadata: Some(&meta),
+                ir_profiles: &ir_profiles,
+                ..TechnicalContext::default()
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        *panel_right = ui.max_rect().right();
+                        step_res = show_normalization_step(ui, adjustments, wb_ui, &tech_ctx);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            (output, step_res)
+        };
+
+        // Frame 1: warm up layout and locate the Color Profile row.
+        let (out1, _) = run_frame(Vec::new(), &mut adjustments, &mut wb_ui, &mut panel_right);
+        let cp_rect =
+            find_text_rect(&out1.shapes, "Color Profile").expect("Color Profile heading");
+        // The `⋮` icon menu button is the rightmost 22×22 control on the Color Profile row.
+        let menu_btn_pos = egui::pos2(panel_right - 11.0, cp_rect.center().y);
+
+        // Hover check: pointer cursor over the menu button.
+        let (hover_out, _) = run_frame(
+            vec![egui::Event::PointerMoved(menu_btn_pos)],
+            &mut adjustments,
+            &mut wb_ui,
+            &mut panel_right,
+        );
+        assert_eq!(
+            hover_out.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+
+        // Click the `⋮` menu button to open the popup.
+        for pressed in [true, false] {
+            run_frame(
+                vec![
+                    egui::Event::PointerMoved(menu_btn_pos),
+                    egui::Event::PointerButton {
+                        pos: menu_btn_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut adjustments,
+                &mut wb_ui,
+                &mut panel_right,
+            );
+        }
+
+        // Next frame: popup menu item must be visible.
+        let (open_out, _) = run_frame(
+            vec![egui::Event::PointerMoved(menu_btn_pos)],
+            &mut adjustments,
+            &mut wb_ui,
+            &mut panel_right,
+        );
+        let item_rect = find_text_rect(
+            &open_out.shapes,
+            "Set Camera (Standard WB) as default for SONY ILCE-6000",
+        )
+        .expect("Camera default popup menu must open when clicking the right-side icon");
+
+        // Click the menu item and verify `set_camera_default` is emitted.
+        let item_pos = item_rect.center();
+        let mut emitted = None;
+        for pressed in [true, false] {
+            let (_, res) = run_frame(
+                vec![
+                    egui::Event::PointerMoved(item_pos),
+                    egui::Event::PointerButton {
+                        pos: item_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut adjustments,
+                &mut wb_ui,
+                &mut panel_right,
+            );
+            if res.set_camera_default.is_some() {
+                emitted = res.set_camera_default;
+            }
+        }
+        assert_eq!(
+            emitted,
+            Some((ColorProfile::CameraDefault, WbRange::Standard))
+        );
+    }
+
+    #[test]
+    fn full_spectrum_header_toggles_when_clicking_label_text() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(310.0, 600.0));
+        let meta = mock_raw_metadata("SONY", "ILCE-6000");
+        let ir_profiles = crate::core::ir_profiles::builtin_ir_profiles();
+        let mut adjustments = AdjustmentState::default();
+        let mut wb_ui = ExposureWbUiState::default();
+
+        let run_frame = |events: Vec<egui::Event>,
+                         adjustments: &mut AdjustmentState,
+                         wb_ui: &mut ExposureWbUiState|
+         -> egui::FullOutput {
+            let tech_ctx = TechnicalContext {
+                raw_metadata: Some(&meta),
+                ir_profiles: &ir_profiles,
+                ..TechnicalContext::default()
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = show_normalization_step(ui, adjustments, wb_ui, &tech_ctx);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+
+        // Frame 1: collapsed by default on Camera profile.
+        let out1 = run_frame(Vec::new(), &mut adjustments, &mut wb_ui);
+        let header_text_rect = find_text_rect(&out1.shapes, "Full-Spectrum & Advanced WB")
+            .expect("Full-Spectrum header text");
+        assert!(
+            find_text_rect(&out1.shapes, "IR / Filter Preset").is_none(),
+            "drawer should start collapsed on Camera profile"
+        );
+
+        // Hover over the right portion of the title text (far from the triangle) -> pointer cursor.
+        let text_click_pos = egui::pos2(
+            header_text_rect.right() - 12.0,
+            header_text_rect.center().y,
+        );
+        let hover_out = run_frame(
+            vec![egui::Event::PointerMoved(text_click_pos)],
+            &mut adjustments,
+            &mut wb_ui,
+        );
+        assert_eq!(
+            hover_out.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+
+        // Click on the title text -> drawer expands.
+        for pressed in [true, false] {
+            run_frame(
+                vec![
+                    egui::Event::PointerMoved(text_click_pos),
+                    egui::Event::PointerButton {
+                        pos: text_click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut adjustments,
+                &mut wb_ui,
+            );
+        }
+        let open_out = run_frame(Vec::new(), &mut adjustments, &mut wb_ui);
+        assert!(
+            find_text_rect(&open_out.shapes, "IR / Filter Preset").is_some(),
+            "clicking the Full-Spectrum title text must expand the drawer"
+        );
+
+        // Click the title text again -> drawer collapses.
+        for pressed in [true, false] {
+            run_frame(
+                vec![
+                    egui::Event::PointerMoved(text_click_pos),
+                    egui::Event::PointerButton {
+                        pos: text_click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut adjustments,
+                &mut wb_ui,
+            );
+        }
+        // Advance time slightly so collapse animation finishes.
+        let mut closed_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                let tech_ctx = TechnicalContext {
+                    raw_metadata: Some(&meta),
+                    ir_profiles: &ir_profiles,
+                    ..TechnicalContext::default()
+                };
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_normalization_step(ui, &mut adjustments, &mut wb_ui, &tech_ctx);
+                });
+            },
+        );
+        closed_out.textures_delta.clear();
+        assert!(
+            find_text_rect(&closed_out.shapes, "IR / Filter Preset").is_none(),
+            "clicking the Full-Spectrum title text again must collapse the drawer"
+        );
     }
 }

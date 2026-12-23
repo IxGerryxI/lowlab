@@ -11,9 +11,26 @@ pub const DEVELOP_RATING_BAR_HEIGHT: f32 = 26.0;
 
 const STAR_ACTIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xB4, 0x00);
 
+/// Live Develop viewport zoom summary shown on the right side of the compact
+/// rating bar.
+#[derive(Clone, Copy, Debug)]
+pub struct DevelopZoomState {
+    pub zoom_percent: f32,
+    pub is_fitted: bool,
+    pub is_one_to_one: bool,
+}
+
+/// Zoom action emitted by the Develop compact rating bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevelopZoomAction {
+    Fit,
+    OneToOne,
+}
+
 #[derive(Default)]
 pub struct SidecarUiResult {
     pub changed: bool,
+    pub zoom_action: Option<DevelopZoomAction>,
 }
 
 /// Library right-sidebar rating section.
@@ -53,8 +70,10 @@ pub fn show(
     result
 }
 
-/// Compact centered rating row rendered between the Develop viewport and the
-/// filmstrip. Handles both pointer interaction and read-only/loading feedback.
+/// Compact rating & zoom bar rendered between the Develop viewport and the
+/// filmstrip. Rating stars stay centered while zoom controls (`Fit`, `100%`,
+/// live `%`) sit cleanly on the right.
+#[allow(clippy::too_many_arguments)]
 pub fn show_compact_bar(
     ui: &mut egui::Ui,
     sidecar: Option<&mut ImageSidecar>,
@@ -62,11 +81,34 @@ pub fn show_compact_bar(
     error: Option<&str>,
     save_error: Option<&str>,
     embedded_rating: Option<u8>,
+    zoom: Option<DevelopZoomState>,
 ) -> SidecarUiResult {
     let mut result = SidecarUiResult::default();
-    ui.allocate_ui_with_layout(
+    let (bar_rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), DEVELOP_RATING_BAR_HEIGHT),
-        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+        egui::Sense::hover(),
+    );
+
+    // Reserve space on the right for zoom controls when narrow so stars never collide.
+    let zoom_reserve = if zoom.is_some() { 150.0 } else { 0.0 };
+    let rating_rect = if zoom.is_some() && bar_rect.width() < 380.0 {
+        egui::Rect::from_min_max(
+            bar_rect.min,
+            egui::pos2(
+                (bar_rect.right() - zoom_reserve).max(bar_rect.left()),
+                bar_rect.bottom(),
+            ),
+        )
+    } else {
+        bar_rect
+    };
+
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rating_rect)
+            .layout(egui::Layout::centered_and_justified(
+                egui::Direction::LeftToRight,
+            )),
         |ui| {
             ui.horizontal(|ui| {
                 if loading {
@@ -93,7 +135,78 @@ pub fn show_compact_bar(
             });
         },
     );
+
+    if let Some(zoom) = zoom {
+        let zoom_rect = egui::Rect::from_min_max(
+            egui::pos2(bar_rect.left(), bar_rect.top()),
+            egui::pos2((bar_rect.right() - 4.0).max(bar_rect.left()), bar_rect.bottom()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(zoom_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_sized(
+                    egui::vec2(42.0, 20.0),
+                    egui::Label::new(
+                        egui::RichText::new(format!("{:.0}%", zoom.zoom_percent.round()))
+                            .monospace()
+                            .size(11.5)
+                            .weak(),
+                    ),
+                );
+                if compact_zoom_button(
+                    ui,
+                    "100%",
+                    zoom.is_one_to_one,
+                    "Zoom to 100% (1:1 preview pixels)",
+                ) {
+                    result.zoom_action = Some(DevelopZoomAction::OneToOne);
+                }
+                if compact_zoom_button(
+                    ui,
+                    "Fit",
+                    zoom.is_fitted,
+                    "Fit and recenter image in viewport (or double-click viewport)",
+                ) {
+                    result.zoom_action = Some(DevelopZoomAction::Fit);
+                }
+            },
+        );
+    }
+
     result
+}
+
+fn compact_zoom_button(ui: &mut egui::Ui, label: &str, active: bool, tooltip: &str) -> bool {
+    let visuals = ui.visuals();
+    let (fill, stroke, text_color) = if active {
+        (
+            visuals.selection.bg_fill,
+            visuals.selection.stroke,
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            visuals.widgets.inactive.bg_fill,
+            visuals.widgets.inactive.bg_stroke,
+            visuals.text_color(),
+        )
+    };
+    let original_padding = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = egui::vec2(6.0, 1.5);
+    let response = ui
+        .add(
+            egui::Button::new(egui::RichText::new(label).size(11.0).color(text_color))
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(3.0),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    ui.spacing_mut().button_padding = original_padding;
+    response.clicked()
 }
 
 /// Returns `Some(0..=5)` when an unmodified digit key `0`–`5` is pressed while
@@ -300,5 +413,101 @@ mod tests {
 
         // Digit 6 is outside 0..=5 and ignored.
         assert_eq!(run_key(egui::Key::Num6, egui::Modifiers::NONE, false), None);
+    }
+
+    #[test]
+    fn compact_bar_emits_fit_and_100_zoom_actions() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 40.0));
+        let mut sidecar = ImageSidecar::new();
+        let zoom = DevelopZoomState {
+            zoom_percent: 142.0,
+            is_fitted: false,
+            is_one_to_one: false,
+        };
+
+        let find_text = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<egui::Rect> {
+            for clipped in shapes {
+                if let egui::Shape::Text(text_shape) = &clipped.shape {
+                    if text_shape.galley.text().trim() == needle {
+                        return Some(text_shape.visual_bounding_rect());
+                    }
+                }
+            }
+            None
+        };
+
+        let run = |events: Vec<egui::Event>, sidecar: &mut ImageSidecar| -> (egui::FullOutput, SidecarUiResult) {
+            let mut res = SidecarUiResult::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        res = show_compact_bar(
+                            ui,
+                            Some(sidecar),
+                            false,
+                            None,
+                            None,
+                            None,
+                            Some(zoom),
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            (out, res)
+        };
+
+        let (out1, _) = run(Vec::new(), &mut sidecar);
+        assert!(find_text(&out1.shapes, "142%").is_some());
+        let fit_pos = find_text(&out1.shapes, "Fit").expect("Fit button").center();
+        let one_to_one_pos = find_text(&out1.shapes, "100%")
+            .expect("100% button")
+            .center();
+
+        let mut got_fit = None;
+        for pressed in [true, false] {
+            let (_, res) = run(
+                vec![
+                    egui::Event::PointerMoved(fit_pos),
+                    egui::Event::PointerButton {
+                        pos: fit_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut sidecar,
+            );
+            if res.zoom_action.is_some() {
+                got_fit = res.zoom_action;
+            }
+        }
+        assert_eq!(got_fit, Some(DevelopZoomAction::Fit));
+
+        let mut got_100 = None;
+        for pressed in [true, false] {
+            let (_, res) = run(
+                vec![
+                    egui::Event::PointerMoved(one_to_one_pos),
+                    egui::Event::PointerButton {
+                        pos: one_to_one_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut sidecar,
+            );
+            if res.zoom_action.is_some() {
+                got_100 = res.zoom_action;
+            }
+        }
+        assert_eq!(got_100, Some(DevelopZoomAction::OneToOne));
     }
 }

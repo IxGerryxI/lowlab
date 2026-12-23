@@ -7,9 +7,11 @@
 ## Ready
 
 - **Phase 7 — Pre-v1.0 Feature Completion (in priority order):**
-  - [ ] **Phase 7.1 — Full-Spectrum / IR Built-in Presets & Preset Cleanup (`src/core/presets.rs`, `src/ui/preset_dialog.rs`):**
-    - [ ] Design & implement curated built-in presets for full-spectrum / IR photography (false-color channel-swap grades, high-contrast IR B&W, Aerochrome-inspired looks).
-    - [ ] **After** full-spectrum presets land, review every existing built-in preset one by one with the user and decide whether each preset stays, gets refined, or gets removed.
+  - [ ] **Phase 7.1 — Step 2 Polish (Monochrome & Auto Exposure) & Creative Preset Cleanup (`src/core/sidecar.rs`, `src/core/worker.rs`, `src/pipeline/preview.rs`, `src/core/presets.rs`, `src/ui/develop.rs`, `src/ui/preset_dialog.rs`):**
+    - [ ] Add `Color | Monochrome` toggle at the top of Step 2 (`Exposure & WB`), backed by `normalization.monochrome` and unified preset `color.monochrome` (`effective_monochrome = normalization.monochrome || preset.color.monochrome`, noting preset-driven Monochrome in Step 2).
+    - [ ] Collapse to Rec.709 linear luminance inside Step 3 (`apply_color_grading_stage`) after Channel Mixer & HSL and before Split Toning & Curves (keeping Step 2 & `post_step2` cache full RGB); adapt Step 3 UI (hide/disable Vibrance & Saturation, show 8-band Luminance-only `B&W Mix`) and Step 4 Masks UI (hide/gate local WB, Vibrance, Saturation).
+    - [ ] Add off-UI-thread **Auto Exposure & Tone** in Step 2 (`Exposure & WB`) alongside the completed `Auto` WB button (writing normal editable Step 2 sliders, non-destructive and reversible via `Reset step`).
+    - [ ] Migrate B&W presets to `color.monochrome = true`, and review every existing built-in Step 3/5 creative preset one by one with the user to decide whether each stays, gets refined, or gets removed (optical IR / Filter Presets now live decoupled in Step 2).
   - [ ] **Phase 7.2 — Multiple Edits (`VirtualEdit`) UI (Library & Develop):**
     - [ ] Expose LowLab's UUID-keyed `VirtualEdit` sidecar backend in **Library** (displaying, selecting, and managing virtual edits in the grid and Library Index) and **Develop** (creating, duplicating, switching, renaming, and deleting virtual edits).
   - [ ] **Phase 7.3 — Additional Export Formats (`src/core/export.rs`, `src/core/export_presets.rs`, `src/ui/export.rs`):**
@@ -20,6 +22,8 @@
     - [ ] Partial content fingerprinting for cross-folder duplicate-import detection and auto-healing externally moved `Collection` paths.
   - [ ] **Phase 7.5 — Settings Dialog Polish (`src/ui/settings.rs`):**
     - [ ] Review and polish Settings sections (app defaults, Library Index & thumbnail cache controls, map tile cache/provider controls, Lensfun XML config).
+  - [ ] **Phase 7.6 — Copy & Paste Adjustments in Develop Filmstrip (`src/ui/filmstrip.rs`, `src/ui/library_dialogs.rs`, `src/ui/app.rs`):**
+    - [ ] Add right-click context menu on Develop filmstrip thumbnails (`Copy Adjustments`, `Paste Adjustments`, `Paste Adjustments…` step picker), reusing the shared `adjustment_clipboard` / `AdjustmentPasteMask` with Library (RAW-only) and triggering live preview re-render when pasting onto the active Develop photo.
 - **Phase 8 — v1.0 Release Packaging & Compliance (after Phase 7):**
   - [ ] **Phase 8.1 — Pre-release License & Attribution Compliance:**
     - [ ] Pick LibRaw dual-license compliance route (LGPL-2.1 vs. CDDL-1.0; CDDL-1.0 is the common choice for static bundling).
@@ -30,7 +34,7 @@
 
 ## Open design items (for their phases, not actionable yet)
 
-- **Full-spectrum presets (Phase 7.1):** Decide whether full-spectrum/IR built-in presets remain strictly Step 3 & Step 5 (Channel Mixer / HSL / Split Toning / Curves / Effects) or can optionally apply/hint Step 2 `ColorProfile` (`RawSensorIdentity`), preserving neutral-slider preset layering.
+- **Auto Exposure & Tone scope (Phase 7.1):** Confirm slider scope (Exposure only vs. also tuning Highlights/Shadows/Whites/Blacks/Contrast) and keeping behavior clean on full-spectrum/IR and inverted film negatives (`Auto WB` is already implemented).
 - **License review before v1.0 release (Phase 8.1):** LibRaw dual license (LGPL-2.1/CDDL-1.0); confirm compliance route (CDDL-1.0 is the common choice for static bundling).
 - **Focus-stack depth mask (Backlog / To be evaluated):** Evaluate persisting focus-stacking depth maps alongside stacked Linear DNGs and integrating them as a mask source in Develop Step 4 (`Masks`).
 - **Optional AI Subject/Sky masking add-on (Backlog / Later):** Evaluate on-demand model packaging without bloating the core self-contained binary.
@@ -121,3 +125,9 @@
 - **Rebuildable Library Index & Smart Collections (2026-12-21, commit `120574a`):**
   - [x] Disposable local SQLite cache (`$XDG_CACHE_HOME/lowlab/index.sqlite3`, 512 MiB LRU 256 px JPEG thumbnails, Sidecar Supremacy, offline-root preservation) and background `IndexWorker` (`src/core/library_index.rs`, `src/core/index_worker.rs`, `src/core/library_query.rs`, [ADR-0004](adr/0004-disposable-library-index-and-smart-collections.md)).
   - [x] File-backed `rsraw::RawImage::open_file` (`vendor/rsraw/src/raw.rs`), live `RootWatcher` + startup `stat()` diff, `"All Photos"` cross-folder view, `Smart Collection`s in `settings.sqlite3` v8, footer indexing progress/pause controls, Settings `Rebuild Index` & cache stats, and post-import `"Go to Library"` → `Recently Imported` handoff.
+- **Full-Spectrum & Profile UX Redesign (2026-12-23):**
+  - [x] Pipeline WB helpers (`src/pipeline/color.rs`): seamless `Standard ↔ Wide` slider rescaling, `auto_white_balance_from_linear` trimmed-midtone neutralizer, `is_extreme_wb_cast`, `classify_wb_sample` clipped/near-black diagnostics, and `effective_green_normalized_multipliers`.
+  - [x] Decoupled Step 2 IR / Filter Presets (`src/core/ir_profiles.rs`, `src/core/preset_worker.rs`): built-ins (`Visible (Standard)`, `IR False Color (R↔B)`, `IR Direct / Chrome`) + atomic user TOML persistence under `$XDG_CONFIG_HOME/lowlab/ir_profiles/` (separate from Step 3 `presets/`).
+  - [x] Per-camera defaults (`src/core/settings.rs` v9 `camera_defaults`, `src/core/sidecar.rs` `color_profile_explicit`, `src/core/export.rs`, `src/ui/settings.rs`): dynamic inheritance on unedited/culled-only RAWs in Develop & Export, materialization on edit, hot-mirror override persistence, and Settings management.
+  - [x] Granular Step 2 `Paste Adjustments` split (`src/core/sidecar.rs`, `src/ui/library_dialogs.rs`): `White Balance & Color Profile` vs `Exposure, Tone & Presence`.
+  - [x] Step 2 UI & app wiring (`src/ui/develop.rs`, `src/ui/app.rs`, `src/core/worker.rs`, `src/core/app_state.rs`): promoted 1-line `Color Profile` row + camera-default `[⋯]` menu, tooltips & silent no-op notes, unified `Reset WB`, off-thread `Auto` WB, extreme-IR auto-switch with footer `[Undo]`, `W` pipette shortcut + IR hint, auto-expanding `Full-Spectrum & Advanced WB` drawer, and `0.01..=64.0` RGB gain sliders + `Effective` readout.

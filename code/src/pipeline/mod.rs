@@ -28,7 +28,9 @@ mod tone;
 
 pub use blemish::apply_blemish_removal;
 pub use color::{
-    green_normalized_multipliers, sample_white_balance_from_linear, ColorMatrix,
+    auto_white_balance_from_linear, classify_wb_sample, effective_green_normalized_multipliers,
+    green_normalized_multipliers, is_extreme_wb_cast, rescale_wb_sliders_for_range,
+    sample_white_balance_from_linear, wb_sliders_fit_standard, ColorMatrix,
 };
 pub use crop::{
     apply_crop_and_straighten, clamp_crop_to_rotated_bounds, max_inscribed_crop,

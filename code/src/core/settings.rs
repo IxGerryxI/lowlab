@@ -17,9 +17,17 @@ use crate::core::export::{
 use crate::core::import::ImportMode;
 use crate::core::import_history::{current_unix_secs, ImportHistoryEntry, RECENT_WINDOW_SECS};
 use crate::core::library_query::SmartCollectionQuery;
+use crate::core::sidecar::{ColorProfile, WbRange};
 
-const DATABASE_SCHEMA_VERSION: i64 = 8;
+const DATABASE_SCHEMA_VERSION: i64 = 9;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+const CAMERA_DEFAULTS_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS camera_defaults (
+        make TEXT NOT NULL,
+        model TEXT NOT NULL,
+        color_profile TEXT NOT NULL,
+        wb_range TEXT NOT NULL,
+        PRIMARY KEY (make, model)
+    );";
 const IMPORT_HISTORY_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS import_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         batch_id TEXT NOT NULL,
@@ -138,12 +146,56 @@ impl Default for AppPreferences {
     }
 }
 
+/// Per-camera Step 2 default (`ColorProfile` + `WbRange`) keyed by trimmed
+/// `(make, model)` EXIF strings, persisted in `settings.sqlite3` (`v9`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraDefaultRecord {
+    pub make: String,
+    pub model: String,
+    pub color_profile: ColorProfile,
+    pub wb_range: WbRange,
+}
+
+impl CameraDefaultRecord {
+    pub fn display_name(&self) -> String {
+        let make = self.make.trim();
+        let model = self.model.trim();
+        if make.is_empty()
+            || model
+                .to_ascii_lowercase()
+                .starts_with(&make.to_ascii_lowercase())
+        {
+            model.to_string()
+        } else {
+            format!("{make} {model}")
+        }
+    }
+}
+
+/// Looks up a configured per-camera default by trimmed `(make, model)`
+/// (case-insensitive). Returns `None` when `model` is empty or unmatched.
+pub fn find_camera_default<'a>(
+    defaults: &'a [CameraDefaultRecord],
+    make: &str,
+    model: &str,
+) -> Option<&'a CameraDefaultRecord> {
+    let make = make.trim();
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    defaults
+        .iter()
+        .find(|d| d.make.eq_ignore_ascii_case(make) && d.model.eq_ignore_ascii_case(model))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadedSettings {
     pub preferences: AppPreferences,
     pub import_history: Vec<ImportHistoryEntry>,
     pub collections: Vec<CollectionRecord>,
     pub smart_collections: Vec<SmartCollectionRecord>,
+    pub camera_defaults: Vec<CameraDefaultRecord>,
 }
 
 enum Request {
@@ -194,6 +246,11 @@ enum Request {
     DeleteSmartCollection {
         id: i64,
     },
+    SetCameraDefault(CameraDefaultRecord),
+    RemoveCameraDefault {
+        make: String,
+        model: String,
+    },
     Shutdown,
 }
 
@@ -210,6 +267,8 @@ pub enum SettingsUpdate {
         created_id: Option<i64>,
     },
     SmartCollectionError(String),
+    CameraDefaultsUpdated(Vec<CameraDefaultRecord>),
+    CameraDefaultError(String),
 }
 
 /// A SQLite connection owned by a background thread. UI preference mutations
@@ -248,6 +307,7 @@ impl SettingsWorker {
         let import_history = load_import_history(&connection, now_secs)?;
         let collections = load_collections(&connection)?;
         let smart_collections = load_smart_collections(&connection)?;
+        let camera_defaults = load_camera_defaults(&connection)?;
         let (requests, request_rx) = mpsc::channel();
         let (update_tx, updates) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -264,6 +324,7 @@ impl SettingsWorker {
                 import_history,
                 collections,
                 smart_collections,
+                camera_defaults,
             },
         ))
     }
@@ -357,6 +418,16 @@ impl SettingsWorker {
 
     pub fn delete_smart_collection(&self, id: i64) {
         let _ = self.requests.send(Request::DeleteSmartCollection { id });
+    }
+
+    pub fn set_camera_default(&self, record: CameraDefaultRecord) {
+        let _ = self.requests.send(Request::SetCameraDefault(record));
+    }
+
+    pub fn remove_camera_default(&self, make: String, model: String) {
+        let _ = self
+            .requests
+            .send(Request::RemoveCameraDefault { make, model });
     }
 
     pub fn drain_updates(&self) -> Vec<SettingsUpdate> {
@@ -459,7 +530,8 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
         transaction.execute_batch(IMPORT_HISTORY_SCHEMA_SQL)?;
         transaction.execute_batch(COLLECTIONS_SCHEMA_SQL)?;
         transaction.execute_batch(SMART_COLLECTIONS_SCHEMA_SQL)?;
-        transaction.execute_batch("PRAGMA user_version = 8;")?;
+        transaction.execute_batch(CAMERA_DEFAULTS_SCHEMA_SQL)?;
+        transaction.execute_batch("PRAGMA user_version = 9;")?;
     } else {
         if version < 2 {
             transaction.execute_batch("ALTER TABLE app_preferences ADD COLUMN lensfun_dir BLOB;")?;
@@ -498,10 +570,120 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
         if version < 8 {
             transaction.execute_batch(SMART_COLLECTIONS_SCHEMA_SQL)?;
         }
-        transaction.execute_batch("PRAGMA user_version = 8;")?;
+        if version < 9 {
+            transaction.execute_batch(CAMERA_DEFAULTS_SCHEMA_SQL)?;
+        }
+        transaction.execute_batch("PRAGMA user_version = 9;")?;
     }
     transaction.commit()?;
     Ok(())
+}
+
+fn color_profile_to_db(profile: ColorProfile) -> &'static str {
+    match profile {
+        ColorProfile::CameraDefault => "camera_default",
+        ColorProfile::RawSensorIdentity => "raw_sensor_identity",
+    }
+}
+
+fn parse_color_profile_db(value: &str) -> Result<ColorProfile, SettingsError> {
+    match value {
+        "camera_default" => Ok(ColorProfile::CameraDefault),
+        "raw_sensor_identity" => Ok(ColorProfile::RawSensorIdentity),
+        other => Err(SettingsError::Invalid(format!(
+            "unknown camera default color_profile {other:?}"
+        ))),
+    }
+}
+
+fn wb_range_to_db(range: WbRange) -> &'static str {
+    match range {
+        WbRange::Standard => "standard",
+        WbRange::Wide => "wide",
+    }
+}
+
+fn parse_wb_range_db(value: &str) -> Result<WbRange, SettingsError> {
+    match value {
+        "standard" => Ok(WbRange::Standard),
+        "wide" => Ok(WbRange::Wide),
+        other => Err(SettingsError::Invalid(format!(
+            "unknown camera default wb_range {other:?}"
+        ))),
+    }
+}
+
+fn load_camera_defaults(connection: &Connection) -> Result<Vec<CameraDefaultRecord>, SettingsError> {
+    let mut stmt = connection.prepare(
+        "SELECT make, model, color_profile, wb_range
+         FROM camera_defaults
+         ORDER BY make COLLATE NOCASE ASC, model COLLATE NOCASE ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (make, model, profile_raw, range_raw) in rows {
+        out.push(CameraDefaultRecord {
+            make,
+            model,
+            color_profile: parse_color_profile_db(&profile_raw)?,
+            wb_range: parse_wb_range_db(&range_raw)?,
+        });
+    }
+    Ok(out)
+}
+
+fn set_camera_default_tx(
+    connection: &mut Connection,
+    record: &CameraDefaultRecord,
+) -> Result<Vec<CameraDefaultRecord>, SettingsError> {
+    let make = record.make.trim();
+    let model = record.model.trim();
+    if model.is_empty() {
+        return Err(SettingsError::Invalid(
+            "camera model cannot be empty".to_string(),
+        ));
+    }
+    let transaction = connection.transaction()?;
+    // Remove any case-variant duplicate before inserting canonical trimmed pair.
+    transaction.execute(
+        "DELETE FROM camera_defaults WHERE lower(make) = lower(?1) AND lower(model) = lower(?2)",
+        params![make, model],
+    )?;
+    transaction.execute(
+        "INSERT INTO camera_defaults (make, model, color_profile, wb_range)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            make,
+            model,
+            color_profile_to_db(record.color_profile),
+            wb_range_to_db(record.wb_range),
+        ],
+    )?;
+    transaction.commit()?;
+    load_camera_defaults(connection)
+}
+
+fn remove_camera_default_tx(
+    connection: &mut Connection,
+    make: &str,
+    model: &str,
+) -> Result<Vec<CameraDefaultRecord>, SettingsError> {
+    let make = make.trim();
+    let model = model.trim();
+    connection.execute(
+        "DELETE FROM camera_defaults WHERE lower(make) = lower(?1) AND lower(model) = lower(?2)",
+        params![make, model],
+    )?;
+    load_camera_defaults(connection)
 }
 
 fn load_import_history(
@@ -1228,6 +1410,26 @@ fn settings_worker(
                     }
                 }
             }
+            Request::SetCameraDefault(record) => {
+                match set_camera_default_tx(&mut connection, &record) {
+                    Ok(defaults) => {
+                        let _ = updates.send(SettingsUpdate::CameraDefaultsUpdated(defaults));
+                    }
+                    Err(error) => {
+                        let _ = updates.send(SettingsUpdate::CameraDefaultError(error.to_string()));
+                    }
+                }
+            }
+            Request::RemoveCameraDefault { make, model } => {
+                match remove_camera_default_tx(&mut connection, &make, &model) {
+                    Ok(defaults) => {
+                        let _ = updates.send(SettingsUpdate::CameraDefaultsUpdated(defaults));
+                    }
+                    Err(error) => {
+                        let _ = updates.send(SettingsUpdate::CameraDefaultError(error.to_string()));
+                    }
+                }
+            }
             Request::Shutdown => {
                 flush(&mut connection, pending.take(), &updates);
                 return;
@@ -1807,6 +2009,81 @@ mod tests {
 
         let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
         assert!(loaded.smart_collections.is_empty());
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn camera_defaults_migrate_from_v8_and_round_trip() {
+        let path = temporary_database();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        import_include_subfolders INTEGER NOT NULL DEFAULT 0,
+                        import_raw_only INTEGER NOT NULL DEFAULT 0,
+                        library_sort TEXT NOT NULL,
+                        library_sort_asc INTEGER NOT NULL DEFAULT 0,
+                        lensfun_dir BLOB,
+                        export_dir BLOB,
+                        export_same_as_original INTEGER NOT NULL DEFAULT 0,
+                        export_quality INTEGER NOT NULL DEFAULT 90,
+                        export_max_long_edge INTEGER,
+                        export_dpi INTEGER,
+                        export_remove_metadata INTEGER NOT NULL DEFAULT 0,
+                        export_remove_gps INTEGER NOT NULL DEFAULT 0,
+                        export_collision TEXT NOT NULL DEFAULT 'auto_rename'
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    PRAGMA user_version = 8;",
+                )
+                .unwrap();
+            connection.execute_batch(IMPORT_HISTORY_SCHEMA_SQL).unwrap();
+            connection.execute_batch(COLLECTIONS_SCHEMA_SQL).unwrap();
+            connection.execute_batch(SMART_COLLECTIONS_SCHEMA_SQL).unwrap();
+        }
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert!(loaded.camera_defaults.is_empty());
+
+        worker.set_camera_default(CameraDefaultRecord {
+            make: "SONY".to_string(),
+            model: "ILCE-6000".to_string(),
+            color_profile: ColorProfile::RawSensorIdentity,
+            wb_range: WbRange::Wide,
+        });
+        // Case-variant upsert updates instead of duplicating.
+        worker.set_camera_default(CameraDefaultRecord {
+            make: "Sony".to_string(),
+            model: "ilce-6000".to_string(),
+            color_profile: ColorProfile::RawSensorIdentity,
+            wb_range: WbRange::Standard,
+        });
+        drop(worker);
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.camera_defaults.len(), 1);
+        let found = find_camera_default(&loaded.camera_defaults, "SONY", "ILCE-6000").unwrap();
+        assert_eq!(found.color_profile, ColorProfile::RawSensorIdentity);
+        assert_eq!(found.wb_range, WbRange::Standard);
+        assert_eq!(found.display_name(), "Sony ilce-6000");
+
+        worker.remove_camera_default("SONY".to_string(), "ILCE-6000".to_string());
+        drop(worker);
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert!(loaded.camera_defaults.is_empty());
         drop(worker);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

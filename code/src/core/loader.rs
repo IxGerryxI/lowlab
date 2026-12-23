@@ -69,6 +69,14 @@ pub struct RawMetadata {
     /// Subject/focus distance in meters when recorded in EXIF; `None` lets
     /// Lensfun vignetting fall back to its standard 1000 m infinity default.
     pub focus_distance: Option<f32>,
+    /// True for floating-point LinearRaw DNGs (e.g. HDR/Focus stacks) that
+    /// carry genuine unclipped HDR headroom (`> 1.0`) rather than integer
+    /// sensor saturation at `1.0`.
+    pub is_hdr_float: bool,
+    /// Per-channel `[R, G, B]` sensor linearity / saturation ceiling in
+    /// LowLab's decoded `f32` camera-linear buffer (`0.65..=1.0`), derived from
+    /// LibRaw's `linear_max`, `black`/`cblack`, and post-process `maximum`.
+    pub sensor_clip: [f32; 3],
     /// GPS coordinates extracted by LibRaw; `None` when the file has no
     /// GPS data.
     pub gps: Option<rsraw::GpsInfo>,
@@ -380,6 +388,7 @@ fn load_raw_camera_linear(path: &Path, half_size: bool) -> Result<LoadedRaw, Loa
                 }
             })?
         {
+            metadata.is_hdr_float = true;
             return Ok(LoadedRaw {
                 path: path.to_path_buf(),
                 metadata,
@@ -394,12 +403,22 @@ fn load_raw_camera_linear(path: &Path, half_size: bool) -> Result<LoadedRaw, Loa
         message: error.to_string(),
     })?;
 
+    // Snapshot pre-subtraction black levels and per-channel `linear_max` before
+    // `process()` runs `subtract_black_internal()` (which zeroes `black`/`cblack`
+    // while leaving `linear_max` in raw pre-subtraction ADC units).
+    let (pre_black, linear_max) = snapshot_pre_black_and_linear_max(&raw);
+
     let processed = raw
         .process::<BIT_DEPTH_16>()
         .map_err(|error| LoadError::Decode {
             path: path.to_path_buf(),
             message: error.to_string(),
         })?;
+
+    // After `scale_colors()`, `color.maximum` is the exact denominator LibRaw
+    // divided every black-subtracted pixel by (`scale_mul = 65535.0 / maximum`).
+    let effective_max = raw.as_ref().color.maximum;
+    metadata.sensor_clip = compute_sensor_clip(pre_black, linear_max, effective_max);
 
     let image = convert_to_linear_rgb(&processed).ok_or_else(|| LoadError::Decode {
         path: path.to_path_buf(),
@@ -526,6 +545,8 @@ pub fn read_raw_metadata(raw: &RawImage, exif: ImageMetadata) -> RawMetadata {
             value => Some(value),
         },
         focus_distance: None,
+        is_hdr_float: false,
+        sensor_clip: [1.0, 1.0, 1.0],
         gps,
     }
 }
@@ -969,6 +990,72 @@ fn convert_to_linear_rgb(
     LinearRgbImage::new(width, height, data)
 }
 
+fn snapshot_pre_black_and_linear_max(raw: &RawImage) -> ([u32; 4], [i64; 4]) {
+    let color = &raw.as_ref().color;
+    let base_black = color.black;
+    let pattern_w = color.cblack[4] as usize;
+    let pattern_h = color.cblack[5] as usize;
+    let pattern_len = pattern_w.saturating_mul(pattern_h);
+    let pattern_avg = if pattern_len > 0 && 6 + pattern_len <= color.cblack.len() {
+        let sum: u64 = color.cblack[6..6 + pattern_len]
+            .iter()
+            .map(|&v| u64::from(v))
+            .sum();
+        (sum / pattern_len as u64) as u32
+    } else {
+        0
+    };
+    let pre_black = [
+        base_black
+            .saturating_add(color.cblack[0])
+            .saturating_add(pattern_avg),
+        base_black
+            .saturating_add(color.cblack[1])
+            .saturating_add(pattern_avg),
+        base_black
+            .saturating_add(color.cblack[2])
+            .saturating_add(pattern_avg),
+        base_black
+            .saturating_add(color.cblack[3])
+            .saturating_add(pattern_avg),
+    ];
+    let linear_max: [i64; 4] = color.linear_max;
+    (pre_black, linear_max)
+}
+
+/// Computes the normalized `[0.65..=1.0]` per-channel `[R, G, B]` sensor
+/// saturation ceiling in LowLab's decoded `f32` camera-linear buffer from
+/// LibRaw's pre-process `(pre_black, linear_max)` and post-process
+/// `effective_max` (`color.maximum` after `scale_colors()`).
+fn compute_sensor_clip(
+    pre_black: [u32; 4],
+    linear_max: [i64; 4],
+    effective_max: u32,
+) -> [f32; 3] {
+    if effective_max == 0 {
+        return [1.0, 1.0, 1.0];
+    }
+    let denom = effective_max as f32;
+    let chan_clip = |idx: usize| -> f32 {
+        let lmax = linear_max[idx];
+        let blk = i64::from(pre_black[idx]);
+        if lmax > blk {
+            ((lmax - blk) as f32 / denom).clamp(0.65, 1.0)
+        } else {
+            1.0
+        }
+    };
+    let r = chan_clip(0);
+    let g1 = chan_clip(1);
+    let g = if linear_max[3] > i64::from(pre_black[3]) {
+        g1.min(chan_clip(3))
+    } else {
+        g1
+    };
+    let b = chan_clip(2);
+    [r, g, b]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,6 +1232,34 @@ mod tests {
             altitude: 200.0,
         };
         assert!(has_gps_coordinates(&valid));
+    }
+
+    #[test]
+    fn compute_sensor_clip_handles_nikon_canon_sony_and_fallback() {
+        // Nikon Z default (open.cpp: maximum / 1.07 = 15311, black = 1008, effective_max = 15375).
+        let nikon = compute_sensor_clip([1008; 4], [15311; 4], 15375);
+        for c in nikon {
+            assert!((c - 0.9303).abs() < 1e-3, "unexpected nikon clip {c}");
+        }
+
+        // Canon SpecularWhiteLevel (13500, black = 2048, effective_max = 13152).
+        let canon = compute_sensor_clip([2048; 4], [13500; 4], 13152);
+        for c in canon {
+            assert!((c - 0.8707).abs() < 1e-3, "unexpected canon clip {c}");
+        }
+
+        // Sony asymmetric 3-channel + G2 lower than G1 -> takes min(G1, G2).
+        let sony = compute_sensor_clip([512; 4], [15000, 15400, 15200, 14900], 15871);
+        assert!((sony[0] - (14488.0 / 15871.0)).abs() < 1e-4);
+        assert!((sony[1] - (14388.0 / 15871.0)).abs() < 1e-4);
+        assert!((sony[2] - (14688.0 / 15871.0)).abs() < 1e-4);
+
+        // Missing linear_max or zero effective_max falls back safely to 1.0.
+        assert_eq!(compute_sensor_clip([512; 4], [0; 4], 15871), [1.0, 1.0, 1.0]);
+        assert_eq!(compute_sensor_clip([512; 4], [15000; 4], 0), [1.0, 1.0, 1.0]);
+
+        // Clamps absurdly low MakerNote values safely at 0.65.
+        assert_eq!(compute_sensor_clip([500; 4], [1000; 4], 15000), [0.65, 0.65, 0.65]);
     }
 
     /// Smoke test on a real RAW file. Ignored by default (needs the file);

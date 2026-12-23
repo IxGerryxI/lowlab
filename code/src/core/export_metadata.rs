@@ -807,6 +807,8 @@ mod tests {
             focal_len: 50.0,
             focal_len_35mm_equiv: Some(50),
             focus_distance: None,
+            is_hdr_float: false,
+            sensor_clip: [1.0, 1.0, 1.0],
             gps: Some(rsraw::GpsInfo {
                 latitude: [47.0, 36.0, 22.5],
                 longitude: [-122.0, -19.0, -55.0],

@@ -588,6 +588,13 @@ impl ColorProfile {
             Self::RawSensorIdentity => "Raw Sensor (Full-Spectrum)",
         }
     }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::CameraDefault => "Camera",
+            Self::RawSensorIdentity => "Raw Sensor",
+        }
+    }
 }
 
 fn is_default_color_profile(profile: &ColorProfile) -> bool {
@@ -634,6 +641,12 @@ pub struct NormalizationState {
     pub wb_range: WbRange,
     #[serde(default, skip_serializing_if = "is_default_color_profile")]
     pub color_profile: ColorProfile,
+    /// Marks an explicit per-photo `color_profile` choice (for example, choosing
+    /// `CameraDefault` with a hot-mirror filter on a body whose per-camera
+    /// default is `RawSensorIdentity`), preventing dynamic camera defaults from
+    /// overriding it on reopen or export. Omitted from TOML when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub color_profile_explicit: bool,
     pub contrast: f32,
     pub highlights: f32,
     pub shadows: f32,
@@ -647,6 +660,21 @@ pub struct NormalizationState {
 impl NormalizationState {
     pub fn is_neutral(&self) -> bool {
         *self == Self::default()
+    }
+
+    pub fn from_camera_default(color_profile: ColorProfile, wb_range: WbRange) -> Self {
+        Self {
+            color_profile,
+            wb_range,
+            ..Self::default()
+        }
+    }
+
+    pub fn from_camera_default_opt(default: Option<(ColorProfile, WbRange)>) -> Self {
+        match default {
+            Some((profile, range)) => Self::from_camera_default(profile, range),
+            None => Self::default(),
+        }
     }
 
     pub fn validate(&self) -> Result<(), SidecarError> {
@@ -1874,7 +1902,8 @@ pub struct AdjustmentPasteMask {
     pub crop: bool,
     pub spots: bool,
     pub negative: bool,
-    pub normalization: bool,
+    pub wb_and_profile: bool,
+    pub exposure_and_tone: bool,
     pub color_and_preset: bool,
     pub masks: bool,
     pub effects: bool,
@@ -1887,7 +1916,8 @@ impl Default for AdjustmentPasteMask {
             crop: false,
             spots: false,
             negative: true,
-            normalization: true,
+            wb_and_profile: true,
+            exposure_and_tone: true,
             color_and_preset: true,
             masks: false,
             effects: true,
@@ -1902,7 +1932,8 @@ impl AdjustmentPasteMask {
             crop: true,
             spots: true,
             negative: true,
-            normalization: true,
+            wb_and_profile: true,
+            exposure_and_tone: true,
             color_and_preset: true,
             masks: true,
             effects: true,
@@ -1914,7 +1945,8 @@ impl AdjustmentPasteMask {
             || self.crop
             || self.spots
             || self.negative
-            || self.normalization
+            || self.wb_and_profile
+            || self.exposure_and_tone
             || self.color_and_preset
             || self.masks
             || self.effects
@@ -1929,6 +1961,37 @@ impl AdjustmentState {
             && self.masks.is_neutral()
             && self.effects.is_neutral()
             && self.preset.is_none()
+    }
+
+    /// Returns `true` when every step matches neutral except Step 2 matching
+    /// the camera's configured default `(ColorProfile, WbRange)` baseline.
+    pub fn is_neutral_for_camera_default(
+        &self,
+        camera_default: Option<(ColorProfile, WbRange)>,
+    ) -> bool {
+        let baseline = NormalizationState::from_camera_default_opt(camera_default);
+        self.technical.is_neutral()
+            && self.normalization == baseline
+            && self.color.is_neutral()
+            && self.masks.is_neutral()
+            && self.effects.is_neutral()
+            && self.preset.is_none()
+    }
+
+    /// Returns the adjustment snapshot to persist into a `.lowlab` sidecar:
+    /// photos reset back to their camera-default baseline serialize as neutral
+    /// (clearing `"Edited"` in Library), whereas any edited photo materializes
+    /// its active `(color_profile, wb_range)` so changing camera defaults later
+    /// never alters past edits.
+    pub fn for_sidecar_save(
+        &self,
+        camera_default: Option<(ColorProfile, WbRange)>,
+    ) -> AdjustmentState {
+        if self.is_neutral_for_camera_default(camera_default) {
+            AdjustmentState::default()
+        } else {
+            self.clone()
+        }
     }
 
     /// Replaces every component enabled in `mask` with a clone from `source`,
@@ -1947,8 +2010,24 @@ impl AdjustmentState {
         if mask.negative {
             self.technical.negative = source.technical.negative.clone();
         }
-        if mask.normalization {
-            self.normalization = source.normalization.clone();
+        if mask.wb_and_profile {
+            self.normalization.wb_custom_mul = source.normalization.wb_custom_mul;
+            self.normalization.wb_temperature = source.normalization.wb_temperature;
+            self.normalization.wb_tint = source.normalization.wb_tint;
+            self.normalization.wb_range = source.normalization.wb_range;
+            self.normalization.color_profile = source.normalization.color_profile;
+            self.normalization.color_profile_explicit = source.normalization.color_profile_explicit;
+        }
+        if mask.exposure_and_tone {
+            self.normalization.exposure_ev = source.normalization.exposure_ev;
+            self.normalization.contrast = source.normalization.contrast;
+            self.normalization.highlights = source.normalization.highlights;
+            self.normalization.shadows = source.normalization.shadows;
+            self.normalization.whites = source.normalization.whites;
+            self.normalization.blacks = source.normalization.blacks;
+            self.normalization.texture = source.normalization.texture;
+            self.normalization.clarity = source.normalization.clarity;
+            self.normalization.dehaze = source.normalization.dehaze;
         }
         if mask.color_and_preset {
             self.color = source.color.clone();
@@ -3351,5 +3430,101 @@ mod tests {
         assert_eq!(sidecar.metadata.cull_flag, CullFlag::Green);
         assert_eq!(sidecar.metadata.group_id, Some(gid));
         assert!(sidecar.metadata.group_cover);
+    }
+
+    #[test]
+    fn paste_step2_splits_wb_profile_from_exposure_and_tone() {
+        let mut source = AdjustmentState::default();
+        source.normalization.color_profile = ColorProfile::RawSensorIdentity;
+        source.normalization.wb_range = WbRange::Wide;
+        source.normalization.wb_custom_mul = Some([0.2, 1.0, 2.2]);
+        source.normalization.wb_temperature = 15.0;
+        source.normalization.wb_tint = -10.0;
+        source.normalization.exposure_ev = 1.5;
+        source.normalization.contrast = 25.0;
+        source.normalization.dehaze = 12.0;
+
+        let mut target = AdjustmentState::default();
+        target.normalization.exposure_ev = -0.5;
+        target.normalization.highlights = -20.0;
+
+        let wb_only = AdjustmentPasteMask {
+            lens: false,
+            crop: false,
+            spots: false,
+            negative: false,
+            wb_and_profile: true,
+            exposure_and_tone: false,
+            color_and_preset: false,
+            masks: false,
+            effects: false,
+        };
+        target.apply_paste(&source, wb_only);
+        assert_eq!(target.normalization.color_profile, ColorProfile::RawSensorIdentity);
+        assert_eq!(target.normalization.wb_range, WbRange::Wide);
+        assert_eq!(target.normalization.wb_custom_mul, Some([0.2, 1.0, 2.2]));
+        assert_eq!(target.normalization.wb_temperature, 15.0);
+        assert_eq!(target.normalization.wb_tint, -10.0);
+        assert_eq!(target.normalization.exposure_ev, -0.5);
+        assert_eq!(target.normalization.highlights, -20.0);
+        assert_eq!(target.normalization.contrast, 0.0);
+
+        let exp_only = AdjustmentPasteMask {
+            wb_and_profile: false,
+            exposure_and_tone: true,
+            ..wb_only
+        };
+        let mut target2 = AdjustmentState::default();
+        target2.normalization.wb_temperature = -30.0;
+        target2.apply_paste(&source, exp_only);
+        assert_eq!(target2.normalization.wb_temperature, -30.0);
+        assert_eq!(target2.normalization.color_profile, ColorProfile::CameraDefault);
+        assert_eq!(target2.normalization.exposure_ev, 1.5);
+        assert_eq!(target2.normalization.contrast, 25.0);
+        assert_eq!(target2.normalization.dehaze, 12.0);
+    }
+
+    #[test]
+    fn color_profile_explicit_and_camera_default_save_semantics() {
+        let directory = temp_dir();
+        let path = directory.join("hotmirror.NEF.lowlab");
+        let cam_default = Some((ColorProfile::RawSensorIdentity, WbRange::Wide));
+
+        // Unedited photo inheriting camera default serializes back to neutral.
+        let mut inherited = AdjustmentState {
+            normalization: NormalizationState::from_camera_default(
+                ColorProfile::RawSensorIdentity,
+                WbRange::Wide,
+            ),
+            ..AdjustmentState::default()
+        };
+        assert!(inherited.is_neutral_for_camera_default(cam_default));
+        assert!(inherited.for_sidecar_save(cam_default).is_neutral());
+
+        // Adding an exposure edit materializes the inherited RawSensor + Wide.
+        inherited.normalization.exposure_ev = 0.4;
+        assert!(!inherited.is_neutral_for_camera_default(cam_default));
+        let materialized = inherited.for_sidecar_save(cam_default);
+        assert_eq!(materialized.normalization.color_profile, ColorProfile::RawSensorIdentity);
+        assert_eq!(materialized.normalization.wb_range, WbRange::Wide);
+
+        // Explicit Camera override (hot-mirror filter) round-trips in TOML.
+        let mut sidecar = ImageSidecar::new();
+        sidecar.active_edit_mut().unwrap().adjustments.normalization.color_profile_explicit = true;
+        assert!(sidecar.has_edits());
+        write_sidecar(&path, &sidecar).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("color_profile_explicit = true"));
+        let (loaded, _) = read_sidecar(&path).unwrap();
+        assert!(loaded.active_edit().unwrap().adjustments.normalization.color_profile_explicit);
+
+        // Normal sidecars omit color_profile_explicit from TOML.
+        let mut normal = ImageSidecar::new();
+        normal.active_edit_mut().unwrap().adjustments.normalization.exposure_ev = 0.25;
+        write_sidecar(&path, &normal).unwrap();
+        let raw_normal = fs::read_to_string(&path).unwrap();
+        assert!(!raw_normal.contains("color_profile_explicit"));
+
+        let _ = fs::remove_dir_all(directory);
     }
 }

@@ -33,18 +33,24 @@ use crate::core::import_history::{
     current_unix_secs, prune_entries_in_memory, select_recent_imports, ImportHistoryEntry,
 };
 use crate::core::index_worker::{IndexPhase, IndexProgress, IndexUpdate, IndexWorker};
+use crate::core::ir_profiles::{self, IrProfileDefinition};
 use crate::core::library_groups::{self, GroupMutation};
 use crate::core::library_index::IndexStats;
 use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::preset_worker::{PresetUpdate, PresetWorker};
 use crate::core::presets::{self, PresetDefinition};
-use crate::core::settings::{AppPreferences, LoadedSettings, SettingsUpdate, SettingsWorker};
+use crate::core::settings::{
+    find_camera_default, AppPreferences, CameraDefaultRecord, LoadedSettings, SettingsUpdate,
+    SettingsWorker,
+};
 use crate::core::sidecar::{
-    self, AdjustmentPasteMask, AdjustmentState, AppliedPreset, CullFlag, ImageSidecar,
+    self, AdjustmentPasteMask, AdjustmentState, AppliedPreset, ColorProfile, CullFlag,
+    ImageSidecar, WbRange,
 };
 use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
 use crate::core::stack_worker::{StackJobHandle, StackJobRequest, StackJobUpdate, StackMode};
-use crate::core::{AppState, LoadStatus, PollOutcome, PresetThumbJob, RenderMode};
+use crate::core::{AppState, LoadStatus, PollOutcome, PresetThumbJob, RenderMode, WbSampleSource};
+use crate::pipeline;
 use crate::ui::crop_overlay::{self, CropOverlayState};
 use crate::ui::cull::{CullOutcome, CullWorkspace};
 use crate::ui::develop::{
@@ -123,8 +129,10 @@ pub struct LowLabApp {
     preset_worker: Option<PresetWorker>,
     presets: Vec<PresetDefinition>,
     export_presets: Vec<ExportPresetDefinition>,
+    ir_profiles: Vec<IrProfileDefinition>,
     preset_dialog: PresetDialogState,
     wb_sample_in_flight: bool,
+    auto_wb_in_flight: bool,
     settings_open: bool,
     settings_dialog: SettingsDialogState,
     settings_worker: Option<SettingsWorker>,
@@ -132,6 +140,7 @@ pub struct LowLabApp {
     import_history: Vec<ImportHistoryEntry>,
     collections: Vec<CollectionRecord>,
     smart_collections: Vec<SmartCollectionRecord>,
+    camera_defaults: Vec<CameraDefaultRecord>,
     recent_import_files: Vec<PathBuf>,
     recent_imports_next_expiry: Option<i64>,
     settings_error: Option<String>,
@@ -181,6 +190,16 @@ pub struct LowLabApp {
     export_job: Option<RunningExport>,
     /// One-line status summary (import/export/WB/errors), shown in the footer.
     footer_message: Option<String>,
+    /// One-click undo payload offered in the footer after an extreme-IR
+    /// auto-switch from `Camera` to `Raw Sensor` + `Wide`.
+    footer_undo: Option<FooterUndoAction>,
+}
+
+struct FooterUndoAction {
+    path: PathBuf,
+    previous_profile: ColorProfile,
+    previous_wb_range: WbRange,
+    previous_explicit: bool,
 }
 
 struct RunningImport {
@@ -236,6 +255,7 @@ impl LowLabApp {
             import_history,
             collections,
             smart_collections,
+            camera_defaults,
         } = loaded_settings;
         egui_extras::install_image_loaders(&ctx);
         ctx.all_styles_mut(|style| {
@@ -326,8 +346,10 @@ impl LowLabApp {
             preset_worker,
             presets: presets::builtin_presets(),
             export_presets: export_presets::builtin_export_presets(),
+            ir_profiles: ir_profiles::builtin_ir_profiles(),
             preset_dialog: PresetDialogState::default(),
             wb_sample_in_flight: false,
+            auto_wb_in_flight: false,
             settings_open: false,
             settings_dialog: SettingsDialogState::default(),
             sidebar,
@@ -344,6 +366,7 @@ impl LowLabApp {
             import_history,
             collections,
             smart_collections,
+            camera_defaults,
             recent_import_files: initial_recent.files,
             recent_imports_next_expiry: initial_recent.next_expiry_at,
             index_worker,
@@ -355,6 +378,7 @@ impl LowLabApp {
             sidecar_generation: 0,
             active_sidecar: None,
             footer_message: settings_error.clone().or(sidecar_error),
+            footer_undo: None,
             settings_error,
             file_info: None,
             cull: None,
@@ -374,7 +398,11 @@ impl eframe::App for LowLabApp {
         self.dispatch_initial_file();
 
         match self.state.poll_worker() {
-            PollOutcome::NewImage | PollOutcome::PreviewUpdated { size_changed: true } => {
+            PollOutcome::NewImage => {
+                self.viewport.notify_new_image();
+                self.apply_camera_default_to_active_sidecar();
+            }
+            PollOutcome::PreviewUpdated { size_changed: true } => {
                 self.viewport.notify_new_image();
             }
             PollOutcome::PreviewUpdated {
@@ -384,7 +412,14 @@ impl eframe::App for LowLabApp {
         }
         if let Some(sample) = self.state.take_wb_sample() {
             self.wb_sample_in_flight = false;
+            self.auto_wb_in_flight = false;
+            let has_camera_matrix = self
+                .active_raw_metadata()
+                .map(|m| m.camera_to_srgb != pipeline::ColorMatrix::IDENTITY)
+                .unwrap_or(false);
             let mut applied = false;
+            let mut auto_switched = false;
+            let mut undo_payload = None;
             if let Some(active) = self
                 .active_sidecar
                 .as_mut()
@@ -392,25 +427,85 @@ impl eframe::App for LowLabApp {
             {
                 if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
                     if let Some(edit) = sidecar.active_edit_mut() {
-                        edit.adjustments.normalization.wb_custom_mul = Some(sample.multipliers);
-                        edit.adjustments.normalization.wb_temperature = 0.0;
-                        edit.adjustments.normalization.wb_tint = 0.0;
+                        let neg_active = edit.adjustments.technical.negative.is_active();
+                        let norm = &mut edit.adjustments.normalization;
+                        norm.wb_custom_mul = Some(sample.multipliers);
+                        norm.wb_temperature = 0.0;
+                        norm.wb_tint = 0.0;
+
+                        if pipeline::is_extreme_wb_cast(sample.multipliers)
+                            && norm.color_profile == ColorProfile::CameraDefault
+                            && has_camera_matrix
+                            && !neg_active
+                        {
+                            undo_payload = Some(FooterUndoAction {
+                                path: sample.path.clone(),
+                                previous_profile: norm.color_profile,
+                                previous_wb_range: norm.wb_range,
+                                previous_explicit: norm.color_profile_explicit,
+                            });
+                            norm.color_profile = ColorProfile::RawSensorIdentity;
+                            norm.wb_range = WbRange::Wide;
+                            norm.color_profile_explicit = false;
+                            auto_switched = true;
+                        }
                         applied = true;
                     }
                 }
             }
             if applied {
+                if auto_switched {
+                    self.wb_ui.request_full_spectrum_open(true);
+                    self.wb_ui.last_seen_profile = Some(ColorProfile::RawSensorIdentity);
+                    self.footer_undo = undo_payload;
+                    self.footer_message = Some(format!(
+                        "Extreme IR/UV cast detected · switched to Raw Sensor + Wide (R {:.2} · G {:.2} · B {:.2})",
+                        sample.multipliers[0], sample.multipliers[1], sample.multipliers[2],
+                    ));
+                } else {
+                    self.footer_undo = None;
+                    self.footer_message = Some(match sample.source {
+                        WbSampleSource::Auto => format!(
+                            "Auto WB · R {:.2} · G {:.2} · B {:.2}",
+                            sample.multipliers[0], sample.multipliers[1], sample.multipliers[2],
+                        ),
+                        WbSampleSource::Pipette => {
+                            let sensor_clip = self
+                                .active_raw_metadata()
+                                .map(|m| m.sensor_clip)
+                                .unwrap_or([1.0, 1.0, 1.0]);
+                            let quality =
+                                pipeline::classify_wb_sample(sample.sampled_rgb, sensor_clip);
+                            if let Some(channels) = quality.clipped_channel_names() {
+                                format!(
+                                    "WB sample clipped in {channels} — click a midtone neutral area or foliage · R {:.2} · G {:.2} · B {:.2}",
+                                    sample.multipliers[0],
+                                    sample.multipliers[1],
+                                    sample.multipliers[2],
+                                )
+                            } else if quality.near_black {
+                                format!(
+                                    "WB sample near black — click a brighter neutral area · R {:.2} · G {:.2} · B {:.2}",
+                                    sample.multipliers[0],
+                                    sample.multipliers[1],
+                                    sample.multipliers[2],
+                                )
+                            } else {
+                                format!(
+                                    "WB sampled · R {:.2} · G {:.2} · B {:.2} (linear {:.3}, {:.3}, {:.3})",
+                                    sample.multipliers[0],
+                                    sample.multipliers[1],
+                                    sample.multipliers[2],
+                                    sample.sampled_rgb[0],
+                                    sample.sampled_rgb[1],
+                                    sample.sampled_rgb[2],
+                                )
+                            }
+                        }
+                    });
+                }
                 self.dispatch_active_render(RenderMode::Final);
                 self.save_active_sidecar();
-                self.footer_message = Some(format!(
-                    "WB sampled · R {:.2} · G {:.2} · B {:.2} (linear {:.3}, {:.3}, {:.3})",
-                    sample.multipliers[0],
-                    sample.multipliers[1],
-                    sample.multipliers[2],
-                    sample.sampled_rgb[0],
-                    sample.sampled_rgb[1],
-                    sample.sampled_rgb[2],
-                ));
                 ctx.request_repaint();
             }
         }
@@ -575,6 +670,14 @@ impl eframe::App for LowLabApp {
                         self.footer_message = Some(format!("Smart Collection error: {error}"));
                         ctx.request_repaint();
                     }
+                    SettingsUpdate::CameraDefaultsUpdated(defaults) => {
+                        self.camera_defaults = defaults;
+                        ctx.request_repaint();
+                    }
+                    SettingsUpdate::CameraDefaultError(error) => {
+                        self.footer_message = Some(format!("Camera default error: {error}"));
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -603,6 +706,7 @@ impl eframe::App for LowLabApp {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let modal_open = self.settings_open
             || self.preset_dialog.open
+            || self.wb_ui.is_modal_open()
             || self.sidebar.is_modal_open()
             || self.library.is_modal_open()
             || self.library_dialog.is_open()
@@ -612,6 +716,25 @@ impl eframe::App for LowLabApp {
 
         if let Some(shortcut_target) = header::shortcut_workspace(root_ui.ctx(), modal_open) {
             self.navigate_to(shortcut_target, root_ui.ctx());
+        }
+
+        // Develop Step 2 `W` shortcut toggles the White Balance Pipette.
+        if !modal_open
+            && self.workspace == Workspace::Stage(Stage::Develop)
+            && self.develop_step == DevelopStep::ExposureWb
+            && self
+                .state
+                .current()
+                .is_some_and(|c| loader::is_raw_path(c.path()))
+            && !root_ui.ctx().egui_wants_keyboard_input()
+            && root_ui.ctx().input(|input| {
+                !input.modifiers.ctrl
+                    && !input.modifiers.command
+                    && !input.modifiers.alt
+                    && input.key_pressed(egui::Key::W)
+            })
+        {
+            self.wb_ui.wb_pipette_active = !self.wb_ui.wb_pipette_active;
         }
 
         let mut header_outcome = header::HeaderOutcome::default();
@@ -742,6 +865,36 @@ impl eframe::App for LowLabApp {
                     }
                     if let Some(message) = self.footer_message.as_ref() {
                         ui.label(egui::RichText::new(message).weak().small());
+                    }
+                    let can_undo_auto_switch = self.footer_undo.as_ref().is_some_and(|u| {
+                        self.state.current().map(|c| c.path()) == Some(u.path.as_path())
+                    });
+                    if can_undo_auto_switch && ui.small_button("Undo").clicked() {
+                        if let Some(undo) = self.footer_undo.take() {
+                            if let Some(active) = self
+                                .active_sidecar
+                                .as_mut()
+                                .filter(|a| a.path == undo.path)
+                            {
+                                if let ActiveSidecarState::Ready { sidecar, .. } =
+                                    &mut active.state
+                                {
+                                    if let Some(edit) = sidecar.active_edit_mut() {
+                                        edit.adjustments.normalization.color_profile =
+                                            undo.previous_profile;
+                                        edit.adjustments.normalization.wb_range =
+                                            undo.previous_wb_range;
+                                        edit.adjustments.normalization.color_profile_explicit =
+                                            undo.previous_explicit;
+                                        self.wb_ui.last_seen_profile = Some(undo.previous_profile);
+                                    }
+                                }
+                            }
+                            self.footer_message =
+                                Some("Reverted Color Profile to Camera (kept sampled WB)".to_string());
+                            self.dispatch_active_render(RenderMode::Final);
+                            self.save_active_sidecar();
+                        }
                     }
                 });
             });
@@ -1263,7 +1416,14 @@ impl eframe::App for LowLabApp {
                 self.preferences.lensfun_dir.as_deref(),
                 self.state.lens_db().map(std::sync::Arc::as_ref),
                 self.index_stats.as_ref(),
+                &self.camera_defaults,
             );
+            if let Some((make, model)) = settings_res.remove_camera_default {
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.remove_camera_default(make, model.clone());
+                    self.footer_message = Some(format!("Cleared camera default for {model}"));
+                }
+            }
             if settings_res.rebuild_index {
                 if let Some(worker) = self.index_worker.as_ref() {
                     worker.rebuild_all();
@@ -1292,6 +1452,7 @@ impl eframe::App for LowLabApp {
         if matches!(self.state.status(), LoadStatus::Loading { .. })
             || self.state.is_rendering()
             || self.wb_sample_in_flight
+            || self.auto_wb_in_flight
             || self.state.has_preset_thumbs_in_flight()
             || self.state.lens_db().is_none()
             || self.library.is_loading()
@@ -1923,6 +2084,7 @@ impl LowLabApp {
             lensfun_extra_dir: self.preferences.lensfun_dir.clone(),
             in_memory_adjustments,
             in_memory_gps,
+            camera_defaults: self.camera_defaults.clone(),
         };
         let wake_ctx = ctx.clone();
         match run_export(plan, request.settings, context, move || {
@@ -2968,8 +3130,10 @@ impl LowLabApp {
             self.left_sidebar_open = false;
         }
         self.exit_technical_tools(false);
-        self.wb_ui.wb_pipette_active = false;
+        self.wb_ui.reset_for_new_photo();
         self.wb_sample_in_flight = false;
+        self.auto_wb_in_flight = false;
+        self.footer_undo = None;
         self.masks_ui.reset_selection();
         self.exit_masks_overlay();
         self.cancel_presets_dialog_if_open();
@@ -3065,14 +3229,26 @@ impl LowLabApp {
                                 exists,
                                 save_error: None,
                             };
+                            self.apply_camera_default_to_active_sidecar();
+                            let effective_adjustments = self
+                                .active_sidecar
+                                .as_ref()
+                                .filter(|a| a.path == image)
+                                .and_then(|a| match &a.state {
+                                    ActiveSidecarState::Ready { sidecar, .. } => {
+                                        sidecar.active_edit().map(|e| e.adjustments.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(adjustments);
                             if self.workspace == Workspace::Stage(Stage::Develop)
                                 && self.state.requested_path() == Some(image.as_path())
                                 && loader::is_raw_path(&image)
-                                && !self.state.request_matches(&image, &adjustments)
+                                && !self.state.request_matches(&image, &effective_adjustments)
                             {
                                 // Render via cached preview (or fold into an
                                 // in-flight OpenFile) without re-decoding.
-                                self.state.render_adjustments(image, adjustments);
+                                self.state.render_adjustments(image, effective_adjustments);
                             }
                         }
                         Err(error) => active.state = ActiveSidecarState::Failed(error),
@@ -3290,7 +3466,68 @@ impl LowLabApp {
             .render_adjustments_with_overlay(path, adjustments, mode, overlay_mask_id);
     }
 
+    fn active_raw_metadata(&self) -> Option<&RawMetadata> {
+        let active_path = self.active_sidecar.as_ref().map(|a| a.path.as_path());
+        let current = self.state.current()?;
+        match &current.content {
+            LoadedContent::Raw {
+                path: raw_path,
+                metadata,
+                ..
+            } if active_path.is_none_or(|p| p == raw_path.as_path()) => Some(metadata),
+            _ => None,
+        }
+    }
+
+    fn active_camera_default(&self) -> Option<(ColorProfile, WbRange)> {
+        let meta = self.active_raw_metadata()?;
+        find_camera_default(&self.camera_defaults, &meta.image.make, &meta.image.model)
+            .map(|r| (r.color_profile, r.wb_range))
+    }
+
+    /// Dynamically applies the configured per-camera `(ColorProfile, WbRange)`
+    /// default in memory to an unedited / culled-only RAW in Develop without
+    /// writing a sidecar or marking the photo as `"Edited"` in Library.
+    fn apply_camera_default_to_active_sidecar(&mut self) {
+        if self.workspace != Workspace::Stage(Stage::Develop) {
+            return;
+        }
+        let Some((def_profile, def_range)) = self.active_camera_default() else {
+            return;
+        };
+        let Some(current_path) = self.state.current().map(|c| c.path().to_path_buf()) else {
+            return;
+        };
+        let mut applied_adjustments = None;
+        if let Some(active) = self
+            .active_sidecar
+            .as_mut()
+            .filter(|a| a.path == current_path)
+        {
+            if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                if !sidecar.has_edits() {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        if !edit.adjustments.normalization.color_profile_explicit
+                            && (edit.adjustments.normalization.color_profile != def_profile
+                                || edit.adjustments.normalization.wb_range != def_range)
+                        {
+                            edit.adjustments.normalization.color_profile = def_profile;
+                            edit.adjustments.normalization.wb_range = def_range;
+                            applied_adjustments = Some(edit.adjustments.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(adjustments) = applied_adjustments {
+            if !self.state.request_matches(&current_path, &adjustments) {
+                self.state.render_adjustments(current_path, adjustments);
+            }
+        }
+    }
+
     fn save_active_sidecar(&mut self) {
+        let cam_default = self.active_camera_default();
         let Some(active) = self.active_sidecar.as_ref() else {
             return;
         };
@@ -3298,8 +3535,11 @@ impl LowLabApp {
             return;
         };
         let path = active.path.clone();
+        let mut sidecar = sidecar.clone();
+        if let Some(edit) = sidecar.active_edit_mut() {
+            edit.adjustments = edit.adjustments.for_sidecar_save(cam_default);
+        }
         let has_edits = sidecar.has_edits();
-        let sidecar = sidecar.clone();
         self.library.apply_sidecar_edited(&path, has_edits);
         if let Some(worker) = self.sidecar_worker.as_ref() {
             worker.save(path, sidecar);
@@ -3312,16 +3552,20 @@ impl LowLabApp {
         path: Option<&Path>,
     ) -> DevelopUiResult {
         let step = self.develop_step;
-        let raw_metadata = self.file_info.as_ref().and_then(|info| {
-            let current = self.state.current()?;
-            match &current.content {
+        let raw_metadata = self
+            .state
+            .current()
+            .and_then(|current| match &current.content {
                 LoadedContent::Raw {
                     path: raw_path,
                     metadata,
                     ..
-                } if raw_path == &info.path => Some(metadata),
+                } if path.is_none_or(|p| p == raw_path.as_path()) => Some(metadata),
                 _ => None,
-            }
+            });
+        let camera_default = raw_metadata.and_then(|m| {
+            find_camera_default(&self.camera_defaults, &m.image.make, &m.image.model)
+                .map(|r| (r.color_profile, r.wb_range))
         });
         let tech_ctx = TechnicalContext {
             lens_db: self.state.lens_db().map(std::sync::Arc::as_ref),
@@ -3334,6 +3578,9 @@ impl LowLabApp {
                 .state
                 .current()
                 .and_then(|current| current.pre_crop_size()),
+            camera_default,
+            ir_profiles: &self.ir_profiles,
+            auto_wb_in_flight: self.auto_wb_in_flight,
         };
 
         let Some(path) = path else {
@@ -3457,6 +3704,63 @@ impl LowLabApp {
                 self.state.request_preset_thumbs(path, adjustments, jobs);
             } else {
                 self.preset_dialog.open_with(None, None);
+            }
+        }
+        if result.profile_manually_changed {
+            self.footer_undo = None;
+        }
+        if let Some((color_profile, wb_range)) = result.set_camera_default {
+            if let Some(meta) = self.active_raw_metadata() {
+                let record = CameraDefaultRecord {
+                    make: meta.image.make.trim().to_string(),
+                    model: meta.image.model.trim().to_string(),
+                    color_profile,
+                    wb_range,
+                };
+                let label = record.display_name();
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.set_camera_default(record);
+                }
+                self.footer_message = Some(format!(
+                    "Saved {} ({} WB) as default for {label}",
+                    color_profile.short_label(),
+                    wb_range.label()
+                ));
+            }
+        }
+        if result.clear_camera_default {
+            if let Some(meta) = self.active_raw_metadata() {
+                let make = meta.image.make.trim().to_string();
+                let model = meta.image.model.trim().to_string();
+                if let Some(worker) = self.settings_worker.as_ref() {
+                    worker.remove_camera_default(make, model.clone());
+                }
+                self.footer_message = Some(format!("Cleared camera default for {model}"));
+            }
+        }
+        if let Some(input) = result.save_ir_profile {
+            if let Some(worker) = self.preset_worker.as_ref() {
+                worker.save_ir_profile(input);
+            }
+        }
+        if let Some((id, path)) = result.delete_ir_profile {
+            if let Some(worker) = self.preset_worker.as_ref() {
+                worker.delete_ir_profile(id, path);
+            }
+        }
+        if result.auto_wb {
+            let info = self
+                .active_sidecar
+                .as_ref()
+                .and_then(|active| match &active.state {
+                    ActiveSidecarState::Ready { sidecar, .. } => sidecar
+                        .active_edit()
+                        .map(|e| (active.path.clone(), e.adjustments.technical.clone())),
+                    _ => None,
+                });
+            if let Some((path, technical)) = info {
+                self.auto_wb_in_flight = true;
+                self.state.request_auto_white_balance(path, technical);
             }
         }
         if result.analyze_negative {
@@ -3596,6 +3900,49 @@ impl LowLabApp {
                             }
                             self.footer_message =
                                 Some(format!("Could not delete export preset: {error}"));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                PresetUpdate::IrProfilesLoaded { profiles, warning } => {
+                    self.ir_profiles = profiles;
+                    if let Some(msg) = warning {
+                        self.footer_message = Some(format!("IR filter presets: {msg}"));
+                    }
+                    ctx.request_repaint();
+                }
+                PresetUpdate::IrProfileSaved(Ok(def)) => {
+                    let def = *def;
+                    let id = def.id.clone();
+                    let name = def.name.clone();
+                    self.ir_profiles.retain(|p| p.id != id);
+                    self.ir_profiles.push(def);
+                    self.ir_profiles.sort_by(|a, b| {
+                        b.builtin
+                            .cmp(&a.builtin)
+                            .then_with(|| {
+                                a.name
+                                    .to_ascii_lowercase()
+                                    .cmp(&b.name.to_ascii_lowercase())
+                            })
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    self.footer_message = Some(format!("Saved filter preset '{name}'"));
+                    ctx.request_repaint();
+                }
+                PresetUpdate::IrProfileSaved(Err(error)) => {
+                    self.footer_message = Some(format!("Could not save filter preset: {error}"));
+                    ctx.request_repaint();
+                }
+                PresetUpdate::IrProfileDeleted { id, result } => {
+                    match result {
+                        Ok(()) => {
+                            self.ir_profiles.retain(|p| p.id != id);
+                            self.footer_message = Some("Deleted filter preset".to_string());
+                        }
+                        Err(error) => {
+                            self.footer_message =
+                                Some(format!("Could not delete filter preset: {error}"));
                         }
                     }
                     ctx.request_repaint();
@@ -3749,6 +4096,13 @@ impl LowLabApp {
         embedded_rating: Option<u8>,
         modal_open: bool,
     ) -> SidecarUiResult {
+        let zoom = self.state.current().map(|_| {
+            sidecar_controls::DevelopZoomState {
+                zoom_percent: self.viewport.zoom_percent(),
+                is_fitted: self.viewport.is_fitted(),
+                is_one_to_one: self.viewport.is_one_to_one(),
+            }
+        });
         let Some(active) = self
             .active_sidecar
             .as_mut()
@@ -3761,6 +4115,7 @@ impl LowLabApp {
                 None,
                 None,
                 embedded_rating,
+                zoom,
             );
         };
         match &mut active.state {
@@ -3771,6 +4126,7 @@ impl LowLabApp {
                 None,
                 None,
                 embedded_rating,
+                zoom,
             ),
             ActiveSidecarState::Failed(error) => sidecar_controls::show_compact_bar(
                 ui,
@@ -3779,6 +4135,7 @@ impl LowLabApp {
                 Some(error),
                 None,
                 embedded_rating,
+                zoom,
             ),
             ActiveSidecarState::Ready {
                 sidecar,
@@ -3798,6 +4155,7 @@ impl LowLabApp {
                     None,
                     save_error.as_deref(),
                     embedded_rating,
+                    zoom,
                 );
                 result.changed |= shortcut_changed;
                 result
@@ -3806,6 +4164,11 @@ impl LowLabApp {
     }
 
     fn handle_sidecar_ui_result(&mut self, result: SidecarUiResult) {
+        match result.zoom_action {
+            Some(sidecar_controls::DevelopZoomAction::Fit) => self.viewport.zoom_to_fit(),
+            Some(sidecar_controls::DevelopZoomAction::OneToOne) => self.viewport.zoom_to_100(),
+            None => {}
+        }
         if !result.changed {
             return;
         }
@@ -4350,7 +4713,29 @@ impl LowLabApp {
                 }
 
                 if wb_pipette_overlay {
-                    let wb_res = wb_overlay::show(ui, &frame);
+                    let is_raw_sensor = self
+                        .active_sidecar
+                        .as_ref()
+                        .filter(|active| active.path == current_path)
+                        .and_then(|active| match &active.state {
+                            ActiveSidecarState::Ready { sidecar, .. } => sidecar
+                                .active_edit()
+                                .map(|e| {
+                                    e.adjustments.normalization.color_profile
+                                        == ColorProfile::RawSensorIdentity
+                                }),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    let wb_res = if is_raw_sensor {
+                        wb_overlay::show_with_hint(
+                            ui,
+                            &frame,
+                            "IR / Full-Spectrum WB · Click gray/clouds (590nm, IR Chrome) or sunlit foliage (720nm) · W / Esc or Right-click to exit",
+                        )
+                    } else {
+                        wb_overlay::show(ui, &frame)
+                    };
                     if wb_res.exit_requested {
                         self.wb_ui.wb_pipette_active = false;
                     }

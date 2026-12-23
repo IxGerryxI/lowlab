@@ -93,6 +93,138 @@ pub fn green_normalized_multipliers(mul: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Stop spans `(temp_stops, tint_stops)` for Step 2's relative WB sliders.
+pub const fn wb_range_stops(range: WbRange) -> (f32, f32) {
+    match range {
+        WbRange::Standard => (0.6, 0.25),
+        WbRange::Wide => (2.0, 1.0),
+    }
+}
+
+/// Rescales `(-100..=100)` Temperature and Tint slider positions when toggling
+/// between `WbRange::Standard` and `WbRange::Wide` so the effective WB
+/// multipliers do not jump visually.
+pub fn rescale_wb_sliders_for_range(
+    temperature: f32,
+    tint: f32,
+    from: WbRange,
+    to: WbRange,
+) -> (f32, f32) {
+    if from == to {
+        return (temperature, tint);
+    }
+    let (from_temp, from_tint) = wb_range_stops(from);
+    let (to_temp, to_tint) = wb_range_stops(to);
+    let next_temp = if temperature.is_finite() {
+        (temperature * (from_temp / to_temp)).clamp(-100.0, 100.0)
+    } else {
+        0.0
+    };
+    let next_tint = if tint.is_finite() {
+        (tint * (from_tint / to_tint)).clamp(-100.0, 100.0)
+    } else {
+        0.0
+    };
+    (next_temp, next_tint)
+}
+
+/// Returns `true` when `Wide`-range Temperature/Tint values fit losslessly
+/// inside `Standard` (`±0.6` / `±0.25` stops).
+pub fn wb_sliders_fit_standard(temperature: f32, tint: f32) -> bool {
+    if !temperature.is_finite() || !tint.is_finite() {
+        return true;
+    }
+    let (std_temp, std_tint) = wb_range_stops(WbRange::Standard);
+    let (wide_temp, wide_tint) = wb_range_stops(WbRange::Wide);
+    temperature.abs() <= 100.0 * (std_temp / wide_temp) + 1e-4
+        && tint.abs() <= 100.0 * (std_tint / wide_tint) + 1e-4
+}
+
+/// Ratio threshold (`max(R,G,B) / min(R,G,B)`) above which sampled multipliers
+/// are considered an extreme infrared/UV cast that benefits from `RawSensorIdentity`.
+pub const EXTREME_WB_RATIO_THRESHOLD: f32 = 4.0;
+
+/// Returns `true` when WB multipliers exhibit an extreme channel imbalance
+/// typical of 590nm–850nm IR or UV-pass filters.
+pub fn is_extreme_wb_cast(multipliers: [f32; 3]) -> bool {
+    if !multipliers.iter().all(|v| v.is_finite() && *v > 0.0) {
+        return false;
+    }
+    let min = multipliers.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = multipliers.iter().copied().fold(0.0f32, f32::max);
+    (max / min) > EXTREME_WB_RATIO_THRESHOLD
+}
+
+/// Quality diagnostics for a camera-linear WB sample patch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WbSampleQuality {
+    /// True for each channel (`[R, G, B]`) at or above linear highlight saturation (`>= 0.98`).
+    pub clipped_channels: [bool; 3],
+    /// True when the brightest sampled channel is near the black noise floor (`<= 0.002`).
+    pub near_black: bool,
+}
+
+impl WbSampleQuality {
+    #[cfg(test)]
+    pub fn any_clipped(self) -> bool {
+        self.clipped_channels.iter().any(|&c| c)
+    }
+
+    pub fn clipped_channel_names(self) -> Option<String> {
+        let names: Vec<&'static str> = ["Red", "Green", "Blue"]
+            .into_iter()
+            .zip(self.clipped_channels)
+            .filter_map(|(name, clipped)| clipped.then_some(name))
+            .collect();
+        if names.is_empty() {
+            None
+        } else {
+            Some(names.join("/"))
+        }
+    }
+}
+
+/// Evaluates whether a sampled camera-linear RGB patch was clipped (relative
+/// to the camera's per-channel `sensor_clip` ceiling) or near black.
+pub fn classify_wb_sample(sampled_rgb: [f32; 3], sensor_clip: [f32; 3]) -> WbSampleQuality {
+    let thresh = [
+        sanitize_clip_level(sensor_clip[0]) * 0.97,
+        sanitize_clip_level(sensor_clip[1]) * 0.97,
+        sanitize_clip_level(sensor_clip[2]) * 0.97,
+    ];
+    let clipped_channels = [
+        sampled_rgb[0] >= thresh[0],
+        sampled_rgb[1] >= thresh[1],
+        sampled_rgb[2] >= thresh[2],
+    ];
+    let max_val = sampled_rgb.iter().copied().fold(0.0f32, f32::max);
+    WbSampleQuality {
+        clipped_channels,
+        near_black: max_val <= 0.002,
+    }
+}
+
+fn sanitize_clip_level(level: f32) -> f32 {
+    if level.is_finite() {
+        level.clamp(0.65, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Computes the effective green-normalized WB multipliers (`G == 1.0`) after
+/// composing base multipliers with relative `Temperature` and `Tint` offsets.
+pub fn effective_green_normalized_multipliers(
+    camera_wb: [f32; 3],
+    custom_wb: Option<[f32; 3]>,
+    temperature: f32,
+    tint: f32,
+    range: WbRange,
+) -> [f32; 3] {
+    let eff = compute_white_balance_multipliers(camera_wb, custom_wb, temperature, tint, range);
+    green_normalized_multipliers(eff)
+}
+
 /// Composes headroom-normalized base WB multipliers (`custom_wb` if present,
 /// otherwise as-shot `camera_wb`) with relative `temperature` and `tint` slider
 /// offsets (`-100..=100`, neutral `0.0`).
@@ -126,10 +258,7 @@ pub fn compute_white_balance_multipliers(
         return base;
     }
 
-    let (temp_stops, tint_stops) = match range {
-        WbRange::Standard => (0.6_f32, 0.25_f32),
-        WbRange::Wide => (2.0_f32, 1.0_f32),
-    };
+    let (temp_stops, tint_stops) = wb_range_stops(range);
 
     // Positive temperature warms (boosts R, reduces B);
     // positive tint shifts toward magenta (boosts R & B, reduces G).
@@ -220,6 +349,80 @@ pub fn sample_white_balance_from_linear(
     Some((multipliers, sampled))
 }
 
+/// Computes automatic camera-linear white-balance multipliers using a
+/// strided, 20%-trimmed midtone grey-world neutralizer (ignoring clipped
+/// highlights `>= 0.96` and deep noise floor `<= 0.004`).
+///
+/// Designed to neutralize both normal visible-light RAWs and strongly tinted
+/// 590nm–850nm IR / UV camera-linear frames in `< 1 ms`.
+pub fn auto_white_balance_from_linear(image: &LinearRgbImage) -> Option<([f32; 3], [f32; 3])> {
+    if image.width == 0 || image.height == 0 {
+        return None;
+    }
+    let total_pixels = image.width.saturating_mul(image.height);
+    if total_pixels == 0 {
+        return None;
+    }
+    const TARGET_SAMPLES: usize = 16_384;
+    let stride = ((total_pixels as f64 / TARGET_SAMPLES as f64).sqrt().floor() as usize).max(1);
+    let est_cap = (image.width / stride + 1) * (image.height / stride + 1);
+
+    let mut mid_r = Vec::with_capacity(est_cap);
+    let mut mid_g = Vec::with_capacity(est_cap);
+    let mut mid_b = Vec::with_capacity(est_cap);
+    let mut all_r = Vec::new();
+    let mut all_g = Vec::new();
+    let mut all_b = Vec::new();
+
+    for y in (0..image.height).step_by(stride) {
+        let row = y * image.width;
+        for x in (0..image.width).step_by(stride) {
+            let base = (row + x) * 3;
+            let r = image.data[base];
+            let g = image.data[base + 1];
+            let b = image.data[base + 2];
+            if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                continue;
+            }
+            if r > 0.004 && g > 0.004 && b > 0.004 && r < 0.96 && g < 0.96 && b < 0.96 {
+                mid_r.push(r);
+                mid_g.push(g);
+                mid_b.push(b);
+            } else if r > 1e-5 || g > 1e-5 || b > 1e-5 {
+                all_r.push(r.max(0.0));
+                all_g.push(g.max(0.0));
+                all_b.push(b.max(0.0));
+            }
+        }
+    }
+
+    let (rs, gs, bs) = if mid_r.len() >= 64 || (mid_r.len() >= 4 && all_r.is_empty()) {
+        (&mut mid_r, &mut mid_g, &mut mid_b)
+    } else {
+        all_r.extend_from_slice(&mid_r);
+        all_g.extend_from_slice(&mid_g);
+        all_b.extend_from_slice(&mid_b);
+        if all_r.is_empty() {
+            return None;
+        }
+        (&mut all_r, &mut all_g, &mut all_b)
+    };
+
+    let sampled = [
+        trimmed_mean(rs),
+        trimmed_mean(gs),
+        trimmed_mean(bs),
+    ];
+    let floor = 1e-5_f32;
+    let inv = [
+        1.0 / sampled[0].max(floor),
+        1.0 / sampled[1].max(floor),
+        1.0 / sampled[2].max(floor),
+    ];
+    let multipliers = green_normalized_multipliers(inv);
+    Some((multipliers, sampled))
+}
+
 fn trimmed_mean(values: &mut [f32]) -> f32 {
     values.sort_by(|a, b| a.total_cmp(b));
     let n = values.len();
@@ -227,6 +430,70 @@ fn trimmed_mean(values: &mut [f32]) -> f32 {
     let slice = &values[trim..(n - trim)];
     let sum: f32 = slice.iter().copied().sum();
     sum / (slice.len().max(1) as f32)
+}
+
+/// Applies channel-level white-balance multipliers in place for standard
+/// integer-sensor RAWs using the camera's exact per-channel `sensor_clip`
+/// ceiling (`[R, G, B]` in `[0.65..=1.0]`, derived from LibRaw `linear_max`,
+/// `black`/`cblack`, and post-process `maximum`).
+///
+/// Prevents pink/magenta blown highlights (e.g., sunlit snow or clouds where
+/// Green clips at `linear_max` before Red and Blue) by smoothly lifting
+/// clipped channels (`raw[c] > 0.94 * sensor_clip[c]`) up toward
+/// `max(r_wb, g_wb, b_wb)` using a C1 smoothstep across `0.94..=0.99 * clip`.
+/// Unclipped pixels stay bit-for-bit identical, and unclipped channels on
+/// saturated highlights (red sunsets, blue skies, yellow flowers) are never
+/// lifted.
+///
+/// Color space: camera-linear RGB -> white-balanced camera-linear RGB.
+pub fn apply_white_balance_reconstructing_highlights(
+    image: &mut LinearRgbImage,
+    multipliers: [f32; 3],
+    sensor_clip: [f32; 3],
+) {
+    if multipliers == [1.0, 1.0, 1.0] {
+        return;
+    }
+    const KNEE_FACTOR: f32 = 0.94;
+    const CEIL_FACTOR: f32 = 0.99;
+
+    let clip = [
+        sanitize_clip_level(sensor_clip[0]),
+        sanitize_clip_level(sensor_clip[1]),
+        sanitize_clip_level(sensor_clip[2]),
+    ];
+    let knee = [
+        clip[0] * KNEE_FACTOR,
+        clip[1] * KNEE_FACTOR,
+        clip[2] * KNEE_FACTOR,
+    ];
+    let inv_span = [
+        1.0 / (clip[0] * (CEIL_FACTOR - KNEE_FACTOR)),
+        1.0 / (clip[1] * (CEIL_FACTOR - KNEE_FACTOR)),
+        1.0 / (clip[2] * (CEIL_FACTOR - KNEE_FACTOR)),
+    ];
+
+    for_each_pixel_chunk_mut(&mut image.data, None, |pixels, _| {
+        for pixel in pixels {
+            let raw = *pixel;
+            let mut wb = [
+                raw[0] * multipliers[0],
+                raw[1] * multipliers[1],
+                raw[2] * multipliers[2],
+            ];
+            if raw[0] > knee[0] || raw[1] > knee[1] || raw[2] > knee[2] {
+                let max_wb = wb[0].max(wb[1]).max(wb[2]);
+                for c in 0..3 {
+                    if raw[c] > knee[c] && wb[c] < max_wb {
+                        let u = ((raw[c] - knee[c]) * inv_span[c]).clamp(0.0, 1.0);
+                        let t = u * u * (3.0 - 2.0 * u);
+                        wb[c] += t * (max_wb - wb[c]);
+                    }
+                }
+            }
+            *pixel = wb;
+        }
+    });
 }
 
 /// Applies channel-level white-balance multipliers in place.
@@ -561,5 +828,173 @@ mod tests {
             muted_ratio > vivid_ratio,
             "expected muted boost ({muted_ratio}) > vivid boost ({vivid_ratio})"
         );
+    }
+
+    #[test]
+    fn rescale_wb_sliders_preserves_effective_multipliers() {
+        let cam_wb = [2.0, 1.0, 1.5];
+        let before = compute_white_balance_multipliers(
+            cam_wb,
+            None,
+            -100.0,
+            60.0,
+            WbRange::Standard,
+        );
+        let (wide_temp, wide_tint) =
+            rescale_wb_sliders_for_range(-100.0, 60.0, WbRange::Standard, WbRange::Wide);
+        assert!((wide_temp - (-30.0)).abs() < 1e-5);
+        assert!((wide_tint - 15.0).abs() < 1e-5);
+        assert!(wb_sliders_fit_standard(wide_temp, wide_tint));
+
+        let after = compute_white_balance_multipliers(
+            cam_wb,
+            None,
+            wide_temp,
+            wide_tint,
+            WbRange::Wide,
+        );
+        for i in 0..3 {
+            assert!(
+                (before[i] - after[i]).abs() < 1e-5,
+                "channel {i} jumped from {} to {}",
+                before[i],
+                after[i]
+            );
+        }
+
+        // Round-trip Wide -> Standard when within bounds.
+        let (std_temp, std_tint) =
+            rescale_wb_sliders_for_range(wide_temp, wide_tint, WbRange::Wide, WbRange::Standard);
+        assert!((std_temp - (-100.0)).abs() < 1e-4);
+        assert!((std_tint - 60.0).abs() < 1e-4);
+        assert!(!wb_sliders_fit_standard(-50.0, 0.0));
+        assert!(!wb_sliders_fit_standard(0.0, 40.0));
+    }
+
+    #[test]
+    fn auto_wb_neutralizes_ir_cast_and_ignores_clipped_highlights() {
+        // 16x16 synthetic 720nm IR frame: strong red cast (0.80, 0.16, 0.08)
+        // plus clipped highlight rows (1.0, 1.0, 1.0) and black border.
+        let mut data = Vec::with_capacity(16 * 16 * 3);
+        for y in 0..16 {
+            for x in 0..16 {
+                if y == 0 {
+                    data.extend_from_slice(&[1.0, 1.0, 1.0]);
+                } else if x == 0 {
+                    data.extend_from_slice(&[0.001, 0.001, 0.001]);
+                } else {
+                    data.extend_from_slice(&[0.80, 0.16, 0.08]);
+                }
+            }
+        }
+        let img = LinearRgbImage::new(16, 16, data).unwrap();
+        let (mul, sampled) = auto_white_balance_from_linear(&img).expect("auto WB");
+        assert!((sampled[0] - 0.80).abs() < 1e-4);
+        assert!((sampled[1] - 0.16).abs() < 1e-4);
+        assert!((sampled[2] - 0.08).abs() < 1e-4);
+        assert!((mul[0] - 0.20).abs() < 1e-4);
+        assert!((mul[1] - 1.0).abs() < 1e-4);
+        assert!((mul[2] - 2.0).abs() < 1e-4);
+        assert!(is_extreme_wb_cast(mul));
+    }
+
+    #[test]
+    fn extreme_wb_cast_and_sample_quality_classification() {
+        // Normal daylight & tungsten stay below 4.0x ratio.
+        assert!(!is_extreme_wb_cast([2.1, 1.0, 1.5]));
+        assert!(!is_extreme_wb_cast([1.2, 1.0, 2.8]));
+        // 590nm / 720nm / UV ratios exceed 4.0x.
+        assert!(is_extreme_wb_cast([0.22, 1.0, 1.9]));
+        assert!(is_extreme_wb_cast([0.15, 1.0, 4.5]));
+        assert!(!is_extreme_wb_cast([f32::NAN, 1.0, 1.0]));
+
+        let clipped = classify_wb_sample([0.99, 0.45, 0.20], [1.0, 1.0, 1.0]);
+        assert!(clipped.any_clipped());
+        assert!(!clipped.near_black);
+        assert_eq!(clipped.clipped_channel_names().as_deref(), Some("Red"));
+
+        // Nikon-style linear_max (~0.93) flags 0.91 as clipped too.
+        let nikon_clipped = classify_wb_sample([0.45, 0.91, 0.55], [0.93, 0.93, 0.93]);
+        assert_eq!(nikon_clipped.clipped_channel_names().as_deref(), Some("Green"));
+
+        let dark = classify_wb_sample([0.001, 0.0015, 0.0005], [1.0, 1.0, 1.0]);
+        assert!(!dark.any_clipped());
+        assert!(dark.near_black);
+    }
+
+    #[test]
+    fn white_balance_highlight_reconstruction_eliminates_pink_snow_and_preserves_colors() {
+        // Typical daylight camera WB: R=2.1, G=1.0, B=1.6 -> headroom-normalized [1.0, 0.476, 0.762].
+        let mul = normalize_white_balance_multipliers([2.1, 1.0, 1.6]);
+
+        // Pixel 0: unclipped bright snow (raw <= 0.94) -> untouched.
+        // Pixel 1: G-clipped neutral snow (1.4x G-clip).
+        // Pixel 2: G+B-clipped neutral snow (1.8x G-clip).
+        // Pixel 3: fully clipped snow ([1.0, 1.0, 1.0]).
+        // Pixel 4: saturated red sunset ([1.0, 0.15, 0.05]).
+        // Pixel 5: bright blue sky ([0.25, 0.85, 1.0]).
+        let mut img = LinearRgbImage::new(
+            6,
+            1,
+            vec![
+                0.42, 0.88, 0.55, // unclipped snow
+                0.6667, 1.0, 0.875, // G-clipped snow
+                0.8571, 1.0, 1.0, // G+B-clipped snow
+                1.0, 1.0, 1.0, // fully blown snow
+                1.0, 0.15, 0.05, // saturated red
+                0.25, 0.85, 1.0, // bright blue sky
+            ],
+        )
+        .unwrap();
+        let mut plain = img.clone();
+        apply_white_balance(&mut plain, mul, None);
+        apply_white_balance_reconstructing_highlights(&mut img, mul, [1.0, 1.0, 1.0]);
+
+        // 0. Unclipped pixel is bit-for-bit identical to plain WB.
+        assert_eq!(&img.data[0..3], &plain.data[0..3]);
+
+        // 1..=3. Clipped snow pixels are strictly neutral (R == G == B) and monotonic up to 1.0.
+        let p1 = &img.data[3..6];
+        let p2 = &img.data[6..9];
+        let p3 = &img.data[9..12];
+        assert!((p1[0] - p1[1]).abs() < 1e-3 && (p1[1] - p1[2]).abs() < 1e-3);
+        assert!((p2[0] - p2[1]).abs() < 1e-3 && (p2[1] - p2[2]).abs() < 1e-3);
+        assert!((p3[0] - 1.0).abs() < 1e-5 && (p3[1] - 1.0).abs() < 1e-5 && (p3[2] - 1.0).abs() < 1e-5);
+        assert!(p1[0] < p2[0] && p2[0] < p3[0]);
+
+        // 4. Saturated red preserves dark unclipped G and B channels.
+        assert_eq!(&img.data[12..15], &plain.data[12..15]);
+
+        // 5. Bright blue sky preserves unclipped R and G channels.
+        assert_eq!(&img.data[15..18], &plain.data[15..18]);
+    }
+
+    #[test]
+    fn white_balance_highlight_reconstruction_respects_per_channel_linear_max() {
+        let mul = normalize_white_balance_multipliers([2.1, 1.0, 1.6]);
+
+        // Nikon-style ceiling (0.930): snow clipped at G=0.930 (below old 0.96 threshold)
+        // must reconstruct to neutral white without needing Vignetting boost.
+        let mut nikon = LinearRgbImage::new(
+            2,
+            1,
+            vec![
+                0.65, 0.930, 0.85, // G-clipped at Nikon linear_max
+                0.930, 0.930, 0.930, // all 3 channels clipped at Nikon linear_max
+            ],
+        )
+        .unwrap();
+        apply_white_balance_reconstructing_highlights(&mut nikon, mul, [0.930, 0.930, 0.930]);
+        assert!((nikon.data[0] - nikon.data[1]).abs() < 1e-3);
+        assert!((nikon.data[3] - 0.930).abs() < 1e-5);
+        assert!((nikon.data[4] - 0.930).abs() < 1e-5);
+        assert!((nikon.data[5] - 0.930).abs() < 1e-5);
+
+        // Canon-style SpecularWhiteLevel ceiling (0.871): snow clipped at 0.871 reconstructs cleanly.
+        let mut canon = LinearRgbImage::new(1, 1, vec![0.871, 0.871, 0.871]).unwrap();
+        apply_white_balance_reconstructing_highlights(&mut canon, mul, [0.871, 0.871, 0.871]);
+        assert!((canon.data[0] - 0.871).abs() < 1e-5);
+        assert!((canon.data[1] - 0.871).abs() < 1e-5);
+        assert!((canon.data[2] - 0.871).abs() < 1e-5);
     }
 }

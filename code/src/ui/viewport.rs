@@ -32,6 +32,10 @@ pub struct ViewportState {
     /// Cleared when a new image arrives (or cropped output dimensions change)
     /// so the next frame fits it.
     fitted: bool,
+    /// Most recent image dimensions rendered in `show`.
+    last_image_size: Option<egui::Vec2>,
+    /// Most recent viewport rectangle allocated in `show`.
+    last_viewport_rect: Option<egui::Rect>,
 }
 
 impl ViewportState {
@@ -40,6 +44,8 @@ impl ViewportState {
             zoom: 1.0,
             center: egui::Pos2::ZERO,
             fitted: false,
+            last_image_size: None,
+            last_viewport_rect: None,
         }
     }
 
@@ -47,6 +53,56 @@ impl ViewportState {
     /// next `show` fits it.
     pub fn notify_new_image(&mut self) {
         self.fitted = false;
+        self.last_image_size = None;
+        self.last_viewport_rect = None;
+    }
+
+    /// Current zoom level expressed as a percentage (`100.0` = 1:1 preview pixels).
+    pub fn zoom_percent(&self) -> f32 {
+        self.zoom * 100.0
+    }
+
+    /// True when the viewport is currently centered and fitted to the screen.
+    pub fn is_fitted(&self) -> bool {
+        let (Some(image), Some(rect)) = (self.last_image_size, self.last_viewport_rect) else {
+            return !self.fitted;
+        };
+        if image.x <= 0.0 || image.y <= 0.0 {
+            return false;
+        }
+        let fit_zoom = Self::compute_fit_zoom(image, rect);
+        let expected_center = egui::pos2(image.x * 0.5, image.y * 0.5);
+        let zoom_close = (self.zoom - fit_zoom).abs() <= (fit_zoom * 0.015).max(1e-3);
+        let center_close = (self.center - expected_center).length() <= 2.0 / self.zoom.max(1e-3);
+        zoom_close && center_close
+    }
+
+    /// True when the viewport zoom is at 100% (`1:1` preview pixels).
+    pub fn is_one_to_one(&self) -> bool {
+        (self.zoom - 1.0).abs() < 0.005
+    }
+
+    /// Fits and recenters the image inside the viewport immediately.
+    pub fn zoom_to_fit(&mut self) {
+        if let (Some(image), Some(rect)) = (self.last_image_size, self.last_viewport_rect) {
+            self.fit_to_rect(image, rect);
+            self.fitted = true;
+        } else {
+            self.fitted = false;
+        }
+    }
+
+    /// Sets zoom to 100% (`1:1` preview pixels), keeping the current focus
+    /// point clamped inside the image bounds (or centered if no bounds exist yet).
+    pub fn zoom_to_100(&mut self) {
+        self.zoom = 1.0;
+        if let Some(image) = self.last_image_size {
+            self.center = egui::pos2(
+                self.center.x.clamp(0.0, image.x),
+                self.center.y.clamp(0.0, image.y),
+            );
+            self.fitted = true;
+        }
     }
 
     /// Renders the texture and handles zoom/pan interaction.
@@ -70,6 +126,8 @@ impl ViewportState {
         };
         let (response, painter) = ui.allocate_painter(ui.available_size_before_wrap(), sense);
         let rect = response.rect;
+        self.last_image_size = Some(image);
+        self.last_viewport_rect = Some(rect);
 
         if !self.fitted {
             self.fit_to_rect(image, rect);
@@ -97,15 +155,6 @@ impl ViewportState {
         let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         painter.image(texture_id, image_rect, full_uv, egui::Color32::WHITE);
 
-        // Zoom indicator overlay.
-        painter.text(
-            rect.left_top() + egui::vec2(6.0, 6.0),
-            egui::Align2::LEFT_TOP,
-            format!("{:.0}%", self.zoom * 100.0),
-            egui::FontId::monospace(12.0),
-            ui.visuals().weak_text_color(),
-        );
-
         if !overlay_active {
             response.on_hover_cursor(egui::CursorIcon::Grab);
         }
@@ -117,9 +166,13 @@ impl ViewportState {
         }
     }
 
-    fn fit_to_rect(&mut self, image: egui::Vec2, rect: egui::Rect) {
+    fn compute_fit_zoom(image: egui::Vec2, rect: egui::Rect) -> f32 {
         let fit_zoom = (rect.width() / image.x).min(rect.height() / image.y);
-        self.zoom = fit_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        fit_zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    }
+
+    fn fit_to_rect(&mut self, image: egui::Vec2, rect: egui::Rect) {
+        self.zoom = Self::compute_fit_zoom(image, rect);
         self.center = egui::pos2(image.x / 2.0, image.y / 2.0);
     }
 
@@ -192,5 +245,38 @@ impl ViewportState {
             self.center.x + (screen.x - rect.center().x) / self.zoom,
             self.center.y + (screen.y - rect.center().y) / self.zoom,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_to_fit_and_100_update_zoom_and_center() {
+        let mut vp = ViewportState::new();
+        let image = egui::vec2(2000.0, 1000.0);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        vp.last_image_size = Some(image);
+        vp.last_viewport_rect = Some(rect);
+        vp.zoom_to_fit();
+
+        assert!((vp.zoom_percent() - 50.0).abs() < 1e-3);
+        assert!(vp.is_fitted());
+        assert!(!vp.is_one_to_one());
+        assert_eq!(vp.center, egui::pos2(1000.0, 500.0));
+
+        // Pan off-screen, then snap to 100%: center clamps inside image bounds.
+        vp.center = egui::pos2(5000.0, -200.0);
+        vp.zoom_to_100();
+        assert!((vp.zoom_percent() - 100.0).abs() < 1e-3);
+        assert!(vp.is_one_to_one());
+        assert!(!vp.is_fitted());
+        assert_eq!(vp.center, egui::pos2(2000.0, 0.0));
+
+        // Fit recenters cleanly back to image midpoint.
+        vp.zoom_to_fit();
+        assert!(vp.is_fitted());
+        assert_eq!(vp.center, egui::pos2(1000.0, 500.0));
     }
 }

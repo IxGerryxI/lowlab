@@ -81,7 +81,56 @@ pub fn vertical_dots_menu<R>(
             content(menu_ui)
         });
     ui.spacing_mut().button_padding = original_padding;
-    response.on_hover_text("More options");
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("More options");
+    menu
+}
+
+/// Compact vertical three-dots (`⋮`) menu button with explicit enabled state,
+/// active accent highlight (e.g., when a per-camera default matches the active
+/// profile), pointer cursor, and custom tooltip.
+pub fn more_menu_button<R>(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    active: bool,
+    tooltip: &str,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<egui::InnerResponse<R>> {
+    let tint = if !enabled {
+        ui.visuals().weak_text_color()
+    } else if active {
+        ui.visuals().selection.stroke.color
+    } else {
+        ui.visuals().text_color()
+    };
+    let icon = svg_image(
+        "bytes://more-vertical.svg",
+        MORE_VERTICAL,
+        egui::vec2(15.0, 15.0),
+        tint,
+    );
+    let original_padding = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+    let button = egui::Button::image(icon)
+        .frame(false)
+        .min_size(egui::vec2(22.0, 22.0));
+    let menu = if enabled {
+        let (response, inner) =
+            egui::containers::menu::MenuButton::from_button(button).ui(ui, |menu_ui| {
+                menu_ui.style_mut().spacing.button_padding = original_padding;
+                content(menu_ui)
+            });
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tooltip);
+        inner
+    } else {
+        ui.add_enabled(false, button)
+            .on_disabled_hover_text(tooltip);
+        None
+    };
+    ui.spacing_mut().button_padding = original_padding;
     menu
 }
 

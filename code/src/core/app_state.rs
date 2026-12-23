@@ -14,17 +14,19 @@ use crate::core::lens_db::LensDatabase;
 use crate::core::loader::LoadedContent;
 use crate::core::sidecar::{AdjustmentState, TechnicalState};
 use crate::core::worker::{
-    MaskOverlayData, PresetThumbJob, RenderMode, WorkerHandle, WorkerRequest, WorkerResponse,
+    MaskOverlayData, PresetThumbJob, RenderMode, WbSampleSource, WorkerHandle, WorkerRequest,
+    WorkerResponse,
 };
 use crate::pipeline::Histogram;
 
-/// Result of a Step 2 White Balance Pipette sample computed on the worker
-/// thread directly from the post-Step-1 camera-linear buffer.
+/// Result of a Step 2 White Balance Pipette or Auto WB sample computed on the
+/// worker thread directly from the post-Step-1 camera-linear buffer.
 #[derive(Debug, Clone)]
 pub struct WbSample {
     pub path: PathBuf,
     pub multipliers: [f32; 3],
     pub sampled_rgb: [f32; 3],
+    pub source: WbSampleSource,
 }
 
 /// Result of a Step 1 Film Negative base pipette sample computed on the worker
@@ -418,7 +420,20 @@ impl AppState {
         }
     }
 
-    /// Consumes the latest completed WB pipette sample, if any.
+    /// Requests an off-UI-thread Auto WB pass computed from `post_step1`.
+    pub fn request_auto_white_balance(&mut self, path: PathBuf, technical: TechnicalState) {
+        self.wb_sample_generation = self.wb_sample_generation.wrapping_add(1);
+        let generation = self.wb_sample_generation;
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send_request(WorkerRequest::AutoWhiteBalance {
+                generation,
+                path,
+                technical,
+            });
+        }
+    }
+
+    /// Consumes the latest completed WB pipette or Auto WB sample, if any.
     pub fn take_wb_sample(&mut self) -> Option<WbSample> {
         self.pending_wb_sample.take()
     }
@@ -550,11 +565,13 @@ impl AppState {
                 path,
                 multipliers,
                 sampled_rgb,
+                source,
             } if generation == self.wb_sample_generation => {
                 self.pending_wb_sample = Some(WbSample {
                     path,
                     multipliers,
                     sampled_rgb,
+                    source,
                 });
             }
             WorkerResponse::NegativeBaseSampled {
@@ -834,6 +851,8 @@ mod tests {
                 focal_len: 50.0,
                 focal_len_35mm_equiv: None,
                 focus_distance: None,
+                is_hdr_float: false,
+                sensor_clip: [1.0, 1.0, 1.0],
                 gps: None,
             },
             preview_rgb: rgb,

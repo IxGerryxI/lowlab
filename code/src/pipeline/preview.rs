@@ -44,7 +44,8 @@ use crate::core::sidecar::{
 use crate::pipeline::blemish::apply_blemish_removal;
 use crate::pipeline::color::{
     apply_color_matrix, apply_saturation, apply_vibrance, apply_white_balance,
-    compute_white_balance_multipliers, resolve_color_matrix, ColorMatrix,
+    apply_white_balance_reconstructing_highlights, compute_white_balance_multipliers,
+    resolve_color_matrix, ColorMatrix,
 };
 use crate::pipeline::crop::apply_crop_and_straighten;
 use crate::pipeline::curves::apply_layered_curves;
@@ -114,6 +115,7 @@ pub fn apply_normalization_into(
     color_matrix: &ColorMatrix,
     normalization: &NormalizationState,
     negative_inverted: bool,
+    sensor_clip: Option<[f32; 3]>,
 ) -> LinearRgbImage {
     dst.clear();
     dst.extend_from_slice(&post_step1.data);
@@ -129,6 +131,7 @@ pub fn apply_normalization_into(
         color_matrix,
         normalization,
         negative_inverted,
+        sensor_clip,
     );
     working
 }
@@ -234,6 +237,7 @@ pub fn render_post_step1_into(
     camera_wb: [f32; 3],
     color_matrix: &ColorMatrix,
     adjustments: &AdjustmentState,
+    sensor_clip: Option<[f32; 3]>,
 ) -> Vec<u8> {
     scratch.clear();
     scratch.extend_from_slice(&post_step1.data);
@@ -251,6 +255,7 @@ pub fn render_post_step1_into(
         color_matrix,
         &adjustments.normalization,
         adjustments.technical.negative.is_active(),
+        sensor_clip,
     );
 
     apply_steps_3_4_and_5(&mut working, adjustments);
@@ -300,6 +305,7 @@ pub fn render_preview_into(
     camera_wb: [f32; 3],
     color_matrix: &ColorMatrix,
     adjustments: &AdjustmentState,
+    sensor_clip: Option<[f32; 3]>,
 ) -> Vec<u8> {
     let post_step1 = apply_technical_stage(source, &adjustments.technical, None, true, true);
     let stage2_input = post_step1.as_ref().unwrap_or(source);
@@ -309,6 +315,7 @@ pub fn render_preview_into(
         camera_wb,
         color_matrix,
         adjustments,
+        sensor_clip,
     )
 }
 
@@ -327,6 +334,7 @@ pub fn render_preview_into(
 ///   -> Step 5 (`Effects`: preset ⊕ user in working linear Rec.709/sRGB)
 ///   -> Optional linear-light downscale (`max_long_edge`, never upscales)
 ///   -> 8-bit sRGB output (`Vec<u8>`, `[width, height]`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_full_export_srgb(
     mut image: LinearRgbImage,
     camera_wb: [f32; 3],
@@ -334,6 +342,7 @@ pub fn render_full_export_srgb(
     lens_profile: Option<&ResolvedLensProfile>,
     adjustments: &AdjustmentState,
     max_long_edge: Option<u32>,
+    sensor_clip: Option<[f32; 3]>,
 ) -> (Vec<u8>, [usize; 2]) {
     if let Some(corrected) =
         apply_lens_correction(&image, &adjustments.technical.lens, lens_profile)
@@ -358,6 +367,7 @@ pub fn render_full_export_srgb(
         color_matrix,
         &adjustments.normalization,
         adjustments.technical.negative.is_active(),
+        sensor_clip,
     );
     apply_steps_3_4_and_5(&mut image, adjustments);
 
@@ -386,6 +396,7 @@ pub fn build_preset_thumb_base(
     color_matrix: &ColorMatrix,
     normalization: &NormalizationState,
     negative_inverted: bool,
+    sensor_clip: Option<[f32; 3]>,
 ) -> LinearRgbImage {
     let mut thumb = downscale_linear_to_max_edge(post_step1, PRESET_THUMB_MAX_EDGE);
     apply_normalization_stage(
@@ -394,6 +405,7 @@ pub fn build_preset_thumb_base(
         color_matrix,
         normalization,
         negative_inverted,
+        sensor_clip,
     );
     thumb
 }
@@ -451,6 +463,7 @@ pub(crate) fn apply_normalization_stage(
     color_matrix: &ColorMatrix,
     normalization: &NormalizationState,
     negative_inverted: bool,
+    sensor_clip: Option<[f32; 3]>,
 ) {
     let effective_camera_wb = if negative_inverted {
         [1.0, 1.0, 1.0]
@@ -465,7 +478,11 @@ pub(crate) fn apply_normalization_stage(
         normalization.wb_tint,
         normalization.wb_range,
     );
-    apply_white_balance(image, wb_multipliers, None);
+    if let Some(clip) = sensor_clip.filter(|_| !negative_inverted) {
+        apply_white_balance_reconstructing_highlights(image, wb_multipliers, clip);
+    } else {
+        apply_white_balance(image, wb_multipliers, None);
+    }
 
     // White-balanced camera-linear RGB -> working linear Rec.709/sRGB.
     let effective_matrix = if negative_inverted {
@@ -658,6 +675,7 @@ mod tests {
             [1.8, 1.0, 1.4],
             &ColorMatrix::IDENTITY,
             &adjustments,
+            Some([1.0, 1.0, 1.0]),
         );
         let capacity_after_first = scratch.capacity();
         assert_eq!(scratch.len(), source.data.len());
@@ -668,6 +686,7 @@ mod tests {
             [1.8, 1.0, 1.4],
             &ColorMatrix::IDENTITY,
             &adjustments,
+            Some([1.0, 1.0, 1.0]),
         );
         assert_eq!(first, second);
         assert_eq!(scratch.capacity(), capacity_after_first);
@@ -696,6 +715,7 @@ mod tests {
             &ColorMatrix::IDENTITY,
             &NormalizationState::default(),
             false,
+            Some([1.0, 1.0, 1.0]),
         );
         assert_eq!(base.width, PRESET_THUMB_MAX_EDGE);
         assert_eq!(base.height, 180);
@@ -818,6 +838,7 @@ mod tests {
             [1.6, 1.0, 1.3],
             &ColorMatrix::IDENTITY,
             &adjustments,
+            Some([1.0, 1.0, 1.0]),
         );
         let (export_rgb, export_size) = render_full_export_srgb(
             source.clone(),
@@ -826,6 +847,7 @@ mod tests {
             None,
             &adjustments,
             None,
+            Some([1.0, 1.0, 1.0]),
         );
 
         assert_eq!(export_size, [12, 9]);
@@ -840,6 +862,7 @@ mod tests {
             None,
             &adjustments,
             Some(8),
+            Some([1.0, 1.0, 1.0]),
         );
         assert_eq!(resized_size, [8, 6]);
         assert_eq!(resized_rgb.len(), 8 * 6 * 3);
@@ -851,6 +874,7 @@ mod tests {
             None,
             &adjustments,
             Some(100),
+            Some([1.0, 1.0, 1.0]),
         );
         assert_eq!(no_upscale_size, [12, 9]);
     }

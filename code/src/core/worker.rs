@@ -68,6 +68,13 @@ pub enum RenderMode {
     CropPreview,
 }
 
+/// Origin of a worker-computed camera-linear WB multiplier estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WbSampleSource {
+    Pipette,
+    Auto,
+}
+
 pub enum WorkerRequest {
     OpenFile {
         generation: u64,
@@ -87,6 +94,12 @@ pub enum WorkerRequest {
         path: PathBuf,
         norm_x: f32,
         norm_y: f32,
+        technical: TechnicalState,
+    },
+    /// Estimates automatic camera-linear WB multipliers from `post_step1`.
+    AutoWhiteBalance {
+        generation: u64,
+        path: PathBuf,
         technical: TechnicalState,
     },
     /// Samples a 5×5 pre-inversion camera-linear patch for the Step 1 Film
@@ -152,6 +165,7 @@ pub enum WorkerResponse {
         path: PathBuf,
         multipliers: [f32; 3],
         sampled_rgb: [f32; 3],
+        source: WbSampleSource,
     },
     NegativeBaseSampled {
         generation: u64,
@@ -506,6 +520,7 @@ impl CachedRaw {
             .unwrap_or_default();
         let camera_wb = self.metadata.camera_wb;
         let color_matrix = self.metadata.camera_to_srgb;
+        let sensor_clip = (!self.metadata.is_hdr_float).then_some(self.metadata.sensor_clip);
         let (post_step1, _) = self.post_step1_image();
         let image = pipeline::apply_normalization_into(
             post_step1,
@@ -514,6 +529,7 @@ impl CachedRaw {
             &color_matrix,
             normalization,
             technical.negative.is_active(),
+            sensor_clip,
         );
         self.post_step2 = Some(PostStep2Cache { key, image });
     }
@@ -619,6 +635,13 @@ struct PendingWbSample {
 }
 
 #[derive(Debug, PartialEq)]
+struct PendingAutoWb {
+    generation: u64,
+    path: PathBuf,
+    technical: TechnicalState,
+}
+
+#[derive(Debug, PartialEq)]
 struct PendingNegativeSample {
     generation: u64,
     path: PathBuf,
@@ -667,6 +690,7 @@ struct DrainedBatch {
     work: Option<PendingWork>,
     reload_lens_db: Option<Option<PathBuf>>,
     wb_sample: Option<PendingWbSample>,
+    auto_wb: Option<PendingAutoWb>,
     negative_sample: Option<PendingNegativeSample>,
     negative_analyze: Option<PendingNegativeAnalyze>,
     preset_thumbs: Option<PresetThumbCommand>,
@@ -826,6 +850,9 @@ fn worker_loop(
         if let Some(sample) = batch.wb_sample {
             process_sample_white_balance(&lens_db, &mut cached_raw, &responses, sample);
         }
+        if let Some(auto_wb) = batch.auto_wb {
+            process_auto_white_balance(&lens_db, &mut cached_raw, &responses, auto_wb);
+        }
         if let Some(sample) = batch.negative_sample {
             process_sample_negative_base(&lens_db, &mut cached_raw, &responses, sample);
         }
@@ -940,6 +967,19 @@ fn absorb_request(request: WorkerRequest, batch: &mut DrainedBatch) -> bool {
                 norm_y,
                 technical,
             });
+            batch.auto_wb = None;
+        }
+        WorkerRequest::AutoWhiteBalance {
+            generation,
+            path,
+            technical,
+        } => {
+            batch.auto_wb = Some(PendingAutoWb {
+                generation,
+                path,
+                technical,
+            });
+            batch.wb_sample = None;
         }
         WorkerRequest::SampleNegativeBase {
             generation,
@@ -1060,6 +1100,29 @@ fn process_sample_white_balance(
             path: sample.path,
             multipliers,
             sampled_rgb,
+            source: WbSampleSource::Pipette,
+        });
+    }
+}
+
+fn process_auto_white_balance(
+    lens_db: &LensDatabase,
+    cached_raw: &mut Option<CachedRaw>,
+    responses: &mpsc::Sender<WorkerResponse>,
+    req: PendingAutoWb,
+) {
+    let Some(cached) = cached_raw.as_mut().filter(|raw| raw.path == req.path) else {
+        return;
+    };
+    cached.ensure_post_step1(lens_db, &req.technical, RenderMode::Final);
+    let (post_step1, _) = cached.post_step1_image();
+    if let Some((multipliers, sampled_rgb)) = pipeline::auto_white_balance_from_linear(post_step1) {
+        let _ = responses.send(WorkerResponse::WhiteBalanceSampled {
+            generation: req.generation,
+            path: req.path,
+            multipliers,
+            sampled_rgb,
+            source: WbSampleSource::Auto,
         });
     }
 }
@@ -1595,6 +1658,8 @@ mod tests {
             focal_len: 35.0,
             focal_len_35mm_equiv: None,
             focus_distance: None,
+            is_hdr_float: false,
+            sensor_clip: [1.0, 1.0, 1.0],
             gps: None,
         };
         let mut cached = CachedRaw {
@@ -1682,6 +1747,8 @@ mod tests {
             focal_len: 35.0,
             focal_len_35mm_equiv: None,
             focus_distance: None,
+            is_hdr_float: false,
+            sensor_clip: [1.0, 1.0, 1.0],
             gps: None,
         };
         let mut cached_opt = Some(CachedRaw {
@@ -1770,6 +1837,8 @@ mod tests {
             focal_len: 35.0,
             focal_len_35mm_equiv: None,
             focus_distance: None,
+            is_hdr_float: false,
+            sensor_clip: [1.0, 1.0, 1.0],
             gps: None,
         };
         let mut cached = CachedRaw {
@@ -1845,6 +1914,8 @@ mod tests {
             focal_len: 35.0,
             focal_len_35mm_equiv: None,
             focus_distance: None,
+            is_hdr_float: false,
+            sensor_clip: [1.0, 1.0, 1.0],
             gps: None,
         };
         let mut cached = CachedRaw {

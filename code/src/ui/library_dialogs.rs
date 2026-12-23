@@ -133,7 +133,10 @@ fn show_paste_dialog(
         ui.add_space(4.0);
         ui.label(egui::RichText::new("Step 2 · Exposure & White Balance").strong());
         ui.indent("paste-step-2", |ui| {
-            ui.checkbox(&mut mask.wb_and_profile, "White Balance & Color Profile");
+            ui.checkbox(
+                &mut mask.wb_and_profile,
+                "White Balance, Color Profile & Monochrome",
+            );
             ui.checkbox(&mut mask.exposure_and_tone, "Exposure, Tone & Presence");
         });
         ui.add_space(4.0);

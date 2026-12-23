@@ -114,6 +114,7 @@ pub fn compose_color_grading(
     };
 
     ColorGradingState {
+        monochrome: p.monochrome || user.monochrome,
         vibrance: (p.vibrance + user.vibrance).clamp(SLIDER_MIN, SLIDER_MAX),
         saturation: (p.saturation + user.saturation).clamp(SLIDER_MIN, SLIDER_MAX),
         channel_mixer: compose_channel_mixer(&p.channel_mixer, &user.channel_mixer),
@@ -215,10 +216,11 @@ pub fn compose_effects(preset: Option<&EffectsState>, user: &EffectsState) -> Ef
 pub fn compose_effective_look(adjustments: &AdjustmentState) -> (ColorGradingState, EffectsState) {
     let preset_color = adjustments.preset.as_ref().map(|p| &p.color);
     let preset_effects = adjustments.preset.as_ref().map(|p| &p.effects);
-    (
-        compose_color_grading(preset_color, &adjustments.color),
-        compose_effects(preset_effects, &adjustments.effects),
-    )
+    let mut color = compose_color_grading(preset_color, &adjustments.color);
+    if adjustments.normalization.monochrome {
+        color.monochrome = true;
+    }
+    (color, compose_effects(preset_effects, &adjustments.effects))
 }
 
 #[inline]
@@ -608,7 +610,7 @@ pub fn builtin_presets() -> Vec<PresetDefinition> {
             builtin: true,
             path: None,
             color: ColorGradingState {
-                saturation: -100.0,
+                monochrome: true,
                 curves: CurvesState {
                     master: ToneCurve {
                         points: vec![[0.0, 0.0], [0.25, 0.21], [0.75, 0.80], [1.0, 1.0]],
@@ -641,7 +643,7 @@ pub fn builtin_presets() -> Vec<PresetDefinition> {
             builtin: true,
             path: None,
             color: ColorGradingState {
-                saturation: -100.0,
+                monochrome: true,
                 // Slight red-filter emphasis (dramatic skies, bright skin/foliage).
                 channel_mixer: ChannelMixerState {
                     red: [-55.0, 40.0, 15.0],
@@ -681,7 +683,7 @@ pub fn builtin_presets() -> Vec<PresetDefinition> {
             builtin: true,
             path: None,
             color: ColorGradingState {
-                saturation: -100.0,
+                monochrome: true,
                 curves: CurvesState {
                     master: ToneCurve {
                         points: vec![[0.0, 0.05], [0.25, 0.25], [0.75, 0.78], [1.0, 0.94]],
@@ -1054,5 +1056,37 @@ mod tests {
         assert!(!saved_path.exists());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn builtin_bw_presets_use_unified_monochrome_flag() {
+        let presets = builtin_presets();
+        let bw: Vec<&PresetDefinition> = presets
+            .iter()
+            .filter(|p| p.category == PresetCategory::BlackAndWhite)
+            .collect();
+        assert_eq!(bw.len(), 3);
+        for preset in bw {
+            assert!(
+                preset.color.monochrome,
+                "{} must set color.monochrome = true",
+                preset.name
+            );
+            assert_eq!(
+                preset.color.saturation, 0.0,
+                "{} should not rely on saturation = -100",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn compose_effective_look_propagates_step2_monochrome_for_user_preset_save() {
+        let mut adj = AdjustmentState::default();
+        adj.normalization.monochrome = true;
+        adj.color.hsl.blue.luminance = -35.0;
+        let (eff_color, _) = compose_effective_look(&adj);
+        assert!(eff_color.monochrome);
+        assert_eq!(eff_color.hsl.blue.luminance, -35.0);
     }
 }

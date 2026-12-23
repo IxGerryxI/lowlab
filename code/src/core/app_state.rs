@@ -12,12 +12,12 @@ use uuid::Uuid;
 
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader::LoadedContent;
-use crate::core::sidecar::{AdjustmentState, TechnicalState};
+use crate::core::sidecar::{AdjustmentState, NormalizationState, TechnicalState};
 use crate::core::worker::{
     MaskOverlayData, PresetThumbJob, RenderMode, WbSampleSource, WorkerHandle, WorkerRequest,
     WorkerResponse,
 };
-use crate::pipeline::Histogram;
+use crate::pipeline::{AutoToneResult, Histogram};
 
 /// Result of a Step 2 White Balance Pipette or Auto WB sample computed on the
 /// worker thread directly from the post-Step-1 camera-linear buffer.
@@ -27,6 +27,23 @@ pub struct WbSample {
     pub multipliers: [f32; 3],
     pub sampled_rgb: [f32; 3],
     pub source: WbSampleSource,
+}
+
+/// Result of a Step 2 Auto Exposure & Tone analysis computed on the worker
+/// thread directly from `post_step1`.
+#[derive(Debug, Clone)]
+pub struct AutoToneSample {
+    pub path: PathBuf,
+    pub result: AutoToneResult,
+}
+
+/// Result of a combined Step 2 Auto WB + Exposure & Tone pass computed
+/// sequentially on the worker thread.
+#[derive(Debug, Clone)]
+pub struct AutoWbAndToneSample {
+    pub path: PathBuf,
+    pub wb_multipliers: Option<[f32; 3]>,
+    pub tone: AutoToneResult,
 }
 
 /// Result of a Step 1 Film Negative base pipette sample computed on the worker
@@ -157,6 +174,14 @@ pub struct AppState {
     wb_sample_generation: u64,
     /// Latest completed WB pipette sample waiting to be consumed by `ui::app`.
     pending_wb_sample: Option<WbSample>,
+    /// Separate generation counter for Step 2 Auto Exposure & Tone requests.
+    auto_tone_generation: u64,
+    /// Latest completed Auto Exposure & Tone result waiting to be consumed by `ui::app`.
+    pending_auto_tone: Option<AutoToneSample>,
+    /// Separate generation counter for combined Step 2 Auto WB & Tone requests.
+    auto_wb_and_tone_generation: u64,
+    /// Latest completed combined Auto WB & Tone result waiting to be consumed by `ui::app`.
+    pending_auto_wb_and_tone: Option<AutoWbAndToneSample>,
     /// Separate generation counter for Step 1 Film Negative base pipette samples.
     negative_sample_generation: u64,
     pending_negative_sample: Option<NegativeBaseSample>,
@@ -201,6 +226,10 @@ impl AppState {
                 pending_first_frame: false,
                 wb_sample_generation: 0,
                 pending_wb_sample: None,
+                auto_tone_generation: 0,
+                pending_auto_tone: None,
+                auto_wb_and_tone_generation: 0,
+                pending_auto_wb_and_tone: None,
                 negative_sample_generation: 0,
                 pending_negative_sample: None,
                 negative_analyze_generation: 0,
@@ -225,6 +254,10 @@ impl AppState {
                 pending_first_frame: false,
                 wb_sample_generation: 0,
                 pending_wb_sample: None,
+                auto_tone_generation: 0,
+                pending_auto_tone: None,
+                auto_wb_and_tone_generation: 0,
+                pending_auto_wb_and_tone: None,
                 negative_sample_generation: 0,
                 pending_negative_sample: None,
                 negative_analyze_generation: 0,
@@ -438,6 +471,54 @@ impl AppState {
         self.pending_wb_sample.take()
     }
 
+    /// Requests an off-UI-thread Step 2 Auto Exposure & Tone pass from `post_step1`.
+    pub fn request_auto_exposure_tone(
+        &mut self,
+        path: PathBuf,
+        technical: TechnicalState,
+        normalization: NormalizationState,
+    ) {
+        self.auto_tone_generation = self.auto_tone_generation.wrapping_add(1);
+        let generation = self.auto_tone_generation;
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send_request(WorkerRequest::AutoExposureTone {
+                generation,
+                path,
+                technical,
+                normalization,
+            });
+        }
+    }
+
+    /// Consumes the latest completed Auto Exposure & Tone result, if any.
+    pub fn take_auto_tone(&mut self) -> Option<AutoToneSample> {
+        self.pending_auto_tone.take()
+    }
+
+    /// Requests a sequential off-UI-thread Step 2 Auto WB + Exposure & Tone pass.
+    pub fn request_auto_wb_and_tone(
+        &mut self,
+        path: PathBuf,
+        technical: TechnicalState,
+        normalization: NormalizationState,
+    ) {
+        self.auto_wb_and_tone_generation = self.auto_wb_and_tone_generation.wrapping_add(1);
+        let generation = self.auto_wb_and_tone_generation;
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send_request(WorkerRequest::AutoWbAndTone {
+                generation,
+                path,
+                technical,
+                normalization,
+            });
+        }
+    }
+
+    /// Consumes the latest completed combined Auto WB & Tone result, if any.
+    pub fn take_auto_wb_and_tone(&mut self) -> Option<AutoWbAndToneSample> {
+        self.pending_auto_wb_and_tone.take()
+    }
+
     /// Requests a pre-inversion 5×5 Film Negative base pipette sample.
     pub fn sample_negative_base(
         &mut self,
@@ -572,6 +653,25 @@ impl AppState {
                     multipliers,
                     sampled_rgb,
                     source,
+                });
+            }
+            WorkerResponse::AutoExposureToneComputed {
+                generation,
+                path,
+                result,
+            } if generation == self.auto_tone_generation => {
+                self.pending_auto_tone = Some(AutoToneSample { path, result });
+            }
+            WorkerResponse::AutoWbAndToneComputed {
+                generation,
+                path,
+                wb_multipliers,
+                tone,
+            } if generation == self.auto_wb_and_tone_generation => {
+                self.pending_auto_wb_and_tone = Some(AutoWbAndToneSample {
+                    path,
+                    wb_multipliers,
+                    tone,
                 });
             }
             WorkerResponse::NegativeBaseSampled {
@@ -874,6 +974,10 @@ mod tests {
             pending_first_frame: false,
             wb_sample_generation: 0,
             pending_wb_sample: None,
+            auto_tone_generation: 0,
+            pending_auto_tone: None,
+            auto_wb_and_tone_generation: 0,
+            pending_auto_wb_and_tone: None,
             negative_sample_generation: 0,
             pending_negative_sample: None,
             negative_analyze_generation: 0,
@@ -967,6 +1071,10 @@ mod tests {
             pending_first_frame: false,
             wb_sample_generation: 0,
             pending_wb_sample: None,
+            auto_tone_generation: 0,
+            pending_auto_tone: None,
+            auto_wb_and_tone_generation: 0,
+            pending_auto_wb_and_tone: None,
             negative_sample_generation: 0,
             pending_negative_sample: None,
             negative_analyze_generation: 0,

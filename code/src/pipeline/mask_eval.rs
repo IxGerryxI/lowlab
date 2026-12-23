@@ -446,18 +446,22 @@ pub fn pack_mask_overlay_alpha(weights: &[f32], width: usize, height: usize) -> 
     alpha
 }
 
-/// Applies all 14 local adjustments of one mask through `MaskView`.
+/// Applies local adjustments of one mask through `MaskView`.
+/// When `effective_monochrome` is true, local White Balance (`wb_temperature`,
+/// `wb_tint`), `vibrance`, and `saturation` are skipped non-destructively so
+/// local dodging & burning stays pure monochrome.
 fn apply_local_adjustments(
     image: &mut LinearRgbImage,
     adj: &LocalAdjustments,
     mask: MaskView<'_>,
+    effective_monochrome: bool,
 ) {
     if adj.is_neutral() {
         return;
     }
 
-    // 1. Local White Balance in working linear Rec.709/sRGB.
-    if adj.wb_temperature != 0.0 || adj.wb_tint != 0.0 {
+    // 1. Local White Balance in working linear Rec.709/sRGB (gated in Monochrome).
+    if !effective_monochrome && (adj.wb_temperature != 0.0 || adj.wb_tint != 0.0) {
         let mul = compute_white_balance_multipliers(
             [1.0, 1.0, 1.0],
             None,
@@ -489,9 +493,11 @@ fn apply_local_adjustments(
     apply_clarity(image, adj.clarity, Some(mask));
     apply_texture(image, adj.texture, Some(mask));
 
-    // 6. Local Color (Vibrance, Saturation).
-    apply_vibrance(image, adj.vibrance, Some(mask));
-    apply_saturation(image, adj.saturation, Some(mask));
+    // 6. Local Color (Vibrance, Saturation — gated in Monochrome).
+    if !effective_monochrome {
+        apply_vibrance(image, adj.vibrance, Some(mask));
+        apply_saturation(image, adj.saturation, Some(mask));
+    }
 
     // 7. Local Sharpening (default radius 1.0, edge masking 0.0).
     if adj.sharpening > 0.0 {
@@ -515,6 +521,7 @@ pub fn apply_masks_stage(
     mask_buf: &mut Vec<f32>,
     comp_buf: &mut Vec<f32>,
     overlay_mask_id: Option<Uuid>,
+    effective_monochrome: bool,
 ) -> Option<Vec<u8>> {
     if masks.is_neutral() {
         return None;
@@ -539,7 +546,7 @@ pub fn apply_masks_stage(
 
         if should_apply {
             if let Some(view) = MaskView::new(width, height, mask_buf) {
-                apply_local_adjustments(image, &mask.adjustments, view);
+                apply_local_adjustments(image, &mask.adjustments, view, effective_monochrome);
             }
         }
     }
@@ -726,7 +733,8 @@ mod tests {
         let mut mask_buf = Vec::new();
         let mut comp_buf = Vec::new();
 
-        let overlay = apply_masks_stage(&mut img, &state, &mut mask_buf, &mut comp_buf, Some(mask_id));
+        let overlay =
+            apply_masks_stage(&mut img, &state, &mut mask_buf, &mut comp_buf, Some(mask_id), false);
         assert!(overlay.is_some());
         let alpha = overlay.unwrap();
         assert_eq!(alpha.len(), 64 * 64);
@@ -741,5 +749,33 @@ mod tests {
 
         // Bottom row (row 63) remains untouched (~0.2).
         assert!((img.data[(63 * 64 + 32) * 3] - 0.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn monochrome_masks_gate_local_wb_vibrance_and_saturation_while_keeping_tone() {
+        let mut img = solid_image(16, 16, [0.25, 0.25, 0.25]);
+        let mut mask = LocalMask::new(
+            "Full",
+            MaskShape::LuminanceRange(LuminanceRangeMask {
+                min: 0.0,
+                max: 1.0,
+                feather: 0.0,
+            }),
+        );
+        mask.adjustments.exposure_ev = 1.0;
+        mask.adjustments.wb_temperature = 80.0;
+        mask.adjustments.wb_tint = 60.0;
+        mask.adjustments.vibrance = 80.0;
+        mask.adjustments.saturation = 80.0;
+
+        let state = MasksState { items: vec![mask] };
+        let mut mask_buf = Vec::new();
+        let mut comp_buf = Vec::new();
+        apply_masks_stage(&mut img, &state, &mut mask_buf, &mut comp_buf, None, true);
+
+        // Local exposure +1 EV doubled neutral gray to 0.5 while staying strictly neutral (R == G == B).
+        assert!((img.data[0] - 0.5).abs() < 1e-4);
+        assert!((img.data[0] - img.data[1]).abs() < 1e-5);
+        assert!((img.data[1] - img.data[2]).abs() < 1e-5);
     }
 }

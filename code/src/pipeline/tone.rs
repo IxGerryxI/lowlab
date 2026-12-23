@@ -7,10 +7,14 @@
 
 use std::sync::OnceLock;
 
-use crate::pipeline::color::linear_luminance;
+use crate::core::sidecar::NormalizationState;
+use crate::pipeline::color::{
+    apply_color_matrix_pixel, compute_white_balance_multipliers, linear_luminance,
+    resolve_color_matrix, white_balance_pixel_with_highlights, ColorMatrix,
+};
 use crate::pipeline::image::LinearRgbImage;
 use crate::pipeline::mask::{blend_rgb, MaskView};
-use crate::pipeline::parallel::for_each_pixel_chunk_mut;
+use crate::pipeline::parallel::{for_each_pixel_chunk_mut, linear_to_srgb_fast};
 
 /// Standard 18% photographic linear mid-gray pivot for contrast.
 const MID_GRAY: f32 = 0.18;
@@ -294,6 +298,297 @@ fn blacks_exp_lut() -> &'static [f32; TONE_LUT_STEPS + 1] {
     })
 }
 
+/// Result of an off-UI-thread Step 2 Auto Exposure & Tone analysis.
+/// Maps directly onto the 6 editable `Exposure & Tone` sliders in
+/// `NormalizationState`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AutoToneResult {
+    pub exposure_ev: f32,
+    pub contrast: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+}
+
+/// Computes automatic Step 2 `Exposure & Tone` slider values (`exposure_ev`,
+/// `contrast`, `highlights`, `shadows`, `whites`, `blacks`) from `post_step1`
+/// by sampling the pre-exposure working-linear Rec.709/sRGB luminance
+/// distribution (~32,768 strided pixels, `< 1 ms`, zero full-image copies).
+///
+/// Applying the active White Balance + Color Profile (and honoring Step 1d
+/// Film Negative inversion) before measuring luminance makes the result
+/// idempotent across repeated clicks and well-behaved on standard RAWs,
+/// full-spectrum/IR images, HDR Linear DNGs, and inverted film negatives.
+pub fn auto_exposure_tone_from_linear(
+    post_step1: &LinearRgbImage,
+    camera_wb: [f32; 3],
+    color_matrix: &ColorMatrix,
+    normalization: &NormalizationState,
+    negative_inverted: bool,
+    sensor_clip: Option<[f32; 3]>,
+) -> AutoToneResult {
+    let total_pixels = post_step1.width.saturating_mul(post_step1.height);
+    if total_pixels == 0 {
+        return AutoToneResult::default();
+    }
+
+    let effective_camera_wb = if negative_inverted {
+        [1.0, 1.0, 1.0]
+    } else {
+        camera_wb
+    };
+    let wb_multipliers = compute_white_balance_multipliers(
+        effective_camera_wb,
+        normalization.wb_custom_mul,
+        normalization.wb_temperature,
+        normalization.wb_tint,
+        normalization.wb_range,
+    );
+    let active_clip = sensor_clip.filter(|_| !negative_inverted);
+    let effective_matrix = if negative_inverted {
+        ColorMatrix::IDENTITY
+    } else {
+        resolve_color_matrix(color_matrix, normalization.color_profile)
+    };
+
+    const TARGET_SAMPLES: usize = 32_768;
+    let stride = ((total_pixels as f64 / TARGET_SAMPLES as f64).sqrt().floor() as usize).max(1);
+    let est_cap = (post_step1.width / stride + 1) * (post_step1.height / stride + 1);
+    let mut ys = Vec::with_capacity(est_cap);
+    let mut max_chs = Vec::with_capacity(est_cap);
+    let mut log_sum = 0.0_f64;
+
+    for row_idx in (0..post_step1.height).step_by(stride) {
+        let row = row_idx * post_step1.width;
+        for col_idx in (0..post_step1.width).step_by(stride) {
+            let base = (row + col_idx) * 3;
+            let raw = [
+                post_step1.data[base],
+                post_step1.data[base + 1],
+                post_step1.data[base + 2],
+            ];
+            if !raw[0].is_finite() || !raw[1].is_finite() || !raw[2].is_finite() {
+                continue;
+            }
+            let wb = white_balance_pixel_with_highlights(raw, wb_multipliers, active_clip);
+            let lin = apply_color_matrix_pixel(wb, &effective_matrix);
+            let y = linear_luminance(lin[0], lin[1], lin[2]).max(0.0);
+            let max_c = lin[0].max(lin[1]).max(lin[2]).max(0.0);
+            ys.push(y);
+            max_chs.push(max_c);
+            log_sum += (y.max(1e-4) as f64).ln();
+        }
+    }
+
+    if ys.is_empty() {
+        return AutoToneResult::default();
+    }
+
+    ys.sort_unstable_by(f32::total_cmp);
+    max_chs.sort_unstable_by(f32::total_cmp);
+
+    let p01 = sorted_percentile(&ys, 0.01);
+    let p05 = sorted_percentile(&ys, 0.05);
+    let p15 = sorted_percentile(&ys, 0.15);
+    let p50 = sorted_percentile(&ys, 0.50);
+    let p85 = sorted_percentile(&ys, 0.85);
+    let p95 = sorted_percentile(&ys, 0.95);
+    let p99 = sorted_percentile(&ys, 0.99);
+    let p98_max = sorted_percentile(&max_chs, 0.98);
+    let y_log_mean = (log_sum / ys.len() as f64).exp() as f32;
+
+    // Pure-black / lens-cap guard.
+    if p99 <= 1e-5 {
+        return AutoToneResult::default();
+    }
+
+    // 1. Exposure EV: anchor photographic midtone key gently toward 18% gray
+    // while keeping intentionally dark/bright scenes natural and protecting
+    // recoverable highlight headroom.
+    let y_key = (y_log_mean.max(1e-4).powf(0.6) * p50.max(1e-4).powf(0.4)).max(1e-4);
+    let mut ev = (0.78 * (MID_GRAY / y_key).log2()).clamp(-2.5, 2.5);
+
+    if p98_max > 1e-4 && ev > 0.0 {
+        let cap_target = if p50 * 2.0_f32.powf(ev) < 0.08 {
+            1.80
+        } else {
+            1.35
+        };
+        let max_safe_ev = (cap_target / p98_max).log2();
+        if max_safe_ev < ev {
+            ev = max_safe_ev.max(-2.5);
+        }
+    }
+    let exposure_ev = ((ev * 20.0).round() / 20.0).clamp(-2.5, 2.5);
+
+    // Uniform / flat-field guard: adjust exposure only, leave tonal shaping neutral.
+    if (p99 - p01) < 1e-4 {
+        return AutoToneResult {
+            exposure_ev,
+            ..AutoToneResult::default()
+        };
+    }
+
+    let exp_gain = 2.0_f32.powf(exposure_ev);
+    let e01 = p01 * exp_gain;
+    let e05 = p05 * exp_gain;
+    let e15 = p15 * exp_gain;
+    let e85 = p85 * exp_gain;
+    let e95 = p95 * exp_gain;
+    let e99 = p99 * exp_gain;
+    let e98_max = p98_max * exp_gain;
+
+    // 2. Highlights & Shadows solved directly against LowLab's exact formulas.
+    let y_hi = e99.max(e98_max * 0.92);
+    let highlights_raw = if y_hi > 0.92 {
+        let v = y_hi / (y_hi + 0.35);
+        let denom = (1.6 * v * v).max(1e-4);
+        (((0.92 / y_hi).log2() / denom) * 100.0).clamp(-85.0, 0.0)
+    } else if e95 < 0.45 && e99 < 0.65 && e99 > 0.05 {
+        let target = 0.72_f32.min(e99 * 1.35);
+        let v = e99 / (e99 + 0.35);
+        let denom = (1.6 * v * v).max(1e-4);
+        (((target / e99).log2() / denom) * 65.0).clamp(0.0, 25.0)
+    } else {
+        0.0
+    };
+    let highlights = highlights_raw.round().clamp(-85.0, 25.0);
+
+    let shadows_raw = if e15 < 0.032 && e15 > 1e-4 {
+        let u = 1.0 / (1.0 + e15 * 4.0);
+        let denom = (1.4 * u * u).max(1e-4);
+        (((0.035 / e15).log2() / denom) * 65.0).clamp(0.0, 75.0)
+    } else if e15 > 0.075 && e05 > 0.030 {
+        let u = 1.0 / (1.0 + e15 * 4.0);
+        let denom = (1.4 * u * u).max(1e-4);
+        (((0.055 / e15).log2() / denom) * 55.0).clamp(-25.0, 0.0)
+    } else {
+        0.0
+    };
+    let shadows = shadows_raw.round().clamp(-25.0, 75.0);
+
+    // 3. Endpoint anchoring (Whites & Blacks) evaluated after Exposure + Shadows + Highlights.
+    let eval_sh = |y: f32| eval_highlights_y(eval_shadows_y(y, shadows), highlights);
+    let t01 = eval_sh(e01);
+    let t05 = eval_sh(e05);
+    let t99 = eval_sh(e99);
+
+    let whites_raw = if t99 > 1e-4 {
+        let target_w = 0.90;
+        let t = t99 / (t99 + 0.5);
+        let denom = (t * t).max(1e-4);
+        let solved = ((target_w / t99).log2() / denom) * 70.0;
+        if solved > 0.0 && e98_max >= 0.98 {
+            // Avoid pushing already-saturated highlights harder into clip.
+            0.0
+        } else {
+            solved.clamp(-50.0, 60.0)
+        }
+    } else {
+        0.0
+    };
+    let whites = whites_raw.round().clamp(-50.0, 60.0);
+
+    let blacks_raw = if t01 > 0.014 {
+        let weight = (-t01 * 6.0).exp().max(0.05);
+        let drop_needed = (t01 - 0.008).max(0.0);
+        (-((drop_needed / (0.04 * weight)) * 75.0)).clamp(-50.0, 0.0)
+    } else if t01 < 0.002 && t05 < 0.008 {
+        let weight = (-t01 * 6.0).exp().max(0.05);
+        let lift_needed = (0.004 - t01).max(0.0);
+        ((lift_needed / (0.06 * weight)) * 70.0).clamp(0.0, 35.0)
+    } else {
+        0.0
+    };
+    let blacks = blacks_raw.round().clamp(-50.0, 35.0);
+
+    // 4. Contrast from perceptual sRGB mid-spread after Blacks -> Whites -> Shadows -> Highlights.
+    let eval_pre_contrast = |y: f32| {
+        let y = eval_blacks_y(y, blacks);
+        let y = eval_whites_y(y, whites);
+        let y = eval_shadows_y(y, shadows);
+        eval_highlights_y(y, highlights)
+    };
+    let l15 = linear_to_srgb_fast(eval_pre_contrast(e15).clamp(0.0, 1.0));
+    let l85 = linear_to_srgb_fast(eval_pre_contrast(e85).clamp(0.0, 1.0));
+    let spread = (l85 - l15).max(0.0);
+    let contrast_raw = if spread < 0.48 {
+        ((0.48 - spread) * 140.0).clamp(0.0, 35.0)
+    } else if spread > 0.64 {
+        ((0.64 - spread) * 100.0).clamp(-20.0, 0.0)
+    } else {
+        0.0
+    };
+    let contrast = contrast_raw.round().clamp(-20.0, 35.0);
+
+    AutoToneResult {
+        exposure_ev,
+        contrast,
+        highlights,
+        shadows,
+        whites,
+        blacks,
+    }
+}
+
+#[inline]
+fn sorted_percentile(sorted: &[f32], q: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f32 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[inline]
+fn eval_blacks_y(y: f32, blacks: f32) -> f32 {
+    let b = blacks.clamp(-100.0, 100.0) / 100.0;
+    if b == 0.0 {
+        return y.max(0.0);
+    }
+    let y = y.max(0.0);
+    let weight = (-y * 6.0).exp();
+    if b > 0.0 {
+        y + b * 0.06 * weight
+    } else {
+        (y - (-b) * 0.04 * weight).max(0.0)
+    }
+}
+
+#[inline]
+fn eval_whites_y(y: f32, whites: f32) -> f32 {
+    let w = whites.clamp(-100.0, 100.0) / 100.0;
+    if w == 0.0 {
+        return y.max(0.0);
+    }
+    let y = y.max(0.0);
+    let t = y / (y + 0.5);
+    y * 2.0_f32.powf(w * t * t)
+}
+
+#[inline]
+fn eval_shadows_y(y: f32, shadows: f32) -> f32 {
+    let s = shadows.clamp(-100.0, 100.0) / 100.0;
+    if s == 0.0 {
+        return y.max(0.0);
+    }
+    let y = y.max(0.0);
+    let u = 1.0 / (1.0 + y * 4.0);
+    y * 2.0_f32.powf(s * 1.4 * u * u)
+}
+
+#[inline]
+fn eval_highlights_y(y: f32, highlights: f32) -> f32 {
+    let h = highlights.clamp(-100.0, 100.0) / 100.0;
+    if h == 0.0 {
+        return y.max(0.0);
+    }
+    let y = y.max(0.0);
+    let v = y / (y + 0.35);
+    y * 2.0_f32.powf(h * 1.6 * v * v)
+}
+
 #[inline]
 fn sample_blacks_exp(lut: &[f32; TONE_LUT_STEPS + 1], y: f32) -> f32 {
     if y <= 0.0 {
@@ -521,5 +816,135 @@ mod tests {
             let expected = 0.5 * (orig.data[3 + c] + full.data[3 + c]);
             assert!((masked.data[3 + c] - expected).abs() < 1e-6);
         }
+    }
+
+    fn make_gradient_image(width: usize, height: usize, f: impl Fn(f32) -> [f32; 3]) -> LinearRgbImage {
+        let total = width * height;
+        let mut data = Vec::with_capacity(total * 3);
+        for i in 0..total {
+            let t = i as f32 / (total.saturating_sub(1).max(1)) as f32;
+            data.extend_from_slice(&f(t));
+        }
+        LinearRgbImage::new(width, height, data).unwrap()
+    }
+
+    #[test]
+    fn auto_tone_lifts_underexposed_recovers_hdr_and_shapes_flat_and_backlit_frames() {
+        let neutral = NormalizationState::default();
+
+        // 1. Underexposed scene (dark midtones around 0.03) -> positive EV.
+        let dark = make_gradient_image(64, 64, |t| {
+            let v = 0.002 + 0.09 * t * t;
+            [v, v, v]
+        });
+        let dark_res = auto_exposure_tone_from_linear(
+            &dark,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &neutral,
+            false,
+            Some([1.0; 3]),
+        );
+        assert!(dark_res.exposure_ev > 1.0, "expected positive EV, got {dark_res:?}");
+
+        // 2. Overexposed / HDR Linear DNG (values up to 3.0) -> negative EV and/or highlights.
+        let hdr = make_gradient_image(64, 64, |t| {
+            let v = 0.15 + 2.85 * t * t;
+            [v, v, v]
+        });
+        let hdr_res = auto_exposure_tone_from_linear(
+            &hdr,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &neutral,
+            false,
+            None,
+        );
+        assert!(
+            hdr_res.exposure_ev < 0.0 || hdr_res.highlights < -20.0,
+            "expected HDR highlight recovery, got {hdr_res:?}"
+        );
+
+        // 3. Backlit high-DR scene (half deep shadows 0.008, half bright sky 1.5).
+        let backlit = make_gradient_image(64, 64, |t| {
+            let v = if t < 0.5 { 0.008 + 0.02 * t } else { 0.5 + 1.1 * (t - 0.5) * 2.0 };
+            [v, v, v]
+        });
+        let backlit_res = auto_exposure_tone_from_linear(
+            &backlit,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &neutral,
+            false,
+            None,
+        );
+        assert!(
+            backlit_res.highlights < 0.0 && backlit_res.shadows > 0.0,
+            "expected highlight recovery + shadow lift on backlit frame, got {backlit_res:?}"
+        );
+
+        // 4. Flat/hazy low-contrast scene (compressed in 0.12..0.28) -> +contrast, -blacks, +whites.
+        let flat = make_gradient_image(64, 64, |t| {
+            let v = 0.12 + 0.16 * t;
+            [v, v, v]
+        });
+        let flat_res = auto_exposure_tone_from_linear(
+            &flat,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &neutral,
+            false,
+            Some([1.0; 3]),
+        );
+        assert!(flat_res.contrast > 0.0, "expected +contrast on flat scene, got {flat_res:?}");
+        assert!(flat_res.blacks < 0.0, "expected -blacks on milky floor, got {flat_res:?}");
+        assert!(flat_res.whites > 0.0, "expected +whites on flat ceiling, got {flat_res:?}");
+
+        // 5. Idempotence: existing Exposure/Tone sliders in NormalizationState do NOT shift the result.
+        let already_tuned = NormalizationState {
+            exposure_ev: dark_res.exposure_ev,
+            contrast: dark_res.contrast,
+            highlights: dark_res.highlights,
+            shadows: dark_res.shadows,
+            whites: dark_res.whites,
+            blacks: dark_res.blacks,
+            ..NormalizationState::default()
+        };
+        let repeated = auto_exposure_tone_from_linear(
+            &dark,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &already_tuned,
+            false,
+            Some([1.0; 3]),
+        );
+        assert_eq!(repeated, dark_res);
+
+        // 6. Degenerate all-black and uniform frames stay finite and bounded.
+        let black = LinearRgbImage::new(8, 8, vec![0.0; 8 * 8 * 3]).unwrap();
+        assert_eq!(
+            auto_exposure_tone_from_linear(
+                &black,
+                [1.0; 3],
+                &ColorMatrix::IDENTITY,
+                &neutral,
+                false,
+                Some([1.0; 3]),
+            ),
+            AutoToneResult::default()
+        );
+        let uniform = LinearRgbImage::new(8, 8, vec![0.05; 8 * 8 * 3]).unwrap();
+        let uni_res = auto_exposure_tone_from_linear(
+            &uniform,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &neutral,
+            false,
+            Some([1.0; 3]),
+        );
+        assert!(uni_res.exposure_ev > 0.0);
+        assert_eq!(uni_res.contrast, 0.0);
+        assert_eq!(uni_res.highlights, 0.0);
+        assert_eq!(uni_res.shadows, 0.0);
     }
 }

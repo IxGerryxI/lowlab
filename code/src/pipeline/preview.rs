@@ -43,7 +43,7 @@ use crate::core::sidecar::{
 };
 use crate::pipeline::blemish::apply_blemish_removal;
 use crate::pipeline::color::{
-    apply_color_matrix, apply_saturation, apply_vibrance, apply_white_balance,
+    apply_color_matrix, apply_monochrome, apply_saturation, apply_vibrance, apply_white_balance,
     apply_white_balance_reconstructing_highlights, compute_white_balance_multipliers,
     resolve_color_matrix, ColorMatrix,
 };
@@ -144,6 +144,7 @@ pub fn apply_color_grading_into(
     dst: &mut Vec<f32>,
     preset_color: Option<&ColorGradingState>,
     user_color: &ColorGradingState,
+    normalization_monochrome: bool,
 ) -> LinearRgbImage {
     dst.clear();
     dst.extend_from_slice(&post_step2.data);
@@ -154,9 +155,11 @@ pub fn apply_color_grading_into(
         data: std::mem::take(dst),
     };
     let effective_color = presets::compose_color_grading(preset_color, user_color);
+    let effective_monochrome = normalization_monochrome || effective_color.monochrome;
     apply_color_grading_stage(
         &mut working,
         &effective_color,
+        effective_monochrome,
         preset_color.map(|p| &p.curves),
         &user_color.curves,
     );
@@ -191,6 +194,7 @@ pub fn render_post_step3_into(
         mask_buf,
         comp_buf,
         overlay_mask_id,
+        adjustments.effective_monochrome(),
     );
 
     // Step 5: Output Effects (preset ⊕ user).
@@ -276,11 +280,13 @@ fn apply_steps_3_4_and_5(working: &mut LinearRgbImage, adjustments: &AdjustmentS
     let preset_effects = adjustments.preset.as_ref().map(|p| &p.effects);
     let effective_color = presets::compose_color_grading(preset_color, &adjustments.color);
     let effective_effects = presets::compose_effects(preset_effects, &adjustments.effects);
+    let effective_monochrome = adjustments.normalization.monochrome || effective_color.monochrome;
 
     // Step 3: Global & Selective Color Adjustments (working linear Rec.709/sRGB).
     apply_color_grading_stage(
         working,
         &effective_color,
+        effective_monochrome,
         preset_color.map(|p| &p.curves),
         &adjustments.color.curves,
     );
@@ -289,7 +295,14 @@ fn apply_steps_3_4_and_5(working: &mut LinearRgbImage, adjustments: &AdjustmentS
     if !adjustments.masks.is_neutral() {
         let mut mask_buf = Vec::new();
         let mut comp_buf = Vec::new();
-        apply_masks_stage(working, &adjustments.masks, &mut mask_buf, &mut comp_buf, None);
+        apply_masks_stage(
+            working,
+            &adjustments.masks,
+            &mut mask_buf,
+            &mut comp_buf,
+            None,
+            effective_monochrome,
+        );
     }
 
     // Step 5: Output Effects (working linear Rec.709/sRGB).
@@ -419,6 +432,7 @@ pub fn render_preset_thumb_into(
     user_color: &ColorGradingState,
     user_effects: &EffectsState,
     preset: Option<&AppliedPreset>,
+    normalization_monochrome: bool,
 ) -> Vec<u8> {
     scratch.clear();
     scratch.extend_from_slice(&post_step2.data);
@@ -433,10 +447,12 @@ pub fn render_preset_thumb_into(
     let preset_effects = preset.map(|p| &p.effects);
     let effective_color = presets::compose_color_grading(preset_color, user_color);
     let effective_effects = presets::compose_effects(preset_effects, user_effects);
+    let effective_monochrome = normalization_monochrome || effective_color.monochrome;
 
     apply_color_grading_stage(
         &mut working,
         &effective_color,
+        effective_monochrome,
         preset_color.map(|p| &p.curves),
         &user_color.curves,
     );
@@ -514,16 +530,25 @@ pub(crate) fn apply_normalization_stage(
 }
 
 /// Step 3 pipeline stage: creative color grading in working linear Rec.709/sRGB.
+///
+/// When `effective_monochrome` is true, Rec.709 linear luminance collapse runs
+/// after Channel Mixer & 8-band HSL Luminance (`B&W Mix`) and before Split
+/// Toning & Tone Curves (replacing Vibrance & Saturation).
 pub(crate) fn apply_color_grading_stage(
     image: &mut LinearRgbImage,
     color: &ColorGradingState,
+    effective_monochrome: bool,
     preset_curves: Option<&CurvesState>,
     user_curves: &CurvesState,
 ) {
     apply_channel_mixer(image, &color.channel_mixer, None);
-    apply_hsl(image, &color.hsl, None);
-    apply_vibrance(image, color.vibrance, None);
-    apply_saturation(image, color.saturation, None);
+    apply_hsl(image, &color.hsl, effective_monochrome, None);
+    if effective_monochrome {
+        apply_monochrome(image);
+    } else {
+        apply_vibrance(image, color.vibrance, None);
+        apply_saturation(image, color.saturation, None);
+    }
     apply_split_toning(image, &color.split_toning, None);
     apply_layered_curves(image, preset_curves, user_curves, None);
 }
@@ -697,7 +722,13 @@ mod tests {
         let mut working = LinearRgbImage::new(2, 1, vec![0.2, 0.4, 0.6, 0.7, 0.3, 0.1]).unwrap();
         let before = working.data.clone();
         let neutral_curves = CurvesState::default();
-        apply_color_grading_stage(&mut working, &ColorGradingState::default(), None, &neutral_curves);
+        apply_color_grading_stage(
+            &mut working,
+            &ColorGradingState::default(),
+            false,
+            None,
+            &neutral_curves,
+        );
         apply_effects_stage(&mut working, &EffectsState::default());
         assert_eq!(working.data, before);
     }
@@ -727,6 +758,7 @@ mod tests {
             &ColorGradingState::default(),
             &EffectsState::default(),
             None,
+            false,
         );
         let cap_after_first = scratch.capacity();
 
@@ -734,7 +766,7 @@ mod tests {
             id: "test:bw".to_string(),
             name: "B&W".to_string(),
             color: ColorGradingState {
-                saturation: -100.0,
+                monochrome: true,
                 ..ColorGradingState::default()
             },
             effects: EffectsState::default(),
@@ -745,6 +777,7 @@ mod tests {
             &ColorGradingState::default(),
             &EffectsState::default(),
             Some(&bw_preset),
+            false,
         );
         assert_eq!(scratch.capacity(), cap_after_first);
         assert_eq!(bw_rgb.len(), base.width * base.height * 3);
@@ -877,5 +910,100 @@ mod tests {
             Some([1.0, 1.0, 1.0]),
         );
         assert_eq!(no_upscale_size, [12, 9]);
+    }
+
+    #[test]
+    fn monochrome_collapses_after_hsl_bw_mix_and_before_split_toning_without_sat_leak() {
+        use crate::core::sidecar::{HslBand, HslState, SplitToningState, ToneTint};
+
+        let source = LinearRgbImage::new(2, 1, vec![0.7, 0.1, 0.1, 0.1, 0.1, 0.7]).unwrap();
+
+        // 1. Step 2 remains full linear RGB even when normalization.monochrome == true.
+        let mut step2 = source.clone();
+        let norm_mono = NormalizationState {
+            monochrome: true,
+            ..NormalizationState::default()
+        };
+        apply_normalization_stage(
+            &mut step2,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &norm_mono,
+            false,
+            Some([1.0; 3]),
+        );
+        assert!(step2.data[0] > step2.data[2] * 3.0);
+
+        // 2. Preset monochrome prevents positive user saturation from leaking color back,
+        // while HSL luminance shifts blue pixel brightness before collapse.
+        let mut scratch = Vec::new();
+        let base_bw = AdjustmentState {
+            preset: Some(AppliedPreset {
+                id: "test:bw".to_string(),
+                name: "B&W".to_string(),
+                color: ColorGradingState {
+                    monochrome: true,
+                    ..ColorGradingState::default()
+                },
+                effects: EffectsState::default(),
+            }),
+            color: ColorGradingState {
+                saturation: 100.0,
+                vibrance: 100.0,
+                ..ColorGradingState::default()
+            },
+            ..AdjustmentState::default()
+        };
+        let bw_plain = render_preview_into(
+            &source,
+            &mut scratch,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &base_bw,
+            Some([1.0; 3]),
+        );
+        assert_eq!(bw_plain[0], bw_plain[1]);
+        assert_eq!(bw_plain[1], bw_plain[2]);
+        assert_eq!(bw_plain[3], bw_plain[4]);
+        assert_eq!(bw_plain[4], bw_plain[5]);
+
+        // Darkening Blue luminance in B&W Mix darkens the blue pixel (pixel 1) while staying neutral.
+        let mut bw_mix = base_bw.clone();
+        bw_mix.color.hsl = HslState {
+            blue: HslBand {
+                luminance: -80.0,
+                ..HslBand::default()
+            },
+            ..HslState::default()
+        };
+        let bw_dark_blue = render_preview_into(
+            &source,
+            &mut scratch,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &bw_mix,
+            Some([1.0; 3]),
+        );
+        assert!(bw_dark_blue[3] < bw_plain[3]);
+        assert_eq!(bw_dark_blue[3], bw_dark_blue[4]);
+
+        // 3. Split Toning runs after monochrome collapse, enabling warm sepia toning.
+        let mut sepia = base_bw;
+        sepia.color.split_toning = SplitToningState {
+            midtones: ToneTint {
+                hue: 38.0,
+                saturation: 60.0,
+            },
+            ..SplitToningState::default()
+        };
+        let sepia_rgb = render_preview_into(
+            &source,
+            &mut scratch,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            &sepia,
+            Some([1.0; 3]),
+        );
+        assert!(sepia_rgb[0] > sepia_rgb[2], "expected warm sepia tint after collapse");
     }
 }

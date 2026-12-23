@@ -36,10 +36,10 @@ use uuid::Uuid;
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader::{self, LoadedContent, RawMetadata};
 use crate::core::sidecar::{
-    AdjustmentState, AppliedPreset, BlemishSpot, ColorGradingState, EffectsState,
-    LensCorrectionState, NegativeInversionState, NormalizationState, TechnicalState,
+    AdjustmentState, AppliedPreset, BlemishSpot, ColorGradingState, ColorProfile, EffectsState,
+    LensCorrectionState, NegativeInversionState, NormalizationState, TechnicalState, WbRange,
 };
-use crate::pipeline::{self, Histogram, LinearRgbImage};
+use crate::pipeline::{self, AutoToneResult, ColorMatrix, Histogram, LinearRgbImage};
 
 /// Compact 8-bit alpha map of the currently inspected Step 4 mask, evaluated
 /// off the UI thread so the viewport can render a translucent ruby-lith overlay.
@@ -101,6 +101,23 @@ pub enum WorkerRequest {
         generation: u64,
         path: PathBuf,
         technical: TechnicalState,
+    },
+    /// Estimates automatic Step 2 Exposure & Tone sliders (`exposure_ev`,
+    /// `contrast`, `highlights`, `shadows`, `whites`, `blacks`) from `post_step1`.
+    AutoExposureTone {
+        generation: u64,
+        path: PathBuf,
+        technical: TechnicalState,
+        normalization: NormalizationState,
+    },
+    /// Sequentially estimates camera-linear Auto WB and then Auto Exposure &
+    /// Tone using the resulting WB (and extreme-IR Raw Sensor switch when
+    /// applicable) in one atomic worker pass.
+    AutoWbAndTone {
+        generation: u64,
+        path: PathBuf,
+        technical: TechnicalState,
+        normalization: NormalizationState,
     },
     /// Samples a 5×5 pre-inversion camera-linear patch for the Step 1 Film
     /// Negative base pipette.
@@ -166,6 +183,17 @@ pub enum WorkerResponse {
         multipliers: [f32; 3],
         sampled_rgb: [f32; 3],
         source: WbSampleSource,
+    },
+    AutoExposureToneComputed {
+        generation: u64,
+        path: PathBuf,
+        result: AutoToneResult,
+    },
+    AutoWbAndToneComputed {
+        generation: u64,
+        path: PathBuf,
+        wb_multipliers: Option<[f32; 3]>,
+        tone: AutoToneResult,
     },
     NegativeBaseSampled {
         generation: u64,
@@ -297,10 +325,23 @@ struct PostStep1Cache {
 }
 
 /// Canonical cache key for the full Step 2 output (`post_step2`).
+/// Ignores `normalization.monochrome` because Step 2 stays full linear RGB and
+/// luminance collapse runs inside Step 3.
 #[derive(Clone, Debug, PartialEq)]
 struct Step2CacheKey {
     step1: Step1CacheKey,
     normalization: NormalizationState,
+}
+
+impl Step2CacheKey {
+    fn from_states(step1: Step1CacheKey, normalization: &NormalizationState) -> Self {
+        let mut effective = normalization.clone();
+        effective.monochrome = false;
+        Self {
+            step1,
+            normalization: effective,
+        }
+    }
 }
 
 struct PostStep2Cache {
@@ -315,6 +356,7 @@ struct Step3CacheKey {
     step2: Step2CacheKey,
     color: ColorGradingState,
     preset_color: Option<ColorGradingState>,
+    effective_monochrome: bool,
 }
 
 struct PostStep3Cache {
@@ -501,10 +543,7 @@ impl CachedRaw {
             Some(c) => c.key.clone(),
             None => Step1CacheKey::from_technical(technical, mode),
         };
-        let key = Step2CacheKey {
-            step1: step1_key,
-            normalization: normalization.clone(),
-        };
+        let key = Step2CacheKey::from_states(step1_key, normalization);
         if self
             .post_step2
             .as_ref()
@@ -561,16 +600,17 @@ impl CachedRaw {
         );
         let step2_key = match self.post_step2.as_ref() {
             Some(c) => c.key.clone(),
-            None => Step2CacheKey {
-                step1: Step1CacheKey::from_technical(&adjustment_state.technical, mode),
-                normalization: adjustment_state.normalization.clone(),
-            },
+            None => Step2CacheKey::from_states(
+                Step1CacheKey::from_technical(&adjustment_state.technical, mode),
+                &adjustment_state.normalization,
+            ),
         };
         let preset_color = adjustment_state.preset.as_ref().map(|p| p.color.clone());
         let key = Step3CacheKey {
             step2: step2_key,
             color: adjustment_state.color.clone(),
             preset_color,
+            effective_monochrome: adjustment_state.effective_monochrome(),
         };
         if self
             .post_step3
@@ -591,6 +631,7 @@ impl CachedRaw {
             &mut reuse,
             adjustment_state.preset.as_ref().map(|p| &p.color),
             &adjustment_state.color,
+            adjustment_state.normalization.monochrome,
         );
         self.post_step3 = Some(PostStep3Cache { key, image });
     }
@@ -642,6 +683,22 @@ struct PendingAutoWb {
 }
 
 #[derive(Debug, PartialEq)]
+struct PendingAutoTone {
+    generation: u64,
+    path: PathBuf,
+    technical: TechnicalState,
+    normalization: NormalizationState,
+}
+
+#[derive(Debug, PartialEq)]
+struct PendingAutoWbAndTone {
+    generation: u64,
+    path: PathBuf,
+    technical: TechnicalState,
+    normalization: NormalizationState,
+}
+
+#[derive(Debug, PartialEq)]
 struct PendingNegativeSample {
     generation: u64,
     path: PathBuf,
@@ -681,6 +738,7 @@ struct PresetThumbQueue {
     post_step2: LinearRgbImage,
     user_color: ColorGradingState,
     user_effects: EffectsState,
+    normalization_monochrome: bool,
     scratch: Vec<f32>,
     jobs: VecDeque<PresetThumbJob>,
 }
@@ -691,6 +749,8 @@ struct DrainedBatch {
     reload_lens_db: Option<Option<PathBuf>>,
     wb_sample: Option<PendingWbSample>,
     auto_wb: Option<PendingAutoWb>,
+    auto_tone: Option<PendingAutoTone>,
+    auto_wb_and_tone: Option<PendingAutoWbAndTone>,
     negative_sample: Option<PendingNegativeSample>,
     negative_analyze: Option<PendingNegativeAnalyze>,
     preset_thumbs: Option<PresetThumbCommand>,
@@ -853,6 +913,12 @@ fn worker_loop(
         if let Some(auto_wb) = batch.auto_wb {
             process_auto_white_balance(&lens_db, &mut cached_raw, &responses, auto_wb);
         }
+        if let Some(auto_tone) = batch.auto_tone {
+            process_auto_exposure_tone(&lens_db, &mut cached_raw, &responses, auto_tone);
+        }
+        if let Some(auto_both) = batch.auto_wb_and_tone {
+            process_auto_wb_and_tone(&lens_db, &mut cached_raw, &responses, auto_both);
+        }
         if let Some(sample) = batch.negative_sample {
             process_sample_negative_base(&lens_db, &mut cached_raw, &responses, sample);
         }
@@ -881,6 +947,7 @@ fn worker_loop(
                     &queue.user_color,
                     &queue.user_effects,
                     job.preset.as_ref(),
+                    queue.normalization_monochrome,
                 );
                 let _ = responses.send(WorkerResponse::PresetThumbReady {
                     generation: queue.generation,
@@ -981,6 +1048,35 @@ fn absorb_request(request: WorkerRequest, batch: &mut DrainedBatch) -> bool {
             });
             batch.wb_sample = None;
         }
+        WorkerRequest::AutoExposureTone {
+            generation,
+            path,
+            technical,
+            normalization,
+        } => {
+            batch.auto_tone = Some(PendingAutoTone {
+                generation,
+                path,
+                technical,
+                normalization,
+            });
+            batch.auto_wb_and_tone = None;
+        }
+        WorkerRequest::AutoWbAndTone {
+            generation,
+            path,
+            technical,
+            normalization,
+        } => {
+            batch.auto_wb_and_tone = Some(PendingAutoWbAndTone {
+                generation,
+                path,
+                technical,
+                normalization,
+            });
+            batch.auto_wb = None;
+            batch.auto_tone = None;
+        }
         WorkerRequest::SampleNegativeBase {
             generation,
             path,
@@ -1073,6 +1169,7 @@ fn build_preset_thumb_queue(
         post_step2,
         user_color: pending.base_adjustments.color,
         user_effects: pending.base_adjustments.effects,
+        normalization_monochrome: pending.base_adjustments.normalization.monochrome,
         scratch,
         jobs: pending.jobs.into_iter().collect(),
     })
@@ -1125,6 +1222,87 @@ fn process_auto_white_balance(
             source: WbSampleSource::Auto,
         });
     }
+}
+
+fn process_auto_exposure_tone(
+    lens_db: &LensDatabase,
+    cached_raw: &mut Option<CachedRaw>,
+    responses: &mpsc::Sender<WorkerResponse>,
+    req: PendingAutoTone,
+) {
+    let Some(cached) = cached_raw.as_mut().filter(|raw| raw.path == req.path) else {
+        return;
+    };
+    cached.ensure_post_step1(lens_db, &req.technical, RenderMode::Final);
+    let camera_wb = cached.metadata.camera_wb;
+    let color_matrix = cached.metadata.camera_to_srgb;
+    let sensor_clip = (!cached.metadata.is_hdr_float).then_some(cached.metadata.sensor_clip);
+    let (post_step1, _) = cached.post_step1_image();
+    let result = pipeline::auto_exposure_tone_from_linear(
+        post_step1,
+        camera_wb,
+        &color_matrix,
+        &req.normalization,
+        req.technical.negative.is_active(),
+        sensor_clip,
+    );
+    let _ = responses.send(WorkerResponse::AutoExposureToneComputed {
+        generation: req.generation,
+        path: req.path,
+        result,
+    });
+}
+
+fn process_auto_wb_and_tone(
+    lens_db: &LensDatabase,
+    cached_raw: &mut Option<CachedRaw>,
+    responses: &mpsc::Sender<WorkerResponse>,
+    req: PendingAutoWbAndTone,
+) {
+    let Some(cached) = cached_raw.as_mut().filter(|raw| raw.path == req.path) else {
+        return;
+    };
+    cached.ensure_post_step1(lens_db, &req.technical, RenderMode::Final);
+    let camera_wb = cached.metadata.camera_wb;
+    let color_matrix = cached.metadata.camera_to_srgb;
+    let sensor_clip = (!cached.metadata.is_hdr_float).then_some(cached.metadata.sensor_clip);
+    let negative_inverted = req.technical.negative.is_active();
+    let (post_step1, _) = cached.post_step1_image();
+
+    let wb_multipliers = pipeline::auto_white_balance_from_linear(post_step1).map(|(mul, _)| mul);
+
+    // Measure Exposure & Tone on the post-WB (and post-extreme-IR-switch)
+    // working-linear luminance so WB neutralization informs Tone accurately.
+    let mut post_wb_norm = req.normalization;
+    if let Some(mul) = wb_multipliers {
+        post_wb_norm.wb_custom_mul = Some(mul);
+        post_wb_norm.wb_temperature = 0.0;
+        post_wb_norm.wb_tint = 0.0;
+        if pipeline::is_extreme_wb_cast(mul)
+            && post_wb_norm.color_profile == ColorProfile::CameraDefault
+            && color_matrix != ColorMatrix::IDENTITY
+            && !negative_inverted
+        {
+            post_wb_norm.color_profile = ColorProfile::RawSensorIdentity;
+            post_wb_norm.wb_range = WbRange::Wide;
+            post_wb_norm.color_profile_explicit = false;
+        }
+    }
+
+    let tone = pipeline::auto_exposure_tone_from_linear(
+        post_step1,
+        camera_wb,
+        &color_matrix,
+        &post_wb_norm,
+        negative_inverted,
+        sensor_clip,
+    );
+    let _ = responses.send(WorkerResponse::AutoWbAndToneComputed {
+        generation: req.generation,
+        path: req.path,
+        wb_multipliers,
+        tone,
+    });
 }
 
 fn process_sample_negative_base(
@@ -1378,7 +1556,6 @@ mod tests {
     use super::*;
     use crate::core::loader::ImageMetadata;
     use crate::core::sidecar::{BlemishMode, CropAspectRatio, CropState};
-    use crate::pipeline::ColorMatrix;
 
     fn spawn_or_panic() -> WorkerHandle {
         match WorkerHandle::spawn() {
@@ -1802,6 +1979,7 @@ mod tests {
             &queue.user_color,
             &queue.user_effects,
             first.preset.as_ref(),
+            queue.normalization_monochrome,
         );
         assert_eq!(rgb.len(), 40 * 20 * 3);
 
@@ -1964,5 +2142,134 @@ mod tests {
         let ptr2 = cached.post_step3.as_ref().unwrap().image.data.as_ptr();
         assert_eq!(ptr1, ptr2);
         assert_ne!(rgb1, rgb2);
+    }
+
+    #[test]
+    fn monochrome_toggle_hits_post_step2_cache_and_busts_post_step3_cache() {
+        use crate::core::sidecar::{LinearGradientMask, LocalMask, MaskShape};
+
+        let mut data = Vec::with_capacity(20 * 10 * 3);
+        for _ in 0..(20 * 10) {
+            data.extend_from_slice(&[0.6, 0.25, 0.1]);
+        }
+        let preview_base = LinearRgbImage::new(20, 10, data).unwrap();
+        let metadata = RawMetadata {
+            image: ImageMetadata::default(),
+            sensor_width: 20,
+            sensor_height: 10,
+            camera_wb: [1.0, 1.0, 1.0],
+            camera_to_srgb: ColorMatrix::IDENTITY,
+            iso_speed: 100,
+            shutter: 0.01,
+            aperture: 4.0,
+            focal_len: 35.0,
+            focal_len_35mm_equiv: None,
+            focus_distance: None,
+            is_hdr_float: false,
+            sensor_clip: [1.0, 1.0, 1.0],
+            gps: None,
+        };
+        let mut cached = CachedRaw {
+            path: PathBuf::from("mono.NEF"),
+            metadata,
+            preview_base,
+            post_lens: None,
+            post_step1: None,
+            post_step2: None,
+            post_step3: None,
+            scratch: Vec::new(),
+            mask_buf: Vec::new(),
+            comp_buf: Vec::new(),
+        };
+        let db = LensDatabase::default();
+
+        let mut adj = AdjustmentState::default();
+        adj.masks.items.push(LocalMask::new(
+            "Grad",
+            MaskShape::LinearGradient(LinearGradientMask::default()),
+        ));
+
+        let (color_rgb, _, _, _) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, None);
+        let step2_ptr_color = cached.post_step2.as_ref().unwrap().image.data.as_ptr();
+        assert!(color_rgb[0] > color_rgb[2]);
+
+        // Toggling Step 2 monochrome must reuse post_step2 (full RGB) while
+        // recomputing post_step3 into neutral monochrome.
+        adj.normalization.monochrome = true;
+        let (mono_rgb, _, _, _) =
+            render_from_cached_raw(&mut cached, &db, &adj, RenderMode::Final, None);
+        let step2_ptr_mono = cached.post_step2.as_ref().unwrap().image.data.as_ptr();
+        assert_eq!(step2_ptr_color, step2_ptr_mono);
+        assert_eq!(mono_rgb[0], mono_rgb[1]);
+        assert_eq!(mono_rgb[1], mono_rgb[2]);
+    }
+
+    #[test]
+    fn auto_wb_and_tone_runs_sequentially_on_post_wb_luminance() {
+        // Underexposed warm/tinted scene (R >> B): WB must neutralize first and
+        // Tone must compute positive EV against the neutralized luminance.
+        let mut data = Vec::with_capacity(32 * 32 * 3);
+        for i in 0..(32 * 32) {
+            let t = i as f32 / (32 * 32 - 1) as f32;
+            let base = 0.005 + 0.08 * t * t;
+            data.extend_from_slice(&[base * 2.0, base, base * 0.4]);
+        }
+        let preview_base = LinearRgbImage::new(32, 32, data).unwrap();
+        let metadata = RawMetadata {
+            image: ImageMetadata::default(),
+            sensor_width: 32,
+            sensor_height: 32,
+            camera_wb: [1.0, 1.0, 1.0],
+            camera_to_srgb: ColorMatrix::IDENTITY,
+            iso_speed: 100,
+            shutter: 0.01,
+            aperture: 4.0,
+            focal_len: 35.0,
+            focal_len_35mm_equiv: None,
+            focus_distance: None,
+            is_hdr_float: false,
+            sensor_clip: [1.0, 1.0, 1.0],
+            gps: None,
+        };
+        let mut cached_opt = Some(CachedRaw {
+            path: PathBuf::from("tinted.NEF"),
+            metadata,
+            preview_base,
+            post_lens: None,
+            post_step1: None,
+            post_step2: None,
+            post_step3: None,
+            scratch: Vec::new(),
+            mask_buf: Vec::new(),
+            comp_buf: Vec::new(),
+        });
+        let db = LensDatabase::default();
+        let (tx, rx) = mpsc::channel();
+        process_auto_wb_and_tone(
+            &db,
+            &mut cached_opt,
+            &tx,
+            PendingAutoWbAndTone {
+                generation: 9,
+                path: PathBuf::from("tinted.NEF"),
+                technical: TechnicalState::default(),
+                normalization: NormalizationState::default(),
+            },
+        );
+        match rx.try_recv().expect("expected AutoWbAndToneComputed") {
+            WorkerResponse::AutoWbAndToneComputed {
+                generation,
+                wb_multipliers,
+                tone,
+                ..
+            } => {
+                assert_eq!(generation, 9);
+                let mul = wb_multipliers.expect("expected WB multipliers");
+                assert!(mul[2] > mul[0], "expected blue boost over red, got {mul:?}");
+                assert!(tone.exposure_ev > 1.0, "expected positive EV, got {tone:?}");
+            }
+            _ => panic!("unexpected response variant"),
+        }
     }
 }

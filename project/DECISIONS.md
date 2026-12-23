@@ -790,6 +790,27 @@ Phase 3's initial Step 2 `Full-Spectrum & Profile` section tucked `Color Profile
 
 Separating optical/sensor calibration (Step 2 IR / Filter Presets + per-camera defaults) from creative looks (Step 3/5 Presets) lets full-spectrum photographers combine any filter setup with any creative grade, eliminates repetitive per-photo setup on converted bodies, and keeps `.lowlab` sidecar schema v1 backward-compatible.
 
+---
+
+## Phase 7.1: Auto Exposure & Tone — Pre-Exposure Working-Linear Analysis Tuning All 6 Tonal Sliders
+
+**Date:** 2026-12-23
+**Status:** Accepted (user-confirmed, implemented)
+
+### Context
+
+Step 2 (`Exposure & WB`) needed an off-UI-thread **Auto Exposure & Tone** action alongside `Auto` WB that gives photographers an immediate, editable starting point across standard RAWs, full-spectrum/IR images, unbounded HDR Linear DNGs, and Step 1d inverted film negatives.
+
+### Decision
+
+1. **Slider scope:** `Auto` on Step 2's `Exposure & Tone` header tunes all 6 tonal controls (`exposure_ev`, `contrast`, `highlights`, `shadows`, `whites`, `blacks`) as normal editable sliders (no separate `Reset Tone` button — reversible via double-click or `Reset step`).
+2. **Pre-exposure working-linear sampling (`pipeline/tone.rs`, `core/worker.rs`):** Sample ~32,768 strided pixels from worker-owned `post_step1` (`RenderMode::Final`) and apply the photo's active Step 2a White Balance (+ highlight reconstruction when `!negative_inverted`) and Color Profile matrix (bypassing `camera_wb` / `rgb_cam` when Step 1d Film Negative inversion is active). Measuring before Exposure/Tone guarantees idempotence across repeated clicks, excludes cropped borders, and behaves identically on full-spectrum/IR and negative scans with `< 1 ms` latency and zero full-image allocations.
+3. **Closed-form calibration against LowLab's exact tone formulas:** Anchor `exposure_ev` (`[-2.5, +2.5]` EV, `0.05` step) using a damped geometric-mean / median midtone key with a highlight headroom cap; invert LowLab's exact `Highlights`, `Shadows`, `Whites`, and `Blacks` equations sequentially on the exposed percentiles so sliders never double-boost; derive `Contrast` (`[-20, +35]`) from the post-endpoint perceptual sRGB mid-spread (`p85 - p15`). Guard all-black and uniform frames cleanly.
+
+### Rationale
+
+Keeping Auto Tone strictly off the UI thread, idempotent, and calibrated to LowLab's own linear tone equations delivers natural results across diverse scenes without adding dependencies or mutating sidecar schema version.
+
 
 
 

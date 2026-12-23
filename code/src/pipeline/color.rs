@@ -432,6 +432,81 @@ fn trimmed_mean(values: &mut [f32]) -> f32 {
     sum / (slice.len().max(1) as f32)
 }
 
+/// Applies channel-level white-balance multipliers to a single camera-linear
+/// pixel, optionally applying the same C1 smoothstep highlight reconstruction
+/// as `apply_white_balance_reconstructing_highlights`.
+#[inline]
+pub(crate) fn white_balance_pixel_with_highlights(
+    raw: [f32; 3],
+    multipliers: [f32; 3],
+    sensor_clip: Option<[f32; 3]>,
+) -> [f32; 3] {
+    if multipliers == [1.0, 1.0, 1.0] {
+        return raw;
+    }
+    let mut wb = [
+        raw[0] * multipliers[0],
+        raw[1] * multipliers[1],
+        raw[2] * multipliers[2],
+    ];
+    if let Some(sensor_clip) = sensor_clip {
+        const KNEE_FACTOR: f32 = 0.94;
+        const CEIL_FACTOR: f32 = 0.99;
+        let clip = [
+            sanitize_clip_level(sensor_clip[0]),
+            sanitize_clip_level(sensor_clip[1]),
+            sanitize_clip_level(sensor_clip[2]),
+        ];
+        let knee = [
+            clip[0] * KNEE_FACTOR,
+            clip[1] * KNEE_FACTOR,
+            clip[2] * KNEE_FACTOR,
+        ];
+        if raw[0] > knee[0] || raw[1] > knee[1] || raw[2] > knee[2] {
+            let max_wb = wb[0].max(wb[1]).max(wb[2]);
+            for c in 0..3 {
+                if raw[c] > knee[c] && wb[c] < max_wb {
+                    let inv_span = 1.0 / (clip[c] * (CEIL_FACTOR - KNEE_FACTOR));
+                    let u = ((raw[c] - knee[c]) * inv_span).clamp(0.0, 1.0);
+                    let t = u * u * (3.0 - 2.0 * u);
+                    wb[c] += t * (max_wb - wb[c]);
+                }
+            }
+        }
+    }
+    wb
+}
+
+/// Applies a camera->working color matrix to a single linear pixel, clamping
+/// negative out-of-gamut components to `0.0`.
+#[inline]
+pub(crate) fn apply_color_matrix_pixel(rgb: [f32; 3], matrix: &ColorMatrix) -> [f32; 3] {
+    if *matrix == ColorMatrix::IDENTITY {
+        return [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+    }
+    let m = matrix.0;
+    let [r, g, b] = rgb;
+    [
+        (m[0][0] * r + m[0][1] * g + m[0][2] * b).max(0.0),
+        (m[1][0] * r + m[1][1] * g + m[1][2] * b).max(0.0),
+        (m[2][0] * r + m[2][1] * g + m[2][2] * b).max(0.0),
+    ]
+}
+
+/// Collapses working linear Rec.709/sRGB RGB to Rec.709 linear luminance
+/// (`[Y, Y, Y]`) in place, preserving HDR headroom above `1.0`.
+///
+/// Runs inside Step 3 (`apply_color_grading_stage`) after Channel Mixer &
+/// 8-band HSL B&W Mix and before Split Toning & Tone Curves.
+pub fn apply_monochrome(image: &mut LinearRgbImage) {
+    for_each_pixel_chunk_mut(&mut image.data, None, |pixels, _| {
+        for pixel in pixels {
+            let y = linear_luminance(pixel[0].max(0.0), pixel[1].max(0.0), pixel[2].max(0.0));
+            *pixel = [y, y, y];
+        }
+    });
+}
+
 /// Applies channel-level white-balance multipliers in place for standard
 /// integer-sensor RAWs using the camera's exact per-channel `sensor_clip`
 /// ceiling (`[R, G, B]` in `[0.65..=1.0]`, derived from LibRaw `linear_max`,
@@ -996,5 +1071,23 @@ mod tests {
         assert!((canon.data[0] - 0.871).abs() < 1e-5);
         assert!((canon.data[1] - 0.871).abs() < 1e-5);
         assert!((canon.data[2] - 0.871).abs() < 1e-5);
+    }
+
+    #[test]
+    fn monochrome_collapses_to_rec709_linear_luminance_and_preserves_hdr() {
+        let mut img =
+            LinearRgbImage::new(2, 1, vec![0.8, 0.4, 0.1, 2.5, 1.5, 0.5]).unwrap();
+        apply_monochrome(&mut img);
+
+        let y0 = linear_luminance(0.8, 0.4, 0.1);
+        assert!((img.data[0] - y0).abs() < 1e-6);
+        assert_eq!(img.data[0], img.data[1]);
+        assert_eq!(img.data[1], img.data[2]);
+
+        let y1 = linear_luminance(2.5, 1.5, 0.5);
+        assert!(y1 > 1.0);
+        assert!((img.data[3] - y1).abs() < 1e-6);
+        assert_eq!(img.data[3], img.data[4]);
+        assert_eq!(img.data[4], img.data[5]);
     }
 }

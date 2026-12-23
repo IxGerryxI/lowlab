@@ -253,6 +253,8 @@ pub struct TechnicalContext<'a> {
     pub camera_default: Option<(ColorProfile, WbRange)>,
     pub ir_profiles: &'a [IrProfileDefinition],
     pub auto_wb_in_flight: bool,
+    pub auto_tone_in_flight: bool,
+    pub auto_wb_and_tone_in_flight: bool,
 }
 
 #[derive(Default)]
@@ -271,6 +273,10 @@ pub struct DevelopUiResult {
     /// Request an off-UI-thread Step 2 Auto WB pass (from the `Auto` button or
     /// applying an IR Filter Preset with `IrWbMode::Auto`).
     pub auto_wb: bool,
+    /// Request an off-UI-thread Step 2 Auto Exposure & Tone pass.
+    pub auto_tone: bool,
+    /// Request a sequential off-UI-thread Step 2 Auto WB + Exposure & Tone pass.
+    pub auto_wb_and_tone: bool,
     /// User manually changed Step 2 Color Profile (clears any footer auto-switch Undo).
     pub profile_manually_changed: bool,
     /// User clicked "Set as default for [Camera]" in Step 2.
@@ -419,6 +425,8 @@ pub fn show(
             result.changed |= step_res.changed;
             result.needs_render |= step_res.needs_render;
             result.auto_wb |= step_res.auto_wb;
+            result.auto_tone |= step_res.auto_tone;
+            result.auto_wb_and_tone |= step_res.auto_wb_and_tone;
             result.profile_manually_changed |= step_res.profile_manually_changed;
             if step_res.set_camera_default.is_some() {
                 result.set_camera_default = step_res.set_camera_default;
@@ -432,10 +440,12 @@ pub fn show(
             }
         }
         DevelopStep::ColorGrading => {
+            let effective_mono = adjustments.effective_monochrome();
             let color_res = show_color_grading_step(
                 ui,
                 &mut adjustments.color,
                 &mut adjustments.preset,
+                effective_mono,
                 color_ui,
             );
             result.changed |= color_res.changed;
@@ -443,7 +453,8 @@ pub fn show(
             result.open_presets_modal |= color_res.open_presets_modal;
         }
         DevelopStep::Masks => {
-            let mask_res = show_masks_step(ui, &mut adjustments.masks, masks_ui);
+            let effective_mono = adjustments.effective_monochrome();
+            let mask_res = show_masks_step(ui, &mut adjustments.masks, effective_mono, masks_ui);
             result.changed |= mask_res.changed;
             result.needs_render |= mask_res.needs_render;
         }
@@ -452,39 +463,6 @@ pub fn show(
             result.changed |= changed;
             result.needs_render |= changed;
         }
-    }
-
-    if !adjustments.is_neutral_for_camera_default(tech_ctx.camera_default) {
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-                let tooltip = if tech_ctx.camera_default.is_some() {
-                    "Reset all steps back to the camera default"
-                } else {
-                    "Reset all steps to neutral"
-                };
-                if ui
-                    .button(egui::RichText::new("Reset all").size(12.0))
-                    .on_hover_text(tooltip)
-                    .clicked()
-                {
-                    *adjustments = AdjustmentState {
-                        normalization: NormalizationState::from_camera_default_opt(
-                            tech_ctx.camera_default,
-                        ),
-                        ..AdjustmentState::default()
-                    };
-                    tech_ui.selected_spot = None;
-                    masks_ui.reset_selection();
-                    result.profile_manually_changed = true;
-                    result.changed = true;
-                    result.needs_render = true;
-                }
-            });
-        });
     }
 
     result
@@ -1776,7 +1754,87 @@ fn show_normalization_step(
         wb_ui.last_seen_profile = Some(current_profile);
     }
 
-    // 1. Promoted 1-line Color Profile selector above White Balance.
+    // 0. Dedicated Color / Monochrome select at the top of Step 2.
+    const STEP2_SELECT_WIDTH: f32 = 128.0;
+    let preset_mono_name = adjustments
+        .preset
+        .as_ref()
+        .filter(|p| p.color.monochrome)
+        .map(|p| p.name.clone());
+    let effective_mono = adjustments.effective_monochrome();
+    let treatment_locked_by_preset =
+        preset_mono_name.is_some() && !adjustments.normalization.monochrome;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Treatment")
+                .size(GROUP_HEADER_SIZE)
+                .weak()
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let selected_label = if effective_mono {
+                "Monochrome"
+            } else {
+                "Color"
+            };
+            let combo_resp = ui
+                .add_enabled_ui(!treatment_locked_by_preset, |ui| {
+                    egui::ComboBox::from_id_salt("step2-treatment-select")
+                        .width(STEP2_SELECT_WIDTH)
+                        .selected_text(egui::RichText::new(selected_label).size(12.0))
+                        .show_ui(ui, |ui| {
+                            let color_tooltip = if let Some(ref name) = preset_mono_name {
+                                format!(
+                                    "Clear Step 2 Monochrome toggle (preset \"{name}\" will still keep the image Monochrome)"
+                                )
+                            } else {
+                                "Full color development".to_string()
+                            };
+                            if ui
+                                .selectable_label(!effective_mono, "Color")
+                                .on_hover_text(color_tooltip)
+                                .clicked()
+                                && adjustments.normalization.monochrome
+                            {
+                                adjustments.normalization.monochrome = false;
+                                res.changed = true;
+                                res.needs_render = true;
+                            }
+                            let mono_tooltip = "Convert to Rec.709 monochrome (Step 2 WB, Channel Mixer & Step 3 B&W Mix still shape tonal contrast).";
+                            if ui
+                                .selectable_label(effective_mono, "Monochrome")
+                                .on_hover_text(mono_tooltip)
+                                .clicked()
+                                && !adjustments.normalization.monochrome
+                            {
+                                adjustments.normalization.monochrome = true;
+                                res.changed = true;
+                                res.needs_render = true;
+                            }
+                        })
+                })
+                .inner
+                .response;
+            if let Some(ref name) = preset_mono_name {
+                if treatment_locked_by_preset {
+                    combo_resp.on_disabled_hover_text(format!(
+                        "Active preset \"{name}\" enforces Monochrome — clear or switch preset in Step 3 to return to Color"
+                    ));
+                }
+            }
+        });
+    });
+    if let Some(ref name) = preset_mono_name {
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(format!("Monochrome active via preset \"{name}\"."))
+                .size(11.5)
+                .weak(),
+        );
+    }
+    ui.add_space(6.0);
+
+    // 1. Promoted 1-line Color Profile select above White Balance.
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Color Profile")
@@ -1829,75 +1887,99 @@ fn show_normalization_step(
                 }
             });
 
-            for profile in [ColorProfile::RawSensorIdentity, ColorProfile::CameraDefault] {
-                let tooltip = match profile {
-                    ColorProfile::CameraDefault if !has_camera_matrix => {
-                        "Standard visible-light color matrix from camera metadata. Note: LibRaw has no color matrix for this camera, so Camera already uses identity."
+            let mut picked_profile: Option<ColorProfile> = None;
+            let profile_resp = ui
+                .add_enabled_ui(!negative_inverted, |ui| {
+                    egui::ComboBox::from_id_salt("step2-color-profile-select")
+                        .width(STEP2_SELECT_WIDTH)
+                        .selected_text(
+                            egui::RichText::new(adjustments.normalization.color_profile.short_label())
+                                .size(12.0),
+                        )
+                        .show_ui(ui, |ui| {
+                            for profile in [
+                                ColorProfile::CameraDefault,
+                                ColorProfile::RawSensorIdentity,
+                            ] {
+                                let tooltip = match profile {
+                                    ColorProfile::CameraDefault if !has_camera_matrix => {
+                                        "Standard visible-light color matrix from camera metadata. Note: LibRaw has no color matrix for this camera, so Camera already uses identity."
+                                    }
+                                    ColorProfile::CameraDefault => {
+                                        "Standard visible-light color matrix from camera metadata (for unmodified cameras or full-spectrum bodies with a UV/IR-cut hot-mirror filter)."
+                                    }
+                                    ColorProfile::RawSensorIdentity => {
+                                        "Bypasses the standard IR-cut color matrix so infrared, UV, and full-spectrum channels keep full separation without clipping. Automatically enables Wide WB range."
+                                    }
+                                };
+                                let selected = adjustments.normalization.color_profile == profile;
+                                if ui
+                                    .selectable_label(selected, profile.short_label())
+                                    .on_hover_text(tooltip)
+                                    .clicked()
+                                    && !selected
+                                {
+                                    picked_profile = Some(profile);
+                                }
+                            }
+                        })
+                })
+                .inner
+                .response;
+            if negative_inverted {
+                profile_resp.on_disabled_hover_text(
+                    "Film Negative inversion active — sensor matrix is bypassed",
+                );
+            }
+
+            if let Some(profile) = picked_profile {
+                let norm = &mut adjustments.normalization;
+                norm.color_profile = profile;
+                match profile {
+                    ColorProfile::RawSensorIdentity => {
+                        norm.color_profile_explicit = false;
+                        if norm.wb_range != WbRange::Wide {
+                            let (next_t, next_ti) = pipeline::rescale_wb_sliders_for_range(
+                                norm.wb_temperature,
+                                norm.wb_tint,
+                                norm.wb_range,
+                                WbRange::Wide,
+                            );
+                            norm.wb_temperature = next_t;
+                            norm.wb_tint = next_ti;
+                            norm.wb_range = WbRange::Wide;
+                        }
+                        wb_ui.request_full_spectrum_open(true);
+                        wb_ui.last_seen_profile = Some(ColorProfile::RawSensorIdentity);
                     }
                     ColorProfile::CameraDefault => {
-                        "Standard visible-light color matrix from camera metadata (for unmodified cameras or full-spectrum bodies with a UV/IR-cut hot-mirror filter)."
-                    }
-                    ColorProfile::RawSensorIdentity => {
-                        "Bypasses the standard IR-cut color matrix so infrared, UV, and full-spectrum channels keep full separation without clipping. Automatically enables Wide WB range."
-                    }
-                };
-                let selected = adjustments.normalization.color_profile == profile;
-                let clicked = aspect_ratio_chip_with_tooltip(
-                    ui,
-                    profile.short_label(),
-                    selected,
-                    !negative_inverted,
-                    tooltip,
-                );
-                if clicked && !selected {
-                    let norm = &mut adjustments.normalization;
-                    norm.color_profile = profile;
-                    match profile {
-                        ColorProfile::RawSensorIdentity => {
-                            norm.color_profile_explicit = false;
-                            if norm.wb_range != WbRange::Wide {
-                                let (next_t, next_ti) = pipeline::rescale_wb_sliders_for_range(
-                                    norm.wb_temperature,
-                                    norm.wb_tint,
-                                    norm.wb_range,
-                                    WbRange::Wide,
-                                );
-                                norm.wb_temperature = next_t;
-                                norm.wb_tint = next_ti;
-                                norm.wb_range = WbRange::Wide;
-                            }
-                            wb_ui.request_full_spectrum_open(true);
-                            wb_ui.last_seen_profile = Some(ColorProfile::RawSensorIdentity);
-                        }
-                        ColorProfile::CameraDefault => {
-                            // Persist explicit Camera choice when overriding a RawSensor camera default.
-                            norm.color_profile_explicit = matches!(
-                                tech_ctx.camera_default,
-                                Some((ColorProfile::RawSensorIdentity, _))
+                        // Persist explicit Camera choice when overriding a RawSensor camera default.
+                        norm.color_profile_explicit = matches!(
+                            tech_ctx.camera_default,
+                            Some((ColorProfile::RawSensorIdentity, _))
+                        );
+                        if norm.wb_range == WbRange::Wide
+                            && pipeline::wb_sliders_fit_standard(
+                                norm.wb_temperature,
+                                norm.wb_tint,
+                            )
+                        {
+                            let (next_t, next_ti) = pipeline::rescale_wb_sliders_for_range(
+                                norm.wb_temperature,
+                                norm.wb_tint,
+                                WbRange::Wide,
+                                WbRange::Standard,
                             );
-                            if norm.wb_range == WbRange::Wide
-                                && pipeline::wb_sliders_fit_standard(
-                                    norm.wb_temperature,
-                                    norm.wb_tint,
-                                )
-                            {
-                                let (next_t, next_ti) = pipeline::rescale_wb_sliders_for_range(
-                                    norm.wb_temperature,
-                                    norm.wb_tint,
-                                    WbRange::Wide,
-                                    WbRange::Standard,
-                                );
-                                norm.wb_temperature = next_t;
-                                norm.wb_tint = next_ti;
-                                norm.wb_range = WbRange::Standard;
-                            }
-                            wb_ui.last_seen_profile = Some(ColorProfile::CameraDefault);
+                            norm.wb_temperature = next_t;
+                            norm.wb_tint = next_ti;
+                            norm.wb_range = WbRange::Standard;
                         }
+                        wb_ui.last_seen_profile = Some(ColorProfile::CameraDefault);
                     }
-                    res.profile_manually_changed = true;
-                    res.changed = true;
-                    res.needs_render = true;
                 }
+                res.profile_manually_changed = true;
+                res.changed = true;
+                res.needs_render = true;
             }
         });
     });
@@ -1916,6 +1998,30 @@ fn show_normalization_step(
                 .size(11.5)
                 .weak(),
         );
+    }
+
+    // 1b. Combined 1-click Auto WB & Tone button (sequential WB -> Tone pass).
+    let any_auto_in_flight = tech_ctx.auto_wb_and_tone_in_flight
+        || tech_ctx.auto_wb_in_flight
+        || tech_ctx.auto_tone_in_flight;
+    ui.add_space(8.0);
+    let combined_label = if tech_ctx.auto_wb_and_tone_in_flight {
+        "Auto WB & Tone…"
+    } else {
+        "Auto WB & Tone"
+    };
+    if ui
+        .add_enabled(
+            !any_auto_in_flight,
+            egui::Button::new(egui::RichText::new(combined_label).size(12.5))
+                .min_size(egui::vec2(ui.available_width(), 26.0)),
+        )
+        .on_hover_text(
+            "Automatically neutralize White Balance first, then tune Exposure, Contrast, Highlights, Shadows, Whites, and Blacks in one pass",
+        )
+        .clicked()
+    {
+        res.auto_wb_and_tone = true;
     }
 
     ui.add_space(8.0);
@@ -1956,7 +2062,7 @@ fn show_normalization_step(
             };
             if ui
                 .add_enabled(
-                    !tech_ctx.auto_wb_in_flight,
+                    !any_auto_in_flight,
                     egui::Button::new(egui::RichText::new(auto_label).size(11.0)),
                 )
                 .on_hover_text(
@@ -2317,12 +2423,34 @@ fn show_normalization_step(
     }
 
     ui.add_space(8.0);
-    ui.label(
-        egui::RichText::new("Exposure & Tone")
-            .size(GROUP_HEADER_SIZE)
-            .weak()
-            .strong(),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Exposure & Tone")
+                .size(GROUP_HEADER_SIZE)
+                .weak()
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+            let auto_label = if tech_ctx.auto_tone_in_flight {
+                "Auto…"
+            } else {
+                "Auto"
+            };
+            if ui
+                .add_enabled(
+                    !any_auto_in_flight,
+                    egui::Button::new(egui::RichText::new(auto_label).size(11.0)),
+                )
+                .on_hover_text(
+                    "Automatically tune Exposure, Contrast, Highlights, Shadows, Whites, and Blacks in working linear RGB",
+                )
+                .clicked()
+            {
+                res.auto_tone = true;
+            }
+        });
+    });
     ui.add_space(3.0);
     let normalization = &mut adjustments.normalization;
     indented_section(ui, |ui| {
@@ -2507,6 +2635,7 @@ fn show_color_grading_step(
     ui: &mut egui::Ui,
     color: &mut ColorGradingState,
     preset: &mut Option<AppliedPreset>,
+    effective_monochrome: bool,
     color_ui: &mut ColorGradingUiState,
 ) -> ColorStepResult {
     let mut res = ColorStepResult::default();
@@ -2548,31 +2677,41 @@ fn show_color_grading_step(
     });
 
     ui.add_space(8.0);
-    ui.label(
-        egui::RichText::new("Color")
-            .size(GROUP_HEADER_SIZE)
-            .weak()
-            .strong(),
-    );
-    ui.add_space(3.0);
-    indented_section(ui, |ui| {
-        res.changed |= adjustment_slider(
-            ui,
-            "Vibrance",
-            &mut color.vibrance,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
+    if effective_monochrome {
+        ui.label(
+            egui::RichText::new(
+                "Monochrome mode — shape tones with B&W Mix, Channel Mixer & Split Toning.",
+            )
+            .size(11.5)
+            .weak(),
         );
-        res.changed |= adjustment_slider(
-            ui,
-            "Saturation",
-            &mut color.saturation,
-            SLIDER_MIN..=SLIDER_MAX,
-            1.0,
-            SliderFormat::Integer,
+    } else {
+        ui.label(
+            egui::RichText::new("Color")
+                .size(GROUP_HEADER_SIZE)
+                .weak()
+                .strong(),
         );
-    });
+        ui.add_space(3.0);
+        indented_section(ui, |ui| {
+            res.changed |= adjustment_slider(
+                ui,
+                "Vibrance",
+                &mut color.vibrance,
+                SLIDER_MIN..=SLIDER_MAX,
+                1.0,
+                SliderFormat::Integer,
+            );
+            res.changed |= adjustment_slider(
+                ui,
+                "Saturation",
+                &mut color.saturation,
+                SLIDER_MIN..=SLIDER_MAX,
+                1.0,
+                SliderFormat::Integer,
+            );
+        });
+    }
 
     // 2. Channel Mixer (with 1-click Full-Spectrum R↔B Swap).
     ui.add_space(4.0);
@@ -2588,19 +2727,30 @@ fn show_color_grading_step(
             res.changed |= show_channel_mixer_section(ui, &mut color.channel_mixer, color_ui);
         });
 
-    // 3. HSL / Color Mixer (8 hue bands × Hue / Saturation / Luminance).
+    // 3. HSL / Color Mixer (or 8-band Luminance-only B&W Mix in Monochrome mode).
     ui.add_space(2.0);
-    let hsl_title = if color.hsl.is_neutral() {
-        "HSL / Color Mixer"
+    if effective_monochrome {
+        let bw_edited = color.hsl.bands().iter().any(|b| b.luminance != 0.0);
+        let bw_title = if bw_edited { "B&W Mix •" } else { "B&W Mix" };
+        egui::CollapsingHeader::new(egui::RichText::new(bw_title).size(13.0).weak().strong())
+            .id_salt("step3-bw-mix")
+            .default_open(true)
+            .show(ui, |ui| {
+                res.changed |= show_bw_mix_section(ui, &mut color.hsl);
+            });
     } else {
-        "HSL / Color Mixer •"
-    };
-    egui::CollapsingHeader::new(egui::RichText::new(hsl_title).size(13.0).weak().strong())
-        .id_salt("step3-hsl")
-        .default_open(false)
-        .show(ui, |ui| {
-            res.changed |= show_hsl_section(ui, &mut color.hsl, color_ui);
-        });
+        let hsl_title = if color.hsl.is_neutral() {
+            "HSL / Color Mixer"
+        } else {
+            "HSL / Color Mixer •"
+        };
+        egui::CollapsingHeader::new(egui::RichText::new(hsl_title).size(13.0).weak().strong())
+            .id_salt("step3-hsl")
+            .default_open(false)
+            .show(ui, |ui| {
+                res.changed |= show_hsl_section(ui, &mut color.hsl, color_ui);
+            });
+    }
 
     // 4. Split Toning / Color Grading (Shadows / Midtones / Highlights + Balance).
     ui.add_space(2.0);
@@ -2788,6 +2938,49 @@ fn hsl_to_color32(h_deg: f32, s: f32, l: f32) -> egui::Color32 {
     let m = l - 0.5 * c;
     let to_u8 = |v: f32| -> u8 { ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8 };
     egui::Color32::from_rgb(to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
+fn show_bw_mix_section(ui: &mut egui::Ui, hsl: &mut HslState) -> bool {
+    let mut changed = false;
+    let has_luma_edits = hsl.bands().iter().any(|b| b.luminance != 0.0);
+    if has_luma_edits {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Luminance by source hue").size(11.5).weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                if ui
+                    .button(egui::RichText::new("Reset").size(11.0))
+                    .on_hover_text("Reset all 8 B&W Mix luminance sliders to 0")
+                    .clicked()
+                {
+                    for idx in 0..8 {
+                        if let Some(band) = hsl.band_mut(idx) {
+                            band.luminance = 0.0;
+                        }
+                    }
+                    changed = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    for (idx, &band_name) in HslState::BAND_NAMES.iter().enumerate() {
+        let Some(band) = hsl.band_mut(idx) else {
+            continue;
+        };
+        let stops = hsl_gradient_stops(idx, HslTab::Luminance);
+        changed |= color_dot_gradient_slider(
+            ui,
+            band_name,
+            HSL_DOT_COLORS[idx],
+            &mut band.luminance,
+            SLIDER_MIN..=SLIDER_MAX,
+            stops,
+        );
+    }
+
+    changed
 }
 
 fn show_hsl_section(
@@ -3090,6 +3283,7 @@ enum ComponentAction {
 fn show_masks_step(
     ui: &mut egui::Ui,
     masks: &mut MasksState,
+    effective_monochrome: bool,
     masks_ui: &mut MasksUiState,
 ) -> MasksStepResult {
     let mut res = MasksStepResult::default();
@@ -3315,7 +3509,13 @@ fn show_masks_step(
                         // Accordion body: Opacity, Components (with nested component
                         // accordions) & Local Adjustments.
                         if is_expanded {
-                            show_mask_accordion_body(ui, mask, masks_ui, &mut res);
+                            show_mask_accordion_body(
+                                ui,
+                                mask,
+                                effective_monochrome,
+                                masks_ui,
+                                &mut res,
+                            );
                         }
                     });
             });
@@ -3585,6 +3785,7 @@ fn show_component_context_menu(
 fn show_mask_accordion_body(
     ui: &mut egui::Ui,
     mask: &mut LocalMask,
+    effective_monochrome: bool,
     masks_ui: &mut MasksUiState,
     res: &mut MasksStepResult,
 ) {
@@ -3802,11 +4003,12 @@ fn show_mask_accordion_body(
         }
     }
 
-    // Per-mask Local Adjustments (14 sliders) inside the mask accordion.
+    // Per-mask Local Adjustments inside the mask accordion.
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
-    let local_changed = show_local_adjustments_section(ui, &mut mask.adjustments);
+    let local_changed =
+        show_local_adjustments_section(ui, &mut mask.adjustments, effective_monochrome);
     res.changed |= local_changed;
     res.needs_render |= local_changed;
 }
@@ -4190,7 +4392,11 @@ fn show_luminance_range_bar(ui: &mut egui::Ui, luma: &mut LuminanceRangeMask) ->
     (changed, dragging)
 }
 
-fn show_local_adjustments_section(ui: &mut egui::Ui, adj: &mut LocalAdjustments) -> bool {
+fn show_local_adjustments_section(
+    ui: &mut egui::Ui,
+    adj: &mut LocalAdjustments,
+    effective_monochrome: bool,
+) -> bool {
     let mut changed = false;
 
     ui.horizontal(|ui| {
@@ -4267,40 +4473,42 @@ fn show_local_adjustments_section(ui: &mut egui::Ui, adj: &mut LocalAdjustments)
         SliderFormat::Integer,
     );
 
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new("White Balance")
-            .size(12.0)
-            .weak()
-            .strong(),
-    );
-    ui.add_space(2.0);
-    changed |= gradient_slider(
-        ui,
-        "Temperature",
-        &mut adj.wb_temperature,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-        [
-            egui::Color32::from_rgb(0x3B, 0x82, 0xD6),
-            egui::Color32::from_rgb(0x7D, 0x80, 0x86),
-            egui::Color32::from_rgb(0xE2, 0x9B, 0x38),
-        ],
-    );
-    changed |= gradient_slider(
-        ui,
-        "Tint",
-        &mut adj.wb_tint,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-        [
-            egui::Color32::from_rgb(0x3C, 0xA8, 0x5A),
-            egui::Color32::from_rgb(0x80, 0x7C, 0x84),
-            egui::Color32::from_rgb(0xC9, 0x4B, 0xB8),
-        ],
-    );
+    if !effective_monochrome {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("White Balance")
+                .size(12.0)
+                .weak()
+                .strong(),
+        );
+        ui.add_space(2.0);
+        changed |= gradient_slider(
+            ui,
+            "Temperature",
+            &mut adj.wb_temperature,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+            [
+                egui::Color32::from_rgb(0x3B, 0x82, 0xD6),
+                egui::Color32::from_rgb(0x7D, 0x80, 0x86),
+                egui::Color32::from_rgb(0xE2, 0x9B, 0x38),
+            ],
+        );
+        changed |= gradient_slider(
+            ui,
+            "Tint",
+            &mut adj.wb_tint,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+            [
+                egui::Color32::from_rgb(0x3C, 0xA8, 0x5A),
+                egui::Color32::from_rgb(0x80, 0x7C, 0x84),
+                egui::Color32::from_rgb(0xC9, 0x4B, 0xB8),
+            ],
+        );
+    }
 
     ui.add_space(6.0);
     ui.label(
@@ -4344,25 +4552,27 @@ fn show_local_adjustments_section(ui: &mut egui::Ui, adj: &mut LocalAdjustments)
         SliderFormat::UnsignedInt,
     );
 
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new("Color").size(12.0).weak().strong());
-    ui.add_space(2.0);
-    changed |= adjustment_slider(
-        ui,
-        "Vibrance",
-        &mut adj.vibrance,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-    );
-    changed |= adjustment_slider(
-        ui,
-        "Saturation",
-        &mut adj.saturation,
-        SLIDER_MIN..=SLIDER_MAX,
-        1.0,
-        SliderFormat::Integer,
-    );
+    if !effective_monochrome {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Color").size(12.0).weak().strong());
+        ui.add_space(2.0);
+        changed |= adjustment_slider(
+            ui,
+            "Vibrance",
+            &mut adj.vibrance,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+        changed |= adjustment_slider(
+            ui,
+            "Saturation",
+            &mut adj.saturation,
+            SLIDER_MIN..=SLIDER_MAX,
+            1.0,
+            SliderFormat::Integer,
+        );
+    }
 
     changed
 }
@@ -5828,5 +6038,102 @@ mod tests {
             find_text_rect(&closed_out.shapes, "IR / Filter Preset").is_none(),
             "clicking the Full-Spectrum title text again must collapse the drawer"
         );
+    }
+
+    #[test]
+    fn step2_treatment_and_profile_selects_and_auto_wb_and_tone_button_work() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(310.0, 600.0));
+        let meta = mock_raw_metadata("SONY", "ILCE-6000");
+        let ir_profiles = crate::core::ir_profiles::builtin_ir_profiles();
+        let mut adjustments = AdjustmentState::default();
+        let mut wb_ui = ExposureWbUiState::default();
+
+        let run_frame = |events: Vec<egui::Event>,
+                         adjustments: &mut AdjustmentState,
+                         wb_ui: &mut ExposureWbUiState|
+         -> (egui::FullOutput, DevelopUiResult) {
+            let mut step_res = DevelopUiResult::default();
+            let tech_ctx = TechnicalContext {
+                raw_metadata: Some(&meta),
+                ir_profiles: &ir_profiles,
+                ..TechnicalContext::default()
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        step_res = show_normalization_step(ui, adjustments, wb_ui, &tech_ctx);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            (output, step_res)
+        };
+
+        let click = |pos: egui::Pos2,
+                     adjustments: &mut AdjustmentState,
+                     wb_ui: &mut ExposureWbUiState|
+         -> DevelopUiResult {
+            let mut combined = DevelopUiResult::default();
+            for pressed in [true, false] {
+                let (_, res) = run_frame(
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    adjustments,
+                    wb_ui,
+                );
+                combined.changed |= res.changed;
+                combined.needs_render |= res.needs_render;
+                combined.auto_wb_and_tone |= res.auto_wb_and_tone;
+                combined.profile_manually_changed |= res.profile_manually_changed;
+            }
+            combined
+        };
+
+        // 1. Click Treatment select ("Color") and pick "Monochrome".
+        let (out1, _) = run_frame(Vec::new(), &mut adjustments, &mut wb_ui);
+        let color_select = find_text_rect(&out1.shapes, "Color").expect("Treatment select");
+        click(color_select.center(), &mut adjustments, &mut wb_ui);
+        let (open_treat, _) = run_frame(Vec::new(), &mut adjustments, &mut wb_ui);
+        let mono_opt =
+            find_text_rect(&open_treat.shapes, "Monochrome").expect("Monochrome dropdown option");
+        let res_mono = click(mono_opt.center(), &mut adjustments, &mut wb_ui);
+        assert!(res_mono.changed);
+        assert!(adjustments.normalization.monochrome);
+
+        // 2. Click Color Profile select ("Camera") and pick "Raw Sensor".
+        let (out2, _) = run_frame(Vec::new(), &mut adjustments, &mut wb_ui);
+        let cam_select = find_text_rect(&out2.shapes, "Camera").expect("Color Profile select");
+        click(cam_select.center(), &mut adjustments, &mut wb_ui);
+        let (open_prof, _) = run_frame(Vec::new(), &mut adjustments, &mut wb_ui);
+        let raw_opt =
+            find_text_rect(&open_prof.shapes, "Raw Sensor").expect("Raw Sensor dropdown option");
+        let res_prof = click(raw_opt.center(), &mut adjustments, &mut wb_ui);
+        assert!(res_prof.changed && res_prof.profile_manually_changed);
+        assert_eq!(
+            adjustments.normalization.color_profile,
+            ColorProfile::RawSensorIdentity
+        );
+        assert_eq!(adjustments.normalization.wb_range, WbRange::Wide);
+
+        // 3. Click combined "Auto WB & Tone" button.
+        let (out3, _) = run_frame(Vec::new(), &mut adjustments, &mut wb_ui);
+        let auto_btn =
+            find_text_rect(&out3.shapes, "Auto WB & Tone").expect("Auto WB & Tone button");
+        let res_auto = click(auto_btn.center(), &mut adjustments, &mut wb_ui);
+        assert!(res_auto.auto_wb_and_tone);
     }
 }

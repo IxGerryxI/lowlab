@@ -8,10 +8,11 @@
 
 - **Phase 7 — Pre-v1.0 Feature Completion (in priority order):**
   - [ ] **Phase 7.1 — Step 2 Polish (Monochrome & Auto Exposure) & Creative Preset Cleanup (`src/core/sidecar.rs`, `src/core/worker.rs`, `src/pipeline/preview.rs`, `src/core/presets.rs`, `src/ui/develop.rs`, `src/ui/preset_dialog.rs`):**
-    - [ ] Add `Color | Monochrome` toggle at the top of Step 2 (`Exposure & WB`), backed by `normalization.monochrome` and unified preset `color.monochrome` (`effective_monochrome = normalization.monochrome || preset.color.monochrome`, noting preset-driven Monochrome in Step 2).
-    - [ ] Collapse to Rec.709 linear luminance inside Step 3 (`apply_color_grading_stage`) after Channel Mixer & HSL and before Split Toning & Curves (keeping Step 2 & `post_step2` cache full RGB); adapt Step 3 UI (hide/disable Vibrance & Saturation, show 8-band Luminance-only `B&W Mix`) and Step 4 Masks UI (hide/gate local WB, Vibrance, Saturation).
-    - [ ] Add off-UI-thread **Auto Exposure & Tone** in Step 2 (`Exposure & WB`) alongside the completed `Auto` WB button (writing normal editable Step 2 sliders, non-destructive and reversible via `Reset step`).
-    - [ ] Migrate B&W presets to `color.monochrome = true`, and review every existing built-in Step 3/5 creative preset one by one with the user to decide whether each stays, gets refined, or gets removed (optical IR / Filter Presets now live decoupled in Step 2).
+    - [x] Add `Color | Monochrome` toggle at the top of Step 2 (`Exposure & WB`), backed by `normalization.monochrome` and unified preset `color.monochrome` (`effective_monochrome = normalization.monochrome || color.monochrome || preset.color.monochrome`, noting preset-driven Monochrome in Step 2).
+    - [x] Collapse to Rec.709 linear luminance inside Step 3 (`apply_color_grading_stage`) after Channel Mixer & HSL and before Split Toning & Curves (keeping Step 2 & `post_step2` cache full RGB); adapt Step 3 UI (hide Vibrance & Saturation, show 8-band Luminance-only `B&W Mix`) and Step 4 Masks UI & pipeline (hide and gate local WB, Vibrance, Saturation).
+    - [x] Add off-UI-thread **Auto Exposure & Tone** in Step 2 (`Exposure & WB`) alongside the completed `Auto` WB button (tuning Exposure, Contrast, Highlights, Shadows, Whites, and Blacks as normal editable Step 2 sliders, non-destructive and reversible via `Reset step`).
+    - [x] Migrate built-in B&W presets (`Classic B&W`, `High Contrast B&W`, `Soft Film B&W`) from `saturation = -100` to `color.monochrome = true`.
+    - [ ] Review all 9 existing built-in Step 3/5 creative presets live in the Presets gallery one by one with the user to decide whether each stays, gets refined, or gets removed (optical IR / Filter Presets stay decoupled in Step 2).
   - [ ] **Phase 7.2 — Multiple Edits (`VirtualEdit`) UI (Library & Develop):**
     - [ ] Expose LowLab's UUID-keyed `VirtualEdit` sidecar backend in **Library** (displaying, selecting, and managing virtual edits in the grid and Library Index) and **Develop** (creating, duplicating, switching, renaming, and deleting virtual edits).
   - [ ] **Phase 7.3 — Additional Export Formats (`src/core/export.rs`, `src/core/export_presets.rs`, `src/ui/export.rs`):**
@@ -34,7 +35,6 @@
 
 ## Open design items (for their phases, not actionable yet)
 
-- **Auto Exposure & Tone scope (Phase 7.1):** Confirm slider scope (Exposure only vs. also tuning Highlights/Shadows/Whites/Blacks/Contrast) and keeping behavior clean on full-spectrum/IR and inverted film negatives (`Auto WB` is already implemented).
 - **License review before v1.0 release (Phase 8.1):** LibRaw dual license (LGPL-2.1/CDDL-1.0); confirm compliance route (CDDL-1.0 is the common choice for static bundling).
 - **Focus-stack depth mask (Backlog / To be evaluated):** Evaluate persisting focus-stacking depth maps alongside stacked Linear DNGs and integrating them as a mask source in Develop Step 4 (`Masks`).
 - **Optional AI Subject/Sky masking add-on (Backlog / Later):** Evaluate on-demand model packaging without bloating the core self-contained binary.

@@ -133,6 +133,8 @@ pub struct LowLabApp {
     preset_dialog: PresetDialogState,
     wb_sample_in_flight: bool,
     auto_wb_in_flight: bool,
+    auto_tone_in_flight: bool,
+    auto_wb_and_tone_in_flight: bool,
     settings_open: bool,
     settings_dialog: SettingsDialogState,
     settings_worker: Option<SettingsWorker>,
@@ -350,6 +352,8 @@ impl LowLabApp {
             preset_dialog: PresetDialogState::default(),
             wb_sample_in_flight: false,
             auto_wb_in_flight: false,
+            auto_tone_in_flight: false,
+            auto_wb_and_tone_in_flight: false,
             settings_open: false,
             settings_dialog: SettingsDialogState::default(),
             sidebar,
@@ -503,6 +507,109 @@ impl eframe::App for LowLabApp {
                             }
                         }
                     });
+                }
+                self.dispatch_active_render(RenderMode::Final);
+                self.save_active_sidecar();
+                ctx.request_repaint();
+            }
+        }
+        if let Some(sample) = self.state.take_auto_tone() {
+            self.auto_tone_in_flight = false;
+            let mut applied = false;
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == sample.path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        let norm = &mut edit.adjustments.normalization;
+                        norm.exposure_ev = sample.result.exposure_ev;
+                        norm.contrast = sample.result.contrast;
+                        norm.highlights = sample.result.highlights;
+                        norm.shadows = sample.result.shadows;
+                        norm.whites = sample.result.whites;
+                        norm.blacks = sample.result.blacks;
+                        applied = true;
+                    }
+                }
+            }
+            if applied {
+                let r = sample.result;
+                self.footer_message = Some(format!(
+                    "Auto Tone · EV {:+.2} · C {:+.0} · H {:+.0} · S {:+.0} · W {:+.0} · B {:+.0}",
+                    r.exposure_ev, r.contrast, r.highlights, r.shadows, r.whites, r.blacks
+                ));
+                self.dispatch_active_render(RenderMode::Final);
+                self.save_active_sidecar();
+                ctx.request_repaint();
+            }
+        }
+        if let Some(sample) = self.state.take_auto_wb_and_tone() {
+            self.auto_wb_and_tone_in_flight = false;
+            let has_camera_matrix = self
+                .active_raw_metadata()
+                .map(|m| m.camera_to_srgb != pipeline::ColorMatrix::IDENTITY)
+                .unwrap_or(false);
+            let mut applied = false;
+            let mut auto_switched = false;
+            let mut undo_payload = None;
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == sample.path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    if let Some(edit) = sidecar.active_edit_mut() {
+                        let neg_active = edit.adjustments.technical.negative.is_active();
+                        let norm = &mut edit.adjustments.normalization;
+                        if let Some(mul) = sample.wb_multipliers {
+                            norm.wb_custom_mul = Some(mul);
+                            norm.wb_temperature = 0.0;
+                            norm.wb_tint = 0.0;
+                            if pipeline::is_extreme_wb_cast(mul)
+                                && norm.color_profile == ColorProfile::CameraDefault
+                                && has_camera_matrix
+                                && !neg_active
+                            {
+                                undo_payload = Some(FooterUndoAction {
+                                    path: sample.path.clone(),
+                                    previous_profile: norm.color_profile,
+                                    previous_wb_range: norm.wb_range,
+                                    previous_explicit: norm.color_profile_explicit,
+                                });
+                                norm.color_profile = ColorProfile::RawSensorIdentity;
+                                norm.wb_range = WbRange::Wide;
+                                norm.color_profile_explicit = false;
+                                auto_switched = true;
+                            }
+                        }
+                        norm.exposure_ev = sample.tone.exposure_ev;
+                        norm.contrast = sample.tone.contrast;
+                        norm.highlights = sample.tone.highlights;
+                        norm.shadows = sample.tone.shadows;
+                        norm.whites = sample.tone.whites;
+                        norm.blacks = sample.tone.blacks;
+                        applied = true;
+                    }
+                }
+            }
+            if applied {
+                let t = sample.tone;
+                if auto_switched {
+                    self.wb_ui.request_full_spectrum_open(true);
+                    self.wb_ui.last_seen_profile = Some(ColorProfile::RawSensorIdentity);
+                    self.footer_undo = undo_payload;
+                    self.footer_message = Some(format!(
+                        "Auto WB & Tone · Extreme IR/UV cast → Raw Sensor + Wide · EV {:+.2} · C {:+.0} · H {:+.0} · S {:+.0} · W {:+.0} · B {:+.0}",
+                        t.exposure_ev, t.contrast, t.highlights, t.shadows, t.whites, t.blacks
+                    ));
+                } else {
+                    self.footer_undo = None;
+                    self.footer_message = Some(format!(
+                        "Auto WB & Tone · EV {:+.2} · C {:+.0} · H {:+.0} · S {:+.0} · W {:+.0} · B {:+.0}",
+                        t.exposure_ev, t.contrast, t.highlights, t.shadows, t.whites, t.blacks
+                    ));
                 }
                 self.dispatch_active_render(RenderMode::Final);
                 self.save_active_sidecar();
@@ -1183,7 +1290,33 @@ impl eframe::App for LowLabApp {
                     if in_develop {
                         let current_histogram =
                             self.state.current().map(|current| current.histogram());
-                        histogram::show(ui, current_histogram);
+                        let camera_default =
+                            self.active_develop_camera_default(develop_active_path.as_deref());
+                        let reset_all_tooltip = develop_is_raw
+                            .then(|| {
+                                let path = develop_active_path.as_deref()?;
+                                let active = self
+                                    .active_sidecar
+                                    .as_ref()
+                                    .filter(|active| active.path == path)?;
+                                let ActiveSidecarState::Ready { sidecar, .. } = &active.state
+                                else {
+                                    return None;
+                                };
+                                let edit = sidecar.active_edit()?;
+                                (!edit
+                                    .adjustments
+                                    .is_neutral_for_camera_default(camera_default))
+                                .then_some(if camera_default.is_some() {
+                                    "Reset all steps back to the camera default"
+                                } else {
+                                    "Reset all steps to neutral"
+                                })
+                            })
+                            .flatten();
+                        if histogram::show(ui, current_histogram, reset_all_tooltip) {
+                            self.reset_all_develop_adjustments(camera_default);
+                        }
                         ui.separator();
 
                         // Pinned bottom Back / Next (or Next photo / Export on
@@ -1453,6 +1586,8 @@ impl eframe::App for LowLabApp {
             || self.state.is_rendering()
             || self.wb_sample_in_flight
             || self.auto_wb_in_flight
+            || self.auto_tone_in_flight
+            || self.auto_wb_and_tone_in_flight
             || self.state.has_preset_thumbs_in_flight()
             || self.state.lens_db().is_none()
             || self.library.is_loading()
@@ -3133,6 +3268,8 @@ impl LowLabApp {
         self.wb_ui.reset_for_new_photo();
         self.wb_sample_in_flight = false;
         self.auto_wb_in_flight = false;
+        self.auto_tone_in_flight = false;
+        self.auto_wb_and_tone_in_flight = false;
         self.footer_undo = None;
         self.masks_ui.reset_selection();
         self.exit_masks_overlay();
@@ -3546,6 +3683,51 @@ impl LowLabApp {
         }
     }
 
+    fn active_develop_camera_default(
+        &self,
+        path: Option<&Path>,
+    ) -> Option<(ColorProfile, WbRange)> {
+        let raw_metadata = self
+            .state
+            .current()
+            .and_then(|current| match &current.content {
+                LoadedContent::Raw {
+                    path: raw_path,
+                    metadata,
+                    ..
+                } if path.is_none_or(|p| p == raw_path.as_path()) => Some(metadata),
+                _ => None,
+            });
+        raw_metadata.and_then(|m| {
+            find_camera_default(&self.camera_defaults, &m.image.make, &m.image.model)
+                .map(|r| (r.color_profile, r.wb_range))
+        })
+    }
+
+    fn reset_all_develop_adjustments(&mut self, camera_default: Option<(ColorProfile, WbRange)>) {
+        let mut reset = false;
+        if let Some(active) = self.active_sidecar.as_mut() {
+            if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                if let Some(edit) = sidecar.active_edit_mut() {
+                    edit.adjustments = AdjustmentState {
+                        normalization: sidecar::NormalizationState::from_camera_default_opt(
+                            camera_default,
+                        ),
+                        ..AdjustmentState::default()
+                    };
+                    reset = true;
+                }
+            }
+        }
+        if reset {
+            self.tech_ui.selected_spot = None;
+            self.masks_ui.reset_selection();
+            self.footer_undo = None;
+            self.dispatch_active_render(RenderMode::Final);
+            self.save_active_sidecar();
+        }
+    }
+
     fn show_develop_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -3563,10 +3745,7 @@ impl LowLabApp {
                 } if path.is_none_or(|p| p == raw_path.as_path()) => Some(metadata),
                 _ => None,
             });
-        let camera_default = raw_metadata.and_then(|m| {
-            find_camera_default(&self.camera_defaults, &m.image.make, &m.image.model)
-                .map(|r| (r.color_profile, r.wb_range))
-        });
+        let camera_default = self.active_develop_camera_default(path);
         let tech_ctx = TechnicalContext {
             lens_db: self.state.lens_db().map(std::sync::Arc::as_ref),
             raw_metadata,
@@ -3581,6 +3760,8 @@ impl LowLabApp {
             camera_default,
             ir_profiles: &self.ir_profiles,
             auto_wb_in_flight: self.auto_wb_in_flight,
+            auto_tone_in_flight: self.auto_tone_in_flight,
+            auto_wb_and_tone_in_flight: self.auto_wb_and_tone_in_flight,
         };
 
         let Some(path) = path else {
@@ -3761,6 +3942,46 @@ impl LowLabApp {
             if let Some((path, technical)) = info {
                 self.auto_wb_in_flight = true;
                 self.state.request_auto_white_balance(path, technical);
+            }
+        }
+        if result.auto_tone {
+            let info = self
+                .active_sidecar
+                .as_ref()
+                .and_then(|active| match &active.state {
+                    ActiveSidecarState::Ready { sidecar, .. } => sidecar.active_edit().map(|e| {
+                        (
+                            active.path.clone(),
+                            e.adjustments.technical.clone(),
+                            e.adjustments.normalization.clone(),
+                        )
+                    }),
+                    _ => None,
+                });
+            if let Some((path, technical, normalization)) = info {
+                self.auto_tone_in_flight = true;
+                self.state
+                    .request_auto_exposure_tone(path, technical, normalization);
+            }
+        }
+        if result.auto_wb_and_tone {
+            let info = self
+                .active_sidecar
+                .as_ref()
+                .and_then(|active| match &active.state {
+                    ActiveSidecarState::Ready { sidecar, .. } => sidecar.active_edit().map(|e| {
+                        (
+                            active.path.clone(),
+                            e.adjustments.technical.clone(),
+                            e.adjustments.normalization.clone(),
+                        )
+                    }),
+                    _ => None,
+                });
+            if let Some((path, technical, normalization)) = info {
+                self.auto_wb_and_tone_in_flight = true;
+                self.state
+                    .request_auto_wb_and_tone(path, technical, normalization);
             }
         }
         if result.analyze_negative {

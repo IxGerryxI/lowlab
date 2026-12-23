@@ -63,11 +63,23 @@ pub fn apply_channel_mixer(
 /// Step 3b — 8-band selective HSL / Color Mixer in working linear Rec.709/sRGB.
 /// Uses smooth raised-cosine overlapping hue weights so adjacent bands blend
 /// seamlessly with zero posterization or neutral-gray drift.
-pub fn apply_hsl(image: &mut LinearRgbImage, hsl: &HslState, mask: Option<MaskView<'_>>) {
+///
+/// When `luminance_only` is true (Monochrome `B&W Mix`), band `hue` and
+/// `saturation` offsets are skipped non-destructively so only `luminance`
+/// shapes B&W tonal separation.
+pub fn apply_hsl(
+    image: &mut LinearRgbImage,
+    hsl: &HslState,
+    luminance_only: bool,
+    mask: Option<MaskView<'_>>,
+) {
     if hsl.is_neutral() {
         return;
     }
     let bands = hsl.bands();
+    if luminance_only && bands.iter().all(|b| b.luminance == 0.0) {
+        return;
+    }
     let valid_mask = mask
         .filter(|mk| mk.matches_dimensions(image.width, image.height))
         .map(MaskView::weights);
@@ -75,13 +87,13 @@ pub fn apply_hsl(image: &mut LinearRgbImage, hsl: &HslState, mask: Option<MaskVi
         match mask_chunk {
             None => {
                 for pixel in pixels {
-                    *pixel = hsl_pixel(*pixel, &bands);
+                    *pixel = hsl_pixel(*pixel, &bands, luminance_only);
                 }
             }
             Some(weights) => {
                 for (pixel, &weight) in pixels.iter_mut().zip(weights) {
                     let orig = *pixel;
-                    *pixel = blend_rgb(orig, hsl_pixel(orig, &bands), weight);
+                    *pixel = blend_rgb(orig, hsl_pixel(orig, &bands, luminance_only), weight);
                 }
             }
         }
@@ -89,7 +101,11 @@ pub fn apply_hsl(image: &mut LinearRgbImage, hsl: &HslState, mask: Option<MaskVi
 }
 
 #[inline]
-fn hsl_pixel(rgb: [f32; 3], bands: &[crate::core::sidecar::HslBand; 8]) -> [f32; 3] {
+fn hsl_pixel(
+    rgb: [f32; 3],
+    bands: &[crate::core::sidecar::HslBand; 8],
+    luminance_only: bool,
+) -> [f32; 3] {
     let r = rgb[0].max(0.0);
     let g = rgb[1].max(0.0);
     let b = rgb[2].max(0.0);
@@ -111,8 +127,16 @@ fn hsl_pixel(rgb: [f32; 3], bands: &[crate::core::sidecar::HslBand; 8]) -> [f32;
     let b0 = bands[idx0];
     let b1 = bands[idx1];
 
-    let dh = w0 * b0.hue + w1 * b1.hue;
-    let ds = w0 * b0.saturation + w1 * b1.saturation;
+    let dh = if luminance_only {
+        0.0
+    } else {
+        w0 * b0.hue + w1 * b1.hue
+    };
+    let ds = if luminance_only {
+        0.0
+    } else {
+        w0 * b0.saturation + w1 * b1.saturation
+    };
     let dl = w0 * b0.luminance + w1 * b1.luminance;
     if dh == 0.0 && ds == 0.0 && dl == 0.0 {
         return rgb;
@@ -342,7 +366,7 @@ mod tests {
             },
             ..HslState::default()
         };
-        apply_hsl(&mut img, &hsl, None);
+        apply_hsl(&mut img, &hsl, false, None);
 
         // Red pixel desaturated cleanly.
         assert!((img.data[0] - img.data[1]).abs() < 1e-3);
@@ -395,8 +419,38 @@ mod tests {
 
         let mut neutral = LinearRgbImage::new(2, 1, src.clone()).unwrap();
         apply_channel_mixer(&mut neutral, &ChannelMixerState::default(), None);
-        apply_hsl(&mut neutral, &HslState::default(), None);
+        apply_hsl(&mut neutral, &HslState::default(), false, None);
         apply_split_toning(&mut neutral, &SplitToningState::default(), None);
         assert_eq!(neutral.data, src);
+    }
+
+    #[test]
+    fn hsl_luminance_only_mode_ignores_hue_and_saturation_for_bw_mix() {
+        let orig = vec![0.05, 0.05, 0.70]; // pure blue
+        let hsl = HslState {
+            blue: HslBand {
+                hue: 90.0,
+                saturation: -100.0,
+                luminance: 0.0,
+            },
+            ..HslState::default()
+        };
+        let mut ignored = LinearRgbImage::new(1, 1, orig.clone()).unwrap();
+        apply_hsl(&mut ignored, &hsl, true, None);
+        assert_eq!(ignored.data, orig);
+
+        let hsl_luma = HslState {
+            blue: HslBand {
+                hue: 90.0,
+                saturation: -100.0,
+                luminance: -60.0,
+            },
+            ..HslState::default()
+        };
+        let mut darkened = LinearRgbImage::new(1, 1, orig.clone()).unwrap();
+        apply_hsl(&mut darkened, &hsl_luma, true, None);
+        assert!(darkened.data[2] < orig[2]);
+        // Hue remained blue (B >> R).
+        assert!(darkened.data[2] > darkened.data[0] * 3.0);
     }
 }

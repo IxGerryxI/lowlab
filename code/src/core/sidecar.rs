@@ -647,6 +647,11 @@ pub struct NormalizationState {
     /// overriding it on reopen or export. Omitted from TOML when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub color_profile_explicit: bool,
+    /// Dedicated monochrome treatment toggle at the top of Step 2. Step 2 and
+    /// `post_step2` stay full linear RGB; luminance collapse runs inside Step 3
+    /// after Channel Mixer & HSL B&W Mix and before Split Toning & Curves.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub monochrome: bool,
     pub contrast: f32,
     pub highlights: f32,
     pub shadows: f32,
@@ -1070,6 +1075,8 @@ impl CurvesState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColorGradingState {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub monochrome: bool,
     pub vibrance: f32,
     pub saturation: f32,
     #[serde(skip_serializing_if = "ChannelMixerState::is_neutral")]
@@ -1084,7 +1091,8 @@ pub struct ColorGradingState {
 
 impl ColorGradingState {
     pub fn is_neutral(&self) -> bool {
-        self.vibrance == 0.0
+        !self.monochrome
+            && self.vibrance == 0.0
             && self.saturation == 0.0
             && self.channel_mixer.is_neutral()
             && self.hsl.is_neutral()
@@ -1963,6 +1971,19 @@ impl AdjustmentState {
             && self.preset.is_none()
     }
 
+    /// True when the image renders in Monochrome mode, either via Step 2's
+    /// `Color | Monochrome` toggle or via a monochrome creative preset / Step 3 flag.
+    pub fn effective_monochrome(&self) -> bool {
+        self.normalization.monochrome
+            || self.color.monochrome
+            || self.preset_enforces_monochrome()
+    }
+
+    /// True when the currently applied Step 3/5 preset enforces Monochrome.
+    pub fn preset_enforces_monochrome(&self) -> bool {
+        self.preset.as_ref().is_some_and(|p| p.color.monochrome)
+    }
+
     /// Returns `true` when every step matches neutral except Step 2 matching
     /// the camera's configured default `(ColorProfile, WbRange)` baseline.
     pub fn is_neutral_for_camera_default(
@@ -2017,6 +2038,7 @@ impl AdjustmentState {
             self.normalization.wb_range = source.normalization.wb_range;
             self.normalization.color_profile = source.normalization.color_profile;
             self.normalization.color_profile_explicit = source.normalization.color_profile_explicit;
+            self.normalization.monochrome = source.normalization.monochrome;
         }
         if mask.exposure_and_tone {
             self.normalization.exposure_ev = source.normalization.exposure_ev;
@@ -2931,6 +2953,7 @@ mod tests {
                 ..NormalizationState::default()
             },
             color: ColorGradingState {
+                monochrome: false,
                 vibrance: 12.0,
                 saturation: -5.0,
                 channel_mixer: ChannelMixerState::rb_swap(),
@@ -3524,6 +3547,69 @@ mod tests {
         write_sidecar(&path, &normal).unwrap();
         let raw_normal = fs::read_to_string(&path).unwrap();
         assert!(!raw_normal.contains("color_profile_explicit"));
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn monochrome_flag_omits_false_round_trips_true_and_pastes_with_wb_profile() {
+        let directory = temp_dir();
+        let path = directory.join("mono.NEF.lowlab");
+
+        // Neutral sidecar omits `monochrome`.
+        let mut neutral = ImageSidecar::new();
+        neutral.active_edit_mut().unwrap().adjustments.normalization.exposure_ev = 0.2;
+        write_sidecar(&path, &neutral).unwrap();
+        let raw_neutral = fs::read_to_string(&path).unwrap();
+        assert!(!raw_neutral.contains("monochrome"));
+
+        // Step 2 monochrome round-trips and drives effective_monochrome().
+        let mut mono = ImageSidecar::new();
+        mono.active_edit_mut().unwrap().adjustments.normalization.monochrome = true;
+        assert!(mono.has_edits());
+        assert!(mono.active_edit().unwrap().adjustments.effective_monochrome());
+        assert!(!mono.active_edit().unwrap().adjustments.preset_enforces_monochrome());
+        write_sidecar(&path, &mono).unwrap();
+        let raw_mono = fs::read_to_string(&path).unwrap();
+        assert!(raw_mono.contains("monochrome = true"));
+        let (loaded, _) = read_sidecar(&path).unwrap();
+        assert!(loaded.active_edit().unwrap().adjustments.normalization.monochrome);
+
+        // Preset monochrome drives effective_monochrome() & preset_enforces_monochrome().
+        let with_preset = AdjustmentState {
+            preset: Some(AppliedPreset {
+                id: "builtin:classic-bw".to_string(),
+                name: "Classic B&W".to_string(),
+                color: ColorGradingState {
+                    monochrome: true,
+                    ..ColorGradingState::default()
+                },
+                effects: EffectsState::default(),
+            }),
+            ..AdjustmentState::default()
+        };
+        assert!(with_preset.effective_monochrome());
+        assert!(with_preset.preset_enforces_monochrome());
+
+        // Paste with wb_and_profile copies normalization.monochrome without exposure.
+        let mut source = AdjustmentState::default();
+        source.normalization.monochrome = true;
+        source.normalization.exposure_ev = 1.25;
+        let mut target = AdjustmentState::default();
+        let wb_only = AdjustmentPasteMask {
+            lens: false,
+            crop: false,
+            spots: false,
+            negative: false,
+            wb_and_profile: true,
+            exposure_and_tone: false,
+            color_and_preset: false,
+            masks: false,
+            effects: false,
+        };
+        target.apply_paste(&source, wb_only);
+        assert!(target.normalization.monochrome);
+        assert_eq!(target.normalization.exposure_ev, 0.0);
 
         let _ = fs::remove_dir_all(directory);
     }

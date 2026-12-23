@@ -64,3 +64,4 @@ pub use stack_hdr::{
     blend_ghost_mask_overlay, estimate_exposure_ratios, merge_hdr_frames,
     render_stack_preview_srgb, DeghostStrength, HdrAccumulator,
 };
+pub use tone::{auto_exposure_tone_from_linear, AutoToneResult};

@@ -29,10 +29,10 @@ use crate::core::library_query::{
 };
 use crate::core::loader::{self, ImageMetadata};
 use crate::core::settings::{path_from_bytes, path_to_bytes, LibrarySort};
-use crate::core::sidecar::{self, CullFlag, GpsOverride, ImageSidecar};
+use crate::core::sidecar::{self, CullFlag, GpsOverride, ImageSidecar, VirtualEditSummary};
 use crate::core::thumb_worker::{self, FileThumbData, ThumbImage};
 
-pub const INDEX_SCHEMA_VERSION: i64 = 1;
+pub const INDEX_SCHEMA_VERSION: i64 = 3;
 pub const DEFAULT_THUMB_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const THUMB_EVICT_WATERMARK_NUM: u64 = 85;
 const THUMB_EVICT_WATERMARK_DEN: u64 = 100;
@@ -70,6 +70,11 @@ CREATE TABLE images (
     rating_override INTEGER,
     cull_flag TEXT NOT NULL DEFAULT 'none',
     has_edits INTEGER NOT NULL DEFAULT 0,
+    edit_count INTEGER NOT NULL DEFAULT 1,
+    active_edit_name TEXT NOT NULL DEFAULT 'Default',
+    active_edit_id TEXT,
+    active_edit_is_edited INTEGER NOT NULL DEFAULT 0,
+    active_edit_hash INTEGER NOT NULL DEFAULT 0,
     gps_override_kind TEXT NOT NULL DEFAULT 'none',
     gps_override_lat REAL,
     gps_override_lon REAL,
@@ -85,8 +90,20 @@ CREATE INDEX idx_images_parent_dir ON images (parent_dir);
 CREATE INDEX idx_images_root_path ON images (root_path);
 CREATE INDEX idx_images_sort_ts ON images (sort_timestamp DESC);
 CREATE INDEX idx_images_facets
-    ON images (cull_flag, has_edits, has_gps, effective_rating, is_raw);
+    ON images (cull_flag, has_edits, edit_count, has_gps, effective_rating, is_raw);
 CREATE INDEX idx_images_camera_lens ON images (model, lens_name);
+
+CREATE TABLE image_edits (
+    path BLOB NOT NULL REFERENCES images(path) ON DELETE CASCADE,
+    edit_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    sort_order INTEGER NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    is_edited INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (path, edit_id)
+);
+
+CREATE INDEX idx_image_edits_path ON image_edits (path, sort_order);
 
 CREATE TABLE thumbnails (
     path BLOB PRIMARY KEY REFERENCES images(path) ON DELETE CASCADE,
@@ -98,6 +115,20 @@ CREATE TABLE thumbnails (
 );
 
 CREATE INDEX idx_thumbnails_lru ON thumbnails (last_accessed ASC);
+
+CREATE TABLE edit_thumbnails (
+    path BLOB NOT NULL REFERENCES images(path) ON DELETE CASCADE,
+    edit_id TEXT NOT NULL,
+    adjustments_hash INTEGER NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    jpeg BLOB NOT NULL,
+    byte_len INTEGER NOT NULL,
+    last_accessed INTEGER NOT NULL,
+    PRIMARY KEY (path, edit_id)
+);
+
+CREATE INDEX idx_edit_thumbnails_lru ON edit_thumbnails (last_accessed ASC);
 ";
 
 #[derive(Debug)]
@@ -163,6 +194,10 @@ pub struct SidecarIndexSummary {
     pub rating_override: Option<u8>,
     pub cull_flag: CullFlag,
     pub has_edits: bool,
+    pub edits: Vec<VirtualEditSummary>,
+    pub active_edit_id: Option<Uuid>,
+    pub active_edit_is_edited: bool,
+    pub active_edit_hash: i64,
     pub gps_override: Option<GpsOverride>,
     pub group_id: Option<Uuid>,
     pub group_cover: bool,
@@ -170,15 +205,54 @@ pub struct SidecarIndexSummary {
 
 impl SidecarIndexSummary {
     pub fn from_sidecar(sc: &ImageSidecar) -> Self {
+        let (active_id, active_edited, active_hash) = sc.active_edit_fingerprint();
         Self {
             rating_override: sc.metadata.rating_override,
             cull_flag: sc.metadata.cull_flag,
             has_edits: sc.has_edits(),
+            edits: sc.edit_summaries(),
+            active_edit_id: Some(active_id),
+            active_edit_is_edited: active_edited,
+            active_edit_hash: active_hash,
             gps_override: sc.metadata.gps_override.clone(),
             group_id: sc.metadata.group_id,
             group_cover: sc.metadata.group_cover,
         }
     }
+
+    pub fn edit_count(&self) -> usize {
+        self.edits.len().max(1)
+    }
+
+    pub fn active_edit_name(&self) -> &str {
+        self.edits
+            .iter()
+            .find(|edit| edit.is_active)
+            .or_else(|| self.edits.first())
+            .map(|edit| edit.name.as_str())
+            .unwrap_or("Default")
+    }
+}
+
+/// Result of looking up the display thumbnail for `path`'s active Virtual Edit.
+pub enum ActiveThumbLookup {
+    /// Cached rendered thumbnail matched `(path, active_edit_id, active_edit_hash)`.
+    EditedHit {
+        edit_id: Uuid,
+        adjustments_hash: i64,
+        thumb: ThumbImage,
+    },
+    /// Active edit is a non-neutral RAW, but no matching rendered thumbnail is
+    /// cached yet; returns the cached base embedded thumbnail (if available) as
+    /// an immediate placeholder.
+    EditedMiss {
+        edit_id: Uuid,
+        adjustments_hash: i64,
+        base_thumb: Option<ThumbImage>,
+        is_offline: bool,
+    },
+    /// Active edit is neutral or image is non-RAW; returns cached base thumbnail.
+    Base(Option<ThumbImage>),
 }
 
 /// Full indexed row written to `images`.
@@ -202,6 +276,13 @@ pub struct IndexedImageRow {
     pub rating_override: Option<u8>,
     pub cull_flag: CullFlag,
     pub has_edits: bool,
+    pub edit_count: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub active_edit_name: String,
+    pub active_edit_id: Option<Uuid>,
+    pub active_edit_is_edited: bool,
+    pub active_edit_hash: i64,
+    pub edits: Vec<VirtualEditSummary>,
     pub gps_override: Option<GpsOverride>,
     pub group_id: Option<Uuid>,
     pub group_cover: bool,
@@ -313,6 +394,10 @@ pub fn extract_for_index(
         rating_override: sidecar.rating_override.flatten(),
         cull_flag: sidecar.cull_flag.unwrap_or(CullFlag::None),
         has_edits: sidecar.has_edits.unwrap_or(false),
+        edits: sidecar.edits.unwrap_or_default(),
+        active_edit_id: sidecar.active_edit_id,
+        active_edit_is_edited: sidecar.active_edit_is_edited.unwrap_or(false),
+        active_edit_hash: sidecar.active_edit_hash.unwrap_or(0),
         gps_override: sidecar.gps_override.flatten(),
         group_id: sidecar.group_id.flatten(),
         group_cover: sidecar.group_cover.unwrap_or(false),
@@ -448,7 +533,9 @@ impl LibraryIndex {
         }
         // Quick structural sanity check on required tables.
         let _: i64 = conn.query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
+        let _: i64 = conn.query_row("SELECT COUNT(*) FROM image_edits", [], |row| row.get(0))?;
         let _: i64 = conn.query_row("SELECT COUNT(*) FROM thumbnails", [], |row| row.get(0))?;
+        let _: i64 = conn.query_row("SELECT COUNT(*) FROM edit_thumbnails", [], |row| row.get(0))?;
         let _: i64 = conn.query_row("SELECT COUNT(*) FROM roots", [], |row| row.get(0))?;
         Ok(conn)
     }
@@ -614,7 +701,8 @@ impl LibraryIndex {
                     is_raw, make, model, lens_make, lens_name, lens_spec,
                     captured_at, sort_timestamp, capture_tz_offset_secs,
                     embedded_rating, embedded_lat, embedded_lon, embedded_alt,
-                    rating_override, cull_flag, has_edits,
+                    rating_override, cull_flag, has_edits, edit_count, active_edit_name,
+                    active_edit_id, active_edit_is_edited, active_edit_hash,
                     gps_override_kind, gps_override_lat, gps_override_lon, gps_override_alt,
                     effective_rating, has_gps, group_id, group_cover, indexed_at
                 ) VALUES (
@@ -623,9 +711,10 @@ impl LibraryIndex {
                     ?9, ?10, ?11, ?12, ?13, ?14,
                     ?15, ?16, ?17,
                     ?18, ?19, ?20, ?21,
-                    ?22, ?23, ?24,
-                    ?25, ?26, ?27, ?28,
-                    ?29, ?30, ?31, ?32, ?33
+                    ?22, ?23, ?24, ?25, ?26,
+                    ?27, ?28, ?29,
+                    ?30, ?31, ?32, ?33,
+                    ?34, ?35, ?36, ?37, ?38
                 )
                 ON CONFLICT(path) DO UPDATE SET
                     root_path = excluded.root_path,
@@ -651,6 +740,11 @@ impl LibraryIndex {
                     rating_override = excluded.rating_override,
                     cull_flag = excluded.cull_flag,
                     has_edits = excluded.has_edits,
+                    edit_count = excluded.edit_count,
+                    active_edit_name = excluded.active_edit_name,
+                    active_edit_id = excluded.active_edit_id,
+                    active_edit_is_edited = excluded.active_edit_is_edited,
+                    active_edit_hash = excluded.active_edit_hash,
                     gps_override_kind = excluded.gps_override_kind,
                     gps_override_lat = excluded.gps_override_lat,
                     gps_override_lon = excluded.gps_override_lon,
@@ -660,6 +754,11 @@ impl LibraryIndex {
                     group_id = excluded.group_id,
                     group_cover = excluded.group_cover,
                     indexed_at = excluded.indexed_at",
+            )?;
+            let mut del_edits = tx.prepare("DELETE FROM image_edits WHERE path = ?1")?;
+            let mut ins_edit = tx.prepare(
+                "INSERT INTO image_edits (path, edit_id, name, sort_order, is_active, is_edited)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             let mut upsert_thumb = tx.prepare(
                 "INSERT INTO thumbnails (path, width, height, jpeg, byte_len, last_accessed)
@@ -699,6 +798,9 @@ impl LibraryIndex {
                 };
                 let (ov_kind, ov_lat, ov_lon, ov_alt) =
                     encode_gps_override(item.sidecar.gps_override.as_ref());
+                let edit_count = item.sidecar.edit_count() as i64;
+                let active_edit_name = item.sidecar.active_edit_name();
+                let active_edit_id = item.sidecar.active_edit_id.map(|id| id.to_string());
                 upsert_img.execute(params![
                     &path_bytes,
                     &root_bytes,
@@ -724,6 +826,11 @@ impl LibraryIndex {
                     item.sidecar.rating_override.map(i64::from),
                     cull_flag_to_db(item.sidecar.cull_flag),
                     i64::from(item.sidecar.has_edits),
+                    edit_count,
+                    active_edit_name,
+                    active_edit_id.as_deref(),
+                    i64::from(item.sidecar.active_edit_is_edited),
+                    item.sidecar.active_edit_hash,
                     ov_kind,
                     ov_lat,
                     ov_lon,
@@ -734,6 +841,20 @@ impl LibraryIndex {
                     i64::from(item.sidecar.group_cover),
                     item.indexed_at,
                 ])?;
+                del_edits.execute(params![&path_bytes])?;
+                if item.sidecar.edits.len() > 1 {
+                    for (sort_order, edit) in item.sidecar.edits.iter().enumerate() {
+                        ins_edit.execute(params![
+                            &path_bytes,
+                            edit.id.to_string(),
+                            &edit.name,
+                            sort_order as i64,
+                            i64::from(edit.is_active),
+                            i64::from(edit.is_edited),
+                        ])?;
+                    }
+                }
+                prune_deleted_edit_thumbs(&tx, &path_bytes, &item.sidecar.edits)?;
                 if let Some(t) = thumb {
                     upsert_thumb.execute(params![
                         &path_bytes,
@@ -804,21 +925,30 @@ impl LibraryIndex {
         let has_gps =
             sidecar::resolve_effective_gps(embedded_gps, summary.gps_override.as_ref()).is_some();
         let (ov_kind, ov_lat, ov_lon, ov_alt) = encode_gps_override(summary.gps_override.as_ref());
-        let updated = self.conn.execute(
+        let edit_count = summary.edit_count() as i64;
+        let active_edit_name = summary.active_edit_name();
+        let active_edit_id = summary.active_edit_id.map(|id| id.to_string());
+        let tx = self.conn.transaction()?;
+        let updated = tx.execute(
             "UPDATE images SET
                 sidecar_size = ?2,
                 sidecar_mtime_ns = ?3,
                 rating_override = ?4,
                 cull_flag = ?5,
                 has_edits = ?6,
-                gps_override_kind = ?7,
-                gps_override_lat = ?8,
-                gps_override_lon = ?9,
-                gps_override_alt = ?10,
-                effective_rating = ?11,
-                has_gps = ?12,
-                group_id = ?13,
-                group_cover = ?14
+                edit_count = ?7,
+                active_edit_name = ?8,
+                active_edit_id = ?9,
+                active_edit_is_edited = ?10,
+                active_edit_hash = ?11,
+                gps_override_kind = ?12,
+                gps_override_lat = ?13,
+                gps_override_lon = ?14,
+                gps_override_alt = ?15,
+                effective_rating = ?16,
+                has_gps = ?17,
+                group_id = ?18,
+                group_cover = ?19
              WHERE path = ?1",
             params![
                 &path_bytes,
@@ -827,6 +957,11 @@ impl LibraryIndex {
                 summary.rating_override.map(i64::from),
                 cull_flag_to_db(summary.cull_flag),
                 i64::from(summary.has_edits),
+                edit_count,
+                active_edit_name,
+                active_edit_id.as_deref(),
+                i64::from(summary.active_edit_is_edited),
+                summary.active_edit_hash,
                 ov_kind,
                 ov_lat,
                 ov_lon,
@@ -837,6 +972,30 @@ impl LibraryIndex {
                 i64::from(summary.group_cover),
             ],
         )?;
+        if updated > 0 {
+            tx.execute(
+                "DELETE FROM image_edits WHERE path = ?1",
+                params![&path_bytes],
+            )?;
+            if summary.edits.len() > 1 {
+                let mut ins_edit = tx.prepare(
+                    "INSERT INTO image_edits (path, edit_id, name, sort_order, is_active, is_edited)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (sort_order, edit) in summary.edits.iter().enumerate() {
+                    ins_edit.execute(params![
+                        &path_bytes,
+                        edit.id.to_string(),
+                        &edit.name,
+                        sort_order as i64,
+                        i64::from(edit.is_active),
+                        i64::from(edit.is_edited),
+                    ])?;
+                }
+            }
+            prune_deleted_edit_thumbs(&tx, &path_bytes, &summary.edits)?;
+        }
+        tx.commit()?;
         Ok(updated > 0)
     }
 
@@ -921,15 +1080,147 @@ impl LibraryIndex {
         Ok(())
     }
 
-    pub fn evict_thumbnails_if_needed(&mut self) -> Result<usize, IndexError> {
-        let total: i64 = self
+    /// Looks up the display thumbnail for `path`'s currently active Virtual Edit.
+    /// Returns a cached rendered edit thumbnail when `(path, active_edit_id,
+    /// active_edit_hash)` matches `edit_thumbnails`, or falls back to the base
+    /// embedded thumbnail while signaling `EditedMiss` when lazy rendering is needed.
+    pub fn load_active_thumbnail(
+        &mut self,
+        path: &Path,
+        now_secs: i64,
+    ) -> Result<ActiveThumbLookup, IndexError> {
+        let path_bytes = path_to_bytes(path);
+        struct ActiveMeta {
+            is_raw: bool,
+            edit_id: Option<String>,
+            is_edited: bool,
+            hash: i64,
+            is_online: bool,
+        }
+        let meta: Option<ActiveMeta> = self
             .conn
             .query_row(
-                "SELECT COALESCE(SUM(byte_len), 0) FROM thumbnails",
-                [],
-                |row| row.get(0),
-            )?;
-        let total_u64 = total.max(0) as u64;
+                "SELECT i.is_raw, i.active_edit_id, i.active_edit_is_edited, i.active_edit_hash, COALESCE(r.is_online, 1)
+                 FROM images i
+                 LEFT JOIN roots r ON r.path = i.root_path
+                 WHERE i.path = ?1",
+                params![&path_bytes],
+                |row| {
+                    Ok(ActiveMeta {
+                        is_raw: row.get::<_, i64>(0)? != 0,
+                        edit_id: row.get(1)?,
+                        is_edited: row.get::<_, i64>(2)? != 0,
+                        hash: row.get(3)?,
+                        is_online: row.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(m) = meta {
+            if m.is_raw && m.is_edited && m.hash != 0 {
+                if let Some(edit_id_str) = m.edit_id.as_deref() {
+                    if let Ok(edit_id) = Uuid::parse_str(edit_id_str) {
+                        let cached_jpeg: Option<Vec<u8>> = self
+                            .conn
+                            .query_row(
+                                "SELECT jpeg FROM edit_thumbnails
+                                 WHERE path = ?1 AND edit_id = ?2 AND adjustments_hash = ?3",
+                                params![&path_bytes, edit_id_str, m.hash],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if let Some(jpeg) = cached_jpeg {
+                            let _ = self.conn.execute(
+                                "UPDATE edit_thumbnails SET last_accessed = ?3
+                                 WHERE path = ?1 AND edit_id = ?2",
+                                params![&path_bytes, edit_id_str, now_secs],
+                            );
+                            if let Some(thumb) = decode_thumb_jpeg(&jpeg) {
+                                return Ok(ActiveThumbLookup::EditedHit {
+                                    edit_id,
+                                    adjustments_hash: m.hash,
+                                    thumb,
+                                });
+                            }
+                        }
+                        let base_thumb = self.load_thumbnail(path, now_secs)?;
+                        return Ok(ActiveThumbLookup::EditedMiss {
+                            edit_id,
+                            adjustments_hash: m.hash,
+                            base_thumb,
+                            is_offline: !m.is_online,
+                        });
+                    }
+                }
+            }
+        }
+
+        let base_thumb = self.load_thumbnail(path, now_secs)?;
+        Ok(ActiveThumbLookup::Base(base_thumb))
+    }
+
+    pub fn store_edit_thumbnail(
+        &mut self,
+        path: &Path,
+        edit_id: Uuid,
+        adjustments_hash: i64,
+        thumb: &EncodedThumb,
+        now_secs: i64,
+    ) -> Result<bool, IndexError> {
+        if adjustments_hash == 0 {
+            return Ok(false);
+        }
+        let path_bytes = path_to_bytes(path);
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM images WHERE path = ?1",
+                params![&path_bytes],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO edit_thumbnails (path, edit_id, adjustments_hash, width, height, jpeg, byte_len, last_accessed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(path, edit_id) DO UPDATE SET
+                adjustments_hash = excluded.adjustments_hash,
+                width = excluded.width,
+                height = excluded.height,
+                jpeg = excluded.jpeg,
+                byte_len = excluded.byte_len,
+                last_accessed = excluded.last_accessed",
+            params![
+                &path_bytes,
+                edit_id.to_string(),
+                adjustments_hash,
+                i64::from(thumb.width),
+                i64::from(thumb.height),
+                &thumb.jpeg,
+                thumb.jpeg.len() as i64,
+                now_secs,
+            ],
+        )?;
+        self.evict_thumbnails_if_needed()?;
+        Ok(true)
+    }
+
+    pub fn evict_thumbnails_if_needed(&mut self) -> Result<usize, IndexError> {
+        let base_total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(byte_len), 0) FROM thumbnails",
+            [],
+            |row| row.get(0),
+        )?;
+        let edit_total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(byte_len), 0) FROM edit_thumbnails",
+            [],
+            |row| row.get(0),
+        )?;
+        let total_u64 = (base_total.max(0) as u64).saturating_add(edit_total.max(0) as u64);
         if total_u64 <= self.thumb_cap_bytes {
             return Ok(0);
         }
@@ -939,17 +1230,31 @@ impl LibraryIndex {
             / THUMB_EVICT_WATERMARK_DEN;
         let to_reclaim = total_u64.saturating_sub(target);
 
-        let victims: Vec<Vec<u8>> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT path, byte_len FROM thumbnails ORDER BY last_accessed ASC")?;
+        enum EvictVictim {
+            Base(Vec<u8>),
+            Edit(Vec<u8>, String),
+        }
+
+        let victims: Vec<EvictVictim> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT 0 AS kind, path, '' AS edit_id, byte_len, last_accessed FROM thumbnails
+                 UNION ALL
+                 SELECT 1 AS kind, path, edit_id, byte_len, last_accessed FROM edit_thumbnails
+                 ORDER BY last_accessed ASC",
+            )?;
             let mut rows = stmt.query([])?;
             let mut collected = Vec::new();
             let mut reclaimed = 0u64;
             while let Some(row) = rows.next()? {
-                let path: Vec<u8> = row.get(0)?;
-                let len = row.get::<_, i64>(1)?.max(0) as u64;
-                collected.push(path);
+                let kind: i64 = row.get(0)?;
+                let path: Vec<u8> = row.get(1)?;
+                let edit_id: String = row.get(2)?;
+                let len = row.get::<_, i64>(3)?.max(0) as u64;
+                if kind == 0 {
+                    collected.push(EvictVictim::Base(path));
+                } else {
+                    collected.push(EvictVictim::Edit(path, edit_id));
+                }
                 reclaimed = reclaimed.saturating_add(len);
                 if reclaimed >= to_reclaim {
                     break;
@@ -962,9 +1267,18 @@ impl LibraryIndex {
         }
         let tx = self.conn.transaction()?;
         {
-            let mut del = tx.prepare("DELETE FROM thumbnails WHERE path = ?1")?;
+            let mut del_base = tx.prepare("DELETE FROM thumbnails WHERE path = ?1")?;
+            let mut del_edit =
+                tx.prepare("DELETE FROM edit_thumbnails WHERE path = ?1 AND edit_id = ?2")?;
             for v in &victims {
-                del.execute(params![v])?;
+                match v {
+                    EvictVictim::Base(path) => {
+                        del_base.execute(params![path])?;
+                    }
+                    EvictVictim::Edit(path, edit_id) => {
+                        del_edit.execute(params![path, edit_id])?;
+                    }
+                }
             }
         }
         tx.commit()?;
@@ -980,11 +1294,19 @@ impl LibraryIndex {
 
     pub fn stats(&self) -> Result<IndexStats, IndexError> {
         let indexed_photos = self.total_indexed_count()?;
-        let (cached_thumbnails, thumb_bytes): (i64, i64) = self.conn.query_row(
+        let (base_cnt, base_bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(byte_len), 0) FROM thumbnails",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let (edit_cnt, edit_bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(byte_len), 0) FROM edit_thumbnails",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let cached_thumbnails =
+            (base_cnt.max(0) as usize).saturating_add(edit_cnt.max(0) as usize);
+        let thumb_bytes = (base_bytes.max(0) as u64).saturating_add(edit_bytes.max(0) as u64);
         let db_bytes = self
             .db_path
             .as_deref()
@@ -992,8 +1314,8 @@ impl LibraryIndex {
             .unwrap_or(0);
         Ok(IndexStats {
             indexed_photos,
-            cached_thumbnails: cached_thumbnails.max(0) as usize,
-            thumb_bytes: thumb_bytes.max(0) as u64,
+            cached_thumbnails,
+            thumb_bytes,
             thumb_cap_bytes: self.thumb_cap_bytes,
             db_bytes,
             db_path: self.db_path.clone(),
@@ -1003,7 +1325,9 @@ impl LibraryIndex {
 
     pub fn clear_all(&mut self) -> Result<(), IndexError> {
         let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM edit_thumbnails", [])?;
         tx.execute("DELETE FROM thumbnails", [])?;
+        tx.execute("DELETE FROM image_edits", [])?;
         tx.execute("DELETE FROM images", [])?;
         tx.execute("UPDATE roots SET last_scanned_at = NULL", [])?;
         tx.commit()?;
@@ -1159,7 +1483,8 @@ impl LibraryIndex {
                 i.path, i.make, i.model, i.lens_make, i.lens_name, i.lens_spec,
                 i.captured_at, i.sort_timestamp, i.capture_tz_offset_secs,
                 i.embedded_rating, i.embedded_lat, i.embedded_lon, i.embedded_alt,
-                i.rating_override, i.cull_flag, i.has_edits,
+                i.rating_override, i.cull_flag, i.has_edits, i.edit_count, i.active_edit_name,
+                i.active_edit_id, i.active_edit_is_edited, i.active_edit_hash,
                 i.gps_override_kind, i.gps_override_lat, i.gps_override_lon, i.gps_override_alt,
                 i.has_gps, i.group_id, i.group_cover,
                 COALESCE(r.is_online, 1)
@@ -1203,6 +1528,9 @@ impl LibraryIndex {
             }
             rows.push(item);
         }
+        drop(db_rows);
+        drop(stmt);
+        self.hydrate_multi_edits(&mut rows)?;
 
         Ok(IndexQueryResult {
             rows,
@@ -1212,6 +1540,60 @@ impl LibraryIndex {
             lens_choices,
             total_indexed_count,
         })
+    }
+
+    /// Loads `image_edits` rows in batched SQL queries only for returned rows
+    /// with `edit_count > 1`, keeping single-edit libraries zero-overhead.
+    fn hydrate_multi_edits(&self, rows: &mut [IndexedImageRow]) -> Result<(), IndexError> {
+        let multi_paths: Vec<PathBuf> = rows
+            .iter()
+            .filter(|row| row.edit_count > 1)
+            .map(|row| row.path.clone())
+            .collect();
+        if multi_paths.is_empty() {
+            return Ok(());
+        }
+        let mut edits_by_path: HashMap<PathBuf, Vec<VirtualEditSummary>> = HashMap::new();
+        for chunk in multi_paths.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT path, edit_id, name, is_active, is_edited
+                 FROM image_edits
+                 WHERE path IN ({placeholders})
+                 ORDER BY path ASC, sort_order ASC"
+            );
+            let params: Vec<SqlValue> = chunk
+                .iter()
+                .map(|p| SqlValue::Blob(path_to_bytes(p)))
+                .collect();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut db_rows = stmt.query(params_from_iter(params.iter()))?;
+            while let Some(row) = db_rows.next()? {
+                let path = path_from_bytes(row.get::<_, Vec<u8>>(0)?);
+                let id_str: String = row.get(1)?;
+                let Ok(id) = Uuid::parse_str(&id_str) else {
+                    continue;
+                };
+                let name: String = row.get(2)?;
+                let is_active = row.get::<_, i64>(3)? != 0;
+                let is_edited = row.get::<_, i64>(4)? != 0;
+                edits_by_path
+                    .entry(path)
+                    .or_default()
+                    .push(VirtualEditSummary {
+                        id,
+                        name,
+                        is_active,
+                        is_edited,
+                    });
+            }
+        }
+        for row in rows {
+            if let Some(edits) = edits_by_path.remove(&row.path) {
+                row.edits = edits;
+            }
+        }
+        Ok(())
     }
 
     fn query_large_explicit_files(
@@ -1376,6 +1758,7 @@ fn append_filter_clauses(
         EditedFilter::Any => {}
         EditedFilter::Edited => clauses.push("i.has_edits != 0".to_string()),
         EditedFilter::Unedited => clauses.push("i.has_edits = 0".to_string()),
+        EditedFilter::MultipleEdits => clauses.push("i.edit_count > 1".to_string()),
     }
     match filter.gps {
         GpsFilter::Any => {}
@@ -1499,17 +1882,24 @@ fn decode_indexed_row(row: &rusqlite::Row<'_>) -> Result<IndexedImageRow, rusqli
         .and_then(|v| u8::try_from(v).ok());
     let cull_raw: String = row.get(14)?;
     let has_edits = row.get::<_, i64>(15)? != 0;
-    let ov_kind: String = row.get(16)?;
-    let ov_lat: Option<f64> = row.get(17)?;
-    let ov_lon: Option<f64> = row.get(18)?;
-    let ov_alt: Option<f64> = row.get(19)?;
-    let gps_override = decode_gps_override(&ov_kind, ov_lat, ov_lon, ov_alt);
-    let has_gps = row.get::<_, i64>(20)? != 0;
-    let group_id = row
-        .get::<_, Option<String>>(21)?
+    let edit_count = row.get::<_, i64>(16)?.max(1) as usize;
+    let active_edit_name: String = row.get(17)?;
+    let active_edit_id = row
+        .get::<_, Option<String>>(18)?
         .and_then(|s| Uuid::parse_str(&s).ok());
-    let group_cover = row.get::<_, i64>(22)? != 0;
-    let is_online = row.get::<_, i64>(23)? != 0;
+    let active_edit_is_edited = row.get::<_, i64>(19)? != 0;
+    let active_edit_hash: i64 = row.get(20)?;
+    let ov_kind: String = row.get(21)?;
+    let ov_lat: Option<f64> = row.get(22)?;
+    let ov_lon: Option<f64> = row.get(23)?;
+    let ov_alt: Option<f64> = row.get(24)?;
+    let gps_override = decode_gps_override(&ov_kind, ov_lat, ov_lon, ov_alt);
+    let has_gps = row.get::<_, i64>(25)? != 0;
+    let group_id = row
+        .get::<_, Option<String>>(26)?
+        .and_then(|s| Uuid::parse_str(&s).ok());
+    let group_cover = row.get::<_, i64>(27)? != 0;
+    let is_online = row.get::<_, i64>(28)? != 0;
 
     let metadata = ImageMetadata {
         make,
@@ -1530,12 +1920,45 @@ fn decode_indexed_row(row: &rusqlite::Row<'_>) -> Result<IndexedImageRow, rusqli
         rating_override,
         cull_flag: cull_flag_from_db(&cull_raw),
         has_edits,
+        edit_count,
+        active_edit_name,
+        active_edit_id,
+        active_edit_is_edited,
+        active_edit_hash,
+        edits: Vec::new(),
         gps_override,
         group_id,
         group_cover,
         has_gps,
         is_offline: !is_online,
     })
+}
+
+/// Removes `edit_thumbnails` rows for `path` whose `edit_id` no longer exists
+/// in `edits` (e.g., after a Virtual Edit was deleted).
+fn prune_deleted_edit_thumbs(
+    tx: &rusqlite::Transaction<'_>,
+    path_bytes: &[u8],
+    edits: &[VirtualEditSummary],
+) -> Result<(), rusqlite::Error> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let live_ids: HashSet<String> = edits.iter().map(|e| e.id.to_string()).collect();
+    let stored_ids: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT edit_id FROM edit_thumbnails WHERE path = ?1")?;
+        let rows = stmt
+            .query_map(params![path_bytes], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let mut del = tx.prepare("DELETE FROM edit_thumbnails WHERE path = ?1 AND edit_id = ?2")?;
+    for stored in stored_ids {
+        if !live_ids.contains(&stored) {
+            del.execute(params![path_bytes, stored])?;
+        }
+    }
+    Ok(())
 }
 
 /// Formats a camera filter choice identically to `ui/library.rs::joined_metadata`.
@@ -1659,6 +2082,10 @@ mod tests {
                 rating_override: None,
                 cull_flag: cull,
                 has_edits,
+                edits: Vec::new(),
+                active_edit_id: None,
+                active_edit_is_edited: has_edits,
+                active_edit_hash: if has_edits { 1 } else { 0 },
                 gps_override: None,
                 group_id: None,
                 group_cover: false,
@@ -1852,6 +2279,10 @@ mod tests {
                     rating_override: Some(5),
                     cull_flag: CullFlag::Green,
                     has_edits: true,
+                    edits: Vec::new(),
+                    active_edit_id: None,
+                    active_edit_is_edited: true,
+                    active_edit_hash: 1,
                     gps_override: Some(GpsOverride::Set {
                         latitude: 48.0,
                         longitude: 16.0,
@@ -1973,5 +2404,252 @@ mod tests {
         // Removing the root explicitly purges its rows.
         idx.sync_roots(&[]).unwrap();
         assert_eq!(idx.total_indexed_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn multi_edit_summaries_round_trip_and_filter_multiple_edits() {
+        let mut idx = LibraryIndex::open_in_memory().unwrap();
+        let root = PathBuf::from("/photos");
+        idx.sync_roots(std::slice::from_ref(&root)).unwrap();
+
+        let single = sample_write(
+            "/photos/single.nef",
+            "/photos",
+            true,
+            "Z 8",
+            "35mm",
+            Some(100),
+            CullFlag::Green,
+            Some(4),
+            true,
+            None,
+        );
+        let mut multi = sample_write(
+            "/photos/multi.nef",
+            "/photos",
+            true,
+            "Z 8",
+            "35mm",
+            Some(200),
+            CullFlag::Green,
+            Some(5),
+            true,
+            None,
+        );
+        let mut sc = ImageSidecar::new();
+        let first_id = sc.active_edit_id;
+        sc.active_edit_mut()
+            .unwrap()
+            .adjustments
+            .normalization
+            .exposure_ev = 0.5;
+        let second_id = sc.create_edit("B&W").unwrap();
+        multi.sidecar = SidecarIndexSummary::from_sidecar(&sc);
+
+        idx.upsert_batch(&[(single, None), (multi, None)]).unwrap();
+
+        let filtered = idx
+            .query_scope(
+                &IndexScope::AllPhotos,
+                &LibraryFilter {
+                    edited: EditedFilter::MultipleEdits,
+                    ..LibraryFilter::default()
+                },
+                LibrarySort::CaptureDate,
+                false,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(filtered.rows.len(), 1);
+        let row = &filtered.rows[0];
+        assert_eq!(row.path, PathBuf::from("/photos/multi.nef"));
+        assert_eq!(row.edit_count, 2);
+        assert_eq!(row.active_edit_name, "B&W");
+        assert_eq!(row.edits.len(), 2);
+        assert_eq!(row.edits[0].id, first_id);
+        assert!(row.edits[0].is_edited);
+        assert!(!row.edits[0].is_active);
+        assert_eq!(row.edits[1].id, second_id);
+        assert!(!row.edits[1].is_edited);
+        assert!(row.edits[1].is_active);
+
+        // Write-through deleting back to 1 edit removes it from MultipleEdits.
+        sc.delete_edit(second_id).unwrap();
+        let updated = idx
+            .update_sidecar_summary(
+                Path::new("/photos/multi.nef"),
+                None,
+                &SidecarIndexSummary::from_sidecar(&sc),
+            )
+            .unwrap();
+        assert!(updated);
+        let after = idx
+            .query_scope(
+                &IndexScope::AllPhotos,
+                &LibraryFilter {
+                    edited: EditedFilter::MultipleEdits,
+                    ..LibraryFilter::default()
+                },
+                LibrarySort::CaptureDate,
+                false,
+                1000,
+            )
+            .unwrap();
+        assert!(after.rows.is_empty());
+    }
+
+    #[test]
+    fn schema_v1_cache_auto_rebuilds_to_v2() {
+        let dir = env::temp_dir().join(format!(
+            "lowlab-index-v1-rebuild-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("index.sqlite3");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1; CREATE TABLE images (path BLOB);")
+                .unwrap();
+        }
+        let idx = LibraryIndex::open_at(&db_path).expect("v1 index must auto-rebuild to v3");
+        assert_eq!(idx.total_indexed_count().unwrap(), 0);
+        drop(idx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_thumbnails_hit_miss_hash_invalidation_and_deleted_edit_pruning() {
+        let mut idx = LibraryIndex::open_in_memory().unwrap();
+        let root = PathBuf::from("/photos");
+        idx.sync_roots(std::slice::from_ref(&root)).unwrap();
+
+        let mut sc = ImageSidecar::new();
+        let default_id = sc.active_edit_id;
+        sc.active_edit_mut()
+            .unwrap()
+            .adjustments
+            .normalization
+            .exposure_ev = 0.5;
+        let default_hash = sc.active_edit().unwrap().adjustments.fingerprint_hash();
+        let bw_id = sc.create_edit("B&W").unwrap();
+        sc.active_edit_mut()
+            .unwrap()
+            .adjustments
+            .normalization
+            .monochrome = true;
+        let bw_hash = sc.active_edit().unwrap().adjustments.fingerprint_hash();
+
+        let mut write = sample_write(
+            "/photos/shot.nef",
+            "/photos",
+            true,
+            "Z 8",
+            "35mm",
+            Some(100),
+            CullFlag::Green,
+            Some(5),
+            true,
+            None,
+        );
+        write.sidecar = SidecarIndexSummary::from_sidecar(&sc);
+
+        let base_thumb = encode_thumb_jpeg(&ThumbImage {
+            rgb8: vec![40u8; 8 * 8 * 3],
+            size: [8, 8],
+        })
+        .unwrap();
+        let bw_thumb = encode_thumb_jpeg(&ThumbImage {
+            rgb8: vec![180u8; 8 * 8 * 3],
+            size: [8, 8],
+        })
+        .unwrap();
+        let color_thumb = encode_thumb_jpeg(&ThumbImage {
+            rgb8: vec![220u8; 8 * 8 * 3],
+            size: [8, 8],
+        })
+        .unwrap();
+
+        let p = PathBuf::from("/photos/shot.nef");
+        idx.upsert_batch(&[(write, Some(base_thumb))]).unwrap();
+
+        // Initially active edit is B&W -> cache miss returns base placeholder + EditedMiss.
+        match idx.load_active_thumbnail(&p, 1000).unwrap() {
+            ActiveThumbLookup::EditedMiss {
+                edit_id,
+                adjustments_hash,
+                base_thumb,
+                is_offline,
+            } => {
+                assert_eq!(edit_id, bw_id);
+                assert_eq!(adjustments_hash, bw_hash);
+                assert!(base_thumb.is_some());
+                assert!(!is_offline);
+            }
+            _ => panic!("expected EditedMiss before storing edit thumbnail"),
+        }
+
+        // Store both B&W and Default edit thumbnails.
+        assert!(idx
+            .store_edit_thumbnail(&p, bw_id, bw_hash, &bw_thumb, 1001)
+            .unwrap());
+        assert!(idx
+            .store_edit_thumbnail(&p, default_id, default_hash, &color_thumb, 1002)
+            .unwrap());
+
+        // Active edit B&W now hits directly.
+        match idx.load_active_thumbnail(&p, 1003).unwrap() {
+            ActiveThumbLookup::EditedHit {
+                edit_id,
+                adjustments_hash,
+                thumb,
+            } => {
+                assert_eq!(edit_id, bw_id);
+                assert_eq!(adjustments_hash, bw_hash);
+                assert_eq!(thumb.size, [8, 8]);
+            }
+            _ => panic!("expected EditedHit for B&W"),
+        }
+
+        // Switching active edit to Default hits Default's cached thumbnail instantly.
+        sc.select_edit(default_id).unwrap();
+        idx.update_sidecar_summary(&p, None, &SidecarIndexSummary::from_sidecar(&sc))
+            .unwrap();
+        match idx.load_active_thumbnail(&p, 1004).unwrap() {
+            ActiveThumbLookup::EditedHit { edit_id, .. } => assert_eq!(edit_id, default_id),
+            _ => panic!("expected EditedHit for Default"),
+        }
+
+        // Modifying Default changes hash -> cache miss.
+        sc.active_edit_mut()
+            .unwrap()
+            .adjustments
+            .normalization
+            .exposure_ev = 1.25;
+        idx.update_sidecar_summary(&p, None, &SidecarIndexSummary::from_sidecar(&sc))
+            .unwrap();
+        assert!(matches!(
+            idx.load_active_thumbnail(&p, 1005).unwrap(),
+            ActiveThumbLookup::EditedMiss { .. }
+        ));
+
+        // Deleting B&W prunes its cached edit_thumbnails row.
+        sc.delete_edit(bw_id).unwrap();
+        idx.update_sidecar_summary(&p, None, &SidecarIndexSummary::from_sidecar(&sc))
+            .unwrap();
+        let remaining_edit_thumbs: i64 = idx
+            .conn
+            .query_row("SELECT COUNT(*) FROM edit_thumbnails", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_edit_thumbs, 1);
+
+        // Resetting Default to neutral returns Base thumbnail immediately.
+        sc.reset_active_edits();
+        idx.update_sidecar_summary(&p, None, &SidecarIndexSummary::from_sidecar(&sc))
+            .unwrap();
+        assert!(matches!(
+            idx.load_active_thumbnail(&p, 1006).unwrap(),
+            ActiveThumbLookup::Base(Some(_))
+        ));
     }
 }

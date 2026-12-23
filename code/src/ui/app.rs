@@ -20,8 +20,9 @@ use eframe::egui;
 use uuid::Uuid;
 
 use crate::core::collections::{CollectionRecord, SmartCollectionRecord};
+use crate::core::edit_thumb_worker::{EditThumbUpdate, EditThumbWorker};
 use crate::core::export::{
-    plan_export, run_export, summarize_export, ExportContext, ExportDestination,
+    plan_export_targets, run_export, summarize_export, ExportContext, ExportDestination,
     ExportFinishedDestination, ExportHandle, ExportUpdate,
 };
 use crate::core::export_presets::{self, ExportPresetDefinition};
@@ -35,7 +36,7 @@ use crate::core::import_history::{
 use crate::core::index_worker::{IndexPhase, IndexProgress, IndexUpdate, IndexWorker};
 use crate::core::ir_profiles::{self, IrProfileDefinition};
 use crate::core::library_groups::{self, GroupMutation};
-use crate::core::library_index::IndexStats;
+use crate::core::library_index::{IndexStats, SidecarIndexSummary};
 use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
 use crate::core::preset_worker::{PresetUpdate, PresetWorker};
 use crate::core::presets::{self, PresetDefinition};
@@ -49,6 +50,7 @@ use crate::core::sidecar::{
 };
 use crate::core::sidecar_worker::{SidecarUpdate, SidecarWorker};
 use crate::core::stack_worker::{StackJobHandle, StackJobRequest, StackJobUpdate, StackMode};
+use crate::core::thumb_worker::ThumbImage;
 use crate::core::{AppState, LoadStatus, PollOutcome, PresetThumbJob, RenderMode, WbSampleSource};
 use crate::pipeline;
 use crate::ui::crop_overlay::{self, CropOverlayState};
@@ -81,6 +83,7 @@ use crate::ui::sidecar_controls::{self, SidecarUiResult};
 use crate::ui::spot_overlay::{self, SpotOverlayState, SpotToolSettings};
 use crate::ui::stack_dialog::{self, StackDialogAction, StackDialogState};
 use crate::ui::viewport::ViewportState;
+use crate::ui::virtual_edits::{self, VirtualEditAction, VirtualEditUiState};
 use crate::ui::wb_overlay;
 use crate::ui::workflow_bar::{self, DevelopStep};
 use crate::ui::working_set_chip::{self, EmptyRecoveryAction, WorkingSetChipAction};
@@ -92,6 +95,7 @@ const LEFT_SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
 const LEFT_SIDEBAR_MIN_WIDTH: f32 = 180.0;
 const RIGHT_SIDEBAR_DEFAULT_WIDTH: f32 = 310.0;
 const RIGHT_SIDEBAR_MIN_WIDTH: f32 = 240.0;
+const DEVELOP_THUMB_PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
 
 pub struct LowLabApp {
     state: AppState,
@@ -123,6 +127,7 @@ pub struct LowLabApp {
     wb_ui: ExposureWbUiState,
     color_ui: ColorGradingUiState,
     masks_ui: MasksUiState,
+    virtual_edit_ui: VirtualEditUiState,
     crop_overlay: CropOverlayState,
     spot_overlay: SpotOverlayState,
     mask_overlay: MaskOverlayState,
@@ -151,6 +156,11 @@ pub struct LowLabApp {
     index_activity_started: Option<Instant>,
     index_stats: Option<IndexStats>,
     index_busy_throttled: bool,
+    edit_thumb_worker: Option<EditThumbWorker>,
+    edit_thumb_paused: bool,
+    edit_thumb_generation: u64,
+    edit_thumb_lens_db_ptr: Option<usize>,
+    pending_develop_thumb: Option<PendingDevelopThumb>,
     sidecar_worker: Option<SidecarWorker>,
     sidecar_generation: u64,
     active_sidecar: Option<ActiveSidecar>,
@@ -225,6 +235,14 @@ struct RunningExport {
     total: usize,
     current_file: String,
     handle: ExportHandle,
+}
+
+struct PendingDevelopThumb {
+    path: PathBuf,
+    edit_id: Uuid,
+    adjustments_hash: i64,
+    thumb: ThumbImage,
+    due: Instant,
 }
 
 struct ActiveSidecar {
@@ -315,6 +333,19 @@ impl LowLabApp {
                 None
             }
         };
+        let edit_thumb_wake_ctx = ctx.clone();
+        let edit_thumb_worker = match EditThumbWorker::spawn(move || {
+            edit_thumb_wake_ctx.request_repaint();
+        }) {
+            Ok(worker) => {
+                worker.set_camera_defaults(camera_defaults.clone());
+                Some(worker)
+            }
+            Err(error) => {
+                eprintln!("[lowlab] edit thumbnail worker unavailable: {error}");
+                None
+            }
+        };
         let sidecar_error = sidecar_worker
             .is_none()
             .then(|| "Sidecar worker unavailable".to_string());
@@ -342,6 +373,7 @@ impl LowLabApp {
             wb_ui: ExposureWbUiState::default(),
             color_ui: ColorGradingUiState::default(),
             masks_ui: MasksUiState::default(),
+            virtual_edit_ui: VirtualEditUiState::default(),
             crop_overlay: CropOverlayState::default(),
             spot_overlay: SpotOverlayState::default(),
             mask_overlay: MaskOverlayState::default(),
@@ -378,6 +410,11 @@ impl LowLabApp {
             index_activity_started: None,
             index_stats: None,
             index_busy_throttled: false,
+            edit_thumb_worker,
+            edit_thumb_paused: false,
+            edit_thumb_generation: 0,
+            edit_thumb_lens_db_ptr: None,
+            pending_develop_thumb: None,
             sidecar_worker,
             sidecar_generation: 0,
             active_sidecar: None,
@@ -397,6 +434,12 @@ impl LowLabApp {
     }
 }
 
+impl Drop for LowLabApp {
+    fn drop(&mut self) {
+        self.flush_pending_develop_thumb();
+    }
+}
+
 impl eframe::App for LowLabApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.dispatch_initial_file();
@@ -413,6 +456,26 @@ impl eframe::App for LowLabApp {
                 size_changed: false,
             }
             | PollOutcome::None => {}
+        }
+        if let Some((path, adjustments, thumb)) = self.state.take_rendered_thumb() {
+            self.handle_develop_rendered_thumb(ctx, path, adjustments, thumb);
+        }
+        if let Some(due) = self.pending_develop_thumb.as_ref().map(|p| p.due) {
+            let now = Instant::now();
+            if now >= due {
+                self.flush_pending_develop_thumb();
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
+            }
+        }
+        if let Some(db) = self.state.lens_db() {
+            let ptr = Arc::as_ptr(db) as usize;
+            if self.edit_thumb_lens_db_ptr != Some(ptr) {
+                self.edit_thumb_lens_db_ptr = Some(ptr);
+                if let Some(worker) = self.edit_thumb_worker.as_ref() {
+                    worker.set_lens_db(Arc::clone(db));
+                }
+            }
         }
         if let Some(sample) = self.state.take_wb_sample() {
             self.wb_sample_in_flight = false;
@@ -707,7 +770,23 @@ impl eframe::App for LowLabApp {
             ws.poll(ctx);
         }
         self.poll_index(ctx);
+        self.poll_edit_thumbs(ctx);
         self.library.tick_debounced_query(ctx);
+        let lib_gen = self.library.current_generation();
+        if lib_gen != self.edit_thumb_generation {
+            self.edit_thumb_generation = lib_gen;
+            if let Some(worker) = self.edit_thumb_worker.as_ref() {
+                worker.set_generation(lib_gen);
+            }
+        }
+        let edit_thumb_paused =
+            self.state.is_busy() || self.export_job.is_some() || self.stack_job.is_some();
+        if edit_thumb_paused != self.edit_thumb_paused {
+            self.edit_thumb_paused = edit_thumb_paused;
+            if let Some(worker) = self.edit_thumb_worker.as_ref() {
+                worker.set_paused(edit_thumb_paused);
+            }
+        }
         let index_busy = matches!(self.state.status(), LoadStatus::Loading { .. })
             || self.state.is_rendering()
             || self.import_job.is_some()
@@ -778,7 +857,10 @@ impl eframe::App for LowLabApp {
                         ctx.request_repaint();
                     }
                     SettingsUpdate::CameraDefaultsUpdated(defaults) => {
-                        self.camera_defaults = defaults;
+                        self.camera_defaults = defaults.clone();
+                        if let Some(worker) = self.edit_thumb_worker.as_ref() {
+                            worker.set_camera_defaults(defaults);
+                        }
                         ctx.request_repaint();
                     }
                     SettingsUpdate::CameraDefaultError(error) => {
@@ -842,6 +924,31 @@ impl eframe::App for LowLabApp {
             })
         {
             self.wb_ui.wb_pipette_active = !self.wb_ui.wb_pipette_active;
+        }
+
+        // Develop `Alt+[` / `Alt+]` shortcuts cycle Virtual Edits when >1 edit exists.
+        if self.workspace == Workspace::Stage(Stage::Develop) {
+            let develop_edit_count = self
+                .state
+                .current()
+                .filter(|c| loader::is_raw_path(c.path()))
+                .and_then(|c| {
+                    self.active_sidecar
+                        .as_ref()
+                        .filter(|active| active.path == c.path())
+                        .and_then(|active| match &active.state {
+                            ActiveSidecarState::Ready { sidecar, .. } => Some(sidecar.edits.len()),
+                            _ => None,
+                        })
+                })
+                .unwrap_or(0);
+            if let Some(ve_action) = virtual_edits::handle_develop_shortcuts(
+                root_ui.ctx(),
+                develop_edit_count,
+                modal_open || self.virtual_edit_ui.is_editing_text(),
+            ) {
+                self.handle_virtual_edit_action(ve_action, root_ui.ctx());
+            }
         }
 
         let mut header_outcome = header::HeaderOutcome::default();
@@ -1237,6 +1344,7 @@ impl eframe::App for LowLabApp {
             .is_some_and(loader::is_raw_path);
         let mut sidecar_result = SidecarUiResult::default();
         let mut develop_result = DevelopUiResult::default();
+        let mut virtual_edit_action: Option<VirtualEditAction> = None;
         let mut multi_select_action: Option<MultiSelectionAction> = None;
         let mut single_group_stack: Option<(StackMode, Vec<PathBuf>)> = None;
         let mut advance_next_photo = false;
@@ -1316,6 +1424,14 @@ impl eframe::App for LowLabApp {
                             .flatten();
                         if histogram::show(ui, current_histogram, reset_all_tooltip) {
                             self.reset_all_develop_adjustments(camera_default);
+                        }
+                        if develop_is_raw {
+                            if let Some(path) = develop_active_path.as_deref() {
+                                ui.add_space(2.0);
+                                if let Some(action) = self.show_develop_virtual_edit_bar(ui, path) {
+                                    virtual_edit_action = Some(action);
+                                }
+                            }
                         }
                         ui.separator();
 
@@ -1408,6 +1524,15 @@ impl eframe::App for LowLabApp {
                                                             &path,
                                                             embedded_rating,
                                                         );
+                                                        if loader::is_raw_path(&path) {
+                                                            if let Some(action) = self
+                                                                .show_library_virtual_edits(
+                                                                    ui, &path,
+                                                                )
+                                                            {
+                                                                virtual_edit_action = Some(action);
+                                                            }
+                                                        }
                                                     }
                                                     if let Some(group_members) = self
                                                         .library
@@ -1460,6 +1585,9 @@ impl eframe::App for LowLabApp {
         }
         self.handle_develop_ui_result(develop_result);
         self.handle_sidecar_ui_result(sidecar_result);
+        if let Some(action) = virtual_edit_action {
+            self.handle_virtual_edit_action(action, root_ui.ctx());
+        }
         if let Some(action) = multi_select_action {
             self.handle_multi_selection_action(action, root_ui.ctx());
         }
@@ -1738,8 +1866,24 @@ impl LowLabApp {
                     generation,
                     path,
                     image,
+                    rendered_key,
+                    needs_edit_render,
                 } => {
-                    self.library.apply_index_thumb(ctx, generation, path, image);
+                    self.library.apply_index_thumb(
+                        ctx,
+                        generation,
+                        path.clone(),
+                        image,
+                        rendered_key,
+                    );
+                    if let Some((edit_id, hash)) = needs_edit_render {
+                        if generation == self.library.current_generation() {
+                            if let Some(worker) = self.edit_thumb_worker.as_ref() {
+                                let in_memory = self.ready_saved_sidecar_for(&path);
+                                worker.enqueue(generation, path, edit_id, hash, in_memory);
+                            }
+                        }
+                    }
                 }
                 IndexUpdate::Progress(progress) => {
                     if progress.is_active() {
@@ -1794,6 +1938,124 @@ impl LowLabApp {
             }
         }
         ctx.request_repaint();
+    }
+
+    fn poll_edit_thumbs(&mut self, ctx: &egui::Context) {
+        let Some(worker) = self.edit_thumb_worker.as_ref() else {
+            return;
+        };
+        let updates = worker.drain_updates();
+        if updates.is_empty() {
+            return;
+        }
+        for update in updates {
+            match update {
+                EditThumbUpdate::Rendered {
+                    generation,
+                    path,
+                    edit_id,
+                    adjustments_hash,
+                    thumb,
+                } => {
+                    if let Some(index) = self.index_worker.as_ref() {
+                        index.store_edit_thumbnail(
+                            path.clone(),
+                            edit_id,
+                            adjustments_hash,
+                            thumb.clone(),
+                        );
+                    }
+                    if generation == self.library.current_generation() {
+                        self.library.apply_rendered_edit_thumb(
+                            ctx,
+                            &path,
+                            edit_id,
+                            adjustments_hash,
+                            &thumb,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_develop_rendered_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        adjustments: AdjustmentState,
+        thumb: ThumbImage,
+    ) {
+        let edit_id = self
+            .active_sidecar
+            .as_ref()
+            .filter(|active| active.path == path)
+            .and_then(|active| match &active.state {
+                ActiveSidecarState::Ready { sidecar, .. } => Some(sidecar.active_edit_id),
+                _ => None,
+            });
+        let Some(edit_id) = edit_id else {
+            return;
+        };
+        let cam_default = self.active_camera_default();
+        let saved = adjustments.for_sidecar_save(cam_default);
+        let hash = saved.fingerprint_hash();
+        if hash == 0 {
+            return;
+        }
+
+        // Flush any previous photo/edit's debounced thumbnail before replacing.
+        let switching_target = self
+            .pending_develop_thumb
+            .as_ref()
+            .is_some_and(|p| p.path != path || p.edit_id != edit_id);
+        if switching_target {
+            self.flush_pending_develop_thumb();
+        }
+
+        self.library
+            .set_active_edit_key(&path, Some((edit_id, hash)));
+        self.library
+            .apply_rendered_edit_thumb(ctx, &path, edit_id, hash, &thumb);
+
+        self.pending_develop_thumb = Some(PendingDevelopThumb {
+            path,
+            edit_id,
+            adjustments_hash: hash,
+            thumb,
+            due: Instant::now() + DEVELOP_THUMB_PERSIST_DEBOUNCE,
+        });
+    }
+
+    fn flush_pending_develop_thumb(&mut self) {
+        if let Some(pending) = self.pending_develop_thumb.take() {
+            if let Some(index) = self.index_worker.as_ref() {
+                index.store_edit_thumbnail(
+                    pending.path,
+                    pending.edit_id,
+                    pending.adjustments_hash,
+                    pending.thumb,
+                );
+            }
+        }
+    }
+
+    /// Returns a normalized clone of `active_sidecar` if it matches `path` and
+    /// is loaded, so `EditThumbWorker` never reads stale disk edits while
+    /// `SidecarWorker`'s 300 ms debounce is pending.
+    fn ready_saved_sidecar_for(&self, path: &Path) -> Option<ImageSidecar> {
+        let active = self.active_sidecar.as_ref().filter(|a| a.path == path)?;
+        let ActiveSidecarState::Ready { sidecar, .. } = &active.state else {
+            return None;
+        };
+        let mut cloned = sidecar.clone();
+        if self.state.current().is_some_and(|c| c.path() == path) {
+            let cam_default = self.active_camera_default();
+            if let Some(edit) = cloned.active_edit_mut() {
+                edit.adjustments = edit.adjustments.for_sidecar_save(cam_default);
+            }
+        }
+        Some(cloned)
     }
 
     fn start_import(&mut self, request: ImportStartRequest, ctx: &egui::Context) {
@@ -2050,6 +2312,7 @@ impl LowLabApp {
             .or_else(|| self.sidebar.roots().first().cloned());
         let working_set_files = self.library.working_set_images();
         let edited_paths = self.library.working_set_edited_paths();
+        let photo_edits = self.library.snapshot_virtual_edits();
         let current_photo = self
             .file_info
             .as_ref()
@@ -2062,6 +2325,7 @@ impl LowLabApp {
             initial_folder,
             working_set_files,
             edited_paths,
+            photo_edits,
             current_photo,
             ExportInitialSettings {
                 dest_dir: self.preferences.export_dir.clone(),
@@ -2085,9 +2349,10 @@ impl LowLabApp {
         }
         let working_set_files = self.library.working_set_images();
         let edited_paths = self.library.working_set_edited_paths();
+        let photo_edits = self.library.snapshot_virtual_edits();
         let library_selection = self.library.selected_importable_paths();
         if let Some(ws) = self.export.as_mut() {
-            ws.sync_working_set(working_set_files, edited_paths, reset_selection);
+            ws.sync_working_set(working_set_files, edited_paths, photo_edits, reset_selection);
             ws.set_library_selection(library_selection);
         }
     }
@@ -2175,8 +2440,8 @@ impl LowLabApp {
             }
         }
 
-        let plan = plan_export(&request.files, &request.settings);
-        let total = plan.jobs.len();
+        let plan = plan_export_targets(&request.targets, &request.settings);
+        let total = plan.total_outputs();
         if total == 0 {
             let summary_dest = match request.settings.single_destination_folder().ok().flatten() {
                 Some(path) => Some(ExportFinishedDestination::Single(path)),
@@ -2204,20 +2469,28 @@ impl LowLabApp {
             return;
         }
 
-        let mut in_memory_adjustments = HashMap::new();
-        let mut in_memory_gps = self.library.snapshot_gps_overrides_for(&request.files);
+        let target_paths: Vec<PathBuf> = request
+            .targets
+            .iter()
+            .map(|target| target.source.clone())
+            .collect();
+        let mut in_memory_sidecars = HashMap::new();
+        let mut in_memory_gps = self.library.snapshot_gps_overrides_for(&target_paths);
+        let cam_default = self.active_camera_default();
         if let Some(active) = self.active_sidecar.as_ref() {
             if let ActiveSidecarState::Ready { sidecar, .. } = &active.state {
-                if let Some(edit) = sidecar.active_edit() {
-                    in_memory_adjustments.insert(active.path.clone(), edit.adjustments.clone());
+                let mut snapshot = sidecar.clone();
+                if let Some(edit) = snapshot.active_edit_mut() {
+                    edit.adjustments = edit.adjustments.for_sidecar_save(cam_default);
                 }
-                in_memory_gps.insert(active.path.clone(), sidecar.metadata.gps_override.clone());
+                in_memory_gps.insert(active.path.clone(), snapshot.metadata.gps_override.clone());
+                in_memory_sidecars.insert(active.path.clone(), snapshot);
             }
         }
         let context = ExportContext {
             lens_db: self.state.lens_db().cloned(),
             lensfun_extra_dir: self.preferences.lensfun_dir.clone(),
-            in_memory_adjustments,
+            in_memory_sidecars,
             in_memory_gps,
             camera_defaults: self.camera_defaults.clone(),
         };
@@ -2393,6 +2666,7 @@ impl LowLabApp {
 
     fn leave_develop_cleanup(&mut self) {
         if self.workspace == Workspace::Stage(Stage::Develop) {
+            self.flush_pending_develop_thumb();
             self.exit_technical_tools(true);
             self.wb_ui.wb_pipette_active = false;
             self.exit_masks_overlay();
@@ -2779,6 +3053,49 @@ impl LowLabApp {
                     self.apply_batch_reset_edits(paths);
                 }
             }
+            LibraryAction::SelectVirtualEdit { path, edit_id } => {
+                self.select_virtual_edit_for_path(&path, edit_id);
+            }
+            LibraryAction::OpenVirtualEditInDevelop { path, edit_id } => {
+                self.select_virtual_edit_for_path(&path, edit_id);
+                self.open_file(path);
+            }
+            LibraryAction::CreateVirtualEdit { paths, duplicate } => {
+                let raw_targets: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|p| loader::is_raw_path(p))
+                    .collect();
+                if raw_targets.is_empty() {
+                    self.footer_message =
+                        Some("Virtual Edits are only supported on RAW photos".to_string());
+                    return;
+                }
+                if raw_targets.len() == 1 {
+                    let path = &raw_targets[0];
+                    let is_active_ready = self.active_sidecar.as_ref().is_some_and(|active| {
+                        active.path == *path
+                            && matches!(active.state, ActiveSidecarState::Ready { .. })
+                    });
+                    if is_active_ready {
+                        let action = if duplicate {
+                            VirtualEditAction::DuplicateActive
+                        } else {
+                            VirtualEditAction::CreateBlank
+                        };
+                        self.handle_virtual_edit_action(action, ctx);
+                    } else {
+                        self.apply_batch_create_virtual_edit(raw_targets, duplicate, None);
+                    }
+                } else {
+                    self.library_dialog = LibraryDialogState::BatchVirtualEdit {
+                        targets: raw_targets,
+                        duplicate,
+                        name_input: String::new(),
+                        error: None,
+                        focus_input: true,
+                    };
+                }
+            }
             LibraryAction::OpenStackDialog { mode, paths } => {
                 self.open_stack_dialog(mode, paths, ctx);
             }
@@ -2938,6 +3255,9 @@ impl LowLabApp {
                 LibraryAction::OpenBatchPresetPicker(paths)
             }
             MultiSelectionAction::RequestResetEdits => LibraryAction::RequestResetEdits(paths),
+            MultiSelectionAction::BatchVirtualEdit { duplicate } => {
+                LibraryAction::CreateVirtualEdit { paths, duplicate }
+            }
             MultiSelectionAction::OpenStackDialog(mode) => {
                 LibraryAction::OpenStackDialog { mode, paths }
             }
@@ -2997,6 +3317,11 @@ impl LowLabApp {
                     ctx.request_repaint_after(Duration::from_millis(40));
                 }
             }
+            LibraryDialogAction::BatchVirtualEdit {
+                targets,
+                duplicate,
+                preferred_name,
+            } => self.apply_batch_create_virtual_edit(targets, duplicate, preferred_name),
         }
     }
 
@@ -3183,7 +3508,6 @@ impl LowLabApp {
                 skipped += 1;
                 continue;
             }
-            self.library.apply_sidecar_edited(&path, false);
             if let Some(active) = self
                 .active_sidecar
                 .as_mut()
@@ -3191,7 +3515,26 @@ impl LowLabApp {
             {
                 if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
                     sidecar.reset_active_edits();
+                    self.library.apply_sidecar_edits(
+                        &path,
+                        sidecar.edit_summaries(),
+                        sidecar.has_edits(),
+                    );
+                } else {
+                    self.library.apply_sidecar_edited(&path, false);
                 }
+            } else if let Some(edits) = self.library.virtual_edits(&path).map(|e| e.to_vec()) {
+                let mut updated = edits;
+                for edit in &mut updated {
+                    if edit.is_active {
+                        edit.is_edited = false;
+                    }
+                }
+                let still_edited = updated.iter().any(|e| e.is_edited);
+                self.library
+                    .apply_sidecar_edits(&path, updated, still_edited);
+            } else {
+                self.library.apply_sidecar_edited(&path, false);
             }
             if let Some(worker) = self.sidecar_worker.as_ref() {
                 worker.reset_edits(path);
@@ -3257,6 +3600,7 @@ impl LowLabApp {
             return;
         }
         let entering_develop = self.workspace != Workspace::Stage(Stage::Develop);
+        self.flush_pending_develop_thumb();
         self.leave_stage_cleanup(Workspace::Stage(Stage::Develop));
         self.workspace = Workspace::Stage(Stage::Develop);
         self.develop_empty_working_set = false;
@@ -3272,6 +3616,7 @@ impl LowLabApp {
         self.auto_wb_and_tone_in_flight = false;
         self.footer_undo = None;
         self.masks_ui.reset_selection();
+        self.virtual_edit_ui.reset_for_new_photo();
         self.exit_masks_overlay();
         self.cancel_presets_dialog_if_open();
         self.file_info = FileInfo::from_path(&path);
@@ -3303,6 +3648,7 @@ impl LowLabApp {
 
     fn load_sidecar(&mut self, path: &Path) {
         self.sidecar_generation = self.sidecar_generation.wrapping_add(1);
+        self.virtual_edit_ui.reset_for_new_photo();
         if !loader::is_importable_image(path) {
             self.active_sidecar = None;
             return;
@@ -3348,8 +3694,11 @@ impl LowLabApp {
                             }
                             self.library
                                 .apply_sidecar_rating(&image, sidecar.metadata.rating_override);
-                            self.library
-                                .apply_sidecar_edited(&image, sidecar.has_edits());
+                            self.library.apply_sidecar_edits(
+                                &image,
+                                sidecar.edit_summaries(),
+                                sidecar.has_edits(),
+                            );
                             self.library.apply_sidecar_group(
                                 &image,
                                 sidecar.metadata.group_id,
@@ -3398,10 +3747,37 @@ impl LowLabApp {
                     result,
                 } => {
                     if result.is_ok() {
-                        if let (Some(worker), Some(summary)) =
-                            (self.index_worker.as_ref(), summary)
-                        {
-                            worker.sidecar_saved(image.clone(), summary);
+                        if let Some(summary) = summary {
+                            let desired_key = match (
+                                summary.active_edit_id,
+                                summary.active_edit_is_edited,
+                                summary.active_edit_hash,
+                            ) {
+                                (Some(edit_id), true, hash) if hash != 0 => Some((edit_id, hash)),
+                                _ => None,
+                            };
+                            if desired_key.is_none()
+                                && self
+                                    .pending_develop_thumb
+                                    .as_ref()
+                                    .is_some_and(|p| p.path == image)
+                            {
+                                self.pending_develop_thumb = None;
+                            }
+                            self.library.apply_sidecar_edits(
+                                &image,
+                                summary.edits.clone(),
+                                summary.has_edits,
+                            );
+                            let thumb_needs_refresh =
+                                self.library.set_active_edit_key(&image, desired_key);
+                            if let Some(worker) = self.index_worker.as_ref() {
+                                worker.sidecar_saved(image.clone(), summary);
+                            }
+                            if thumb_needs_refresh {
+                                self.library
+                                    .request_thumb_refresh_for_paths(vec![image.clone()]);
+                            }
                         }
                     }
                     let mut handled_active = false;
@@ -3642,7 +4018,7 @@ impl LowLabApp {
             .filter(|a| a.path == current_path)
         {
             if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
-                if !sidecar.has_edits() {
+                if !sidecar.has_active_edits() {
                     if let Some(edit) = sidecar.active_edit_mut() {
                         if !edit.adjustments.normalization.color_profile_explicit
                             && (edit.adjustments.normalization.color_profile != def_profile
@@ -3677,9 +4053,352 @@ impl LowLabApp {
             edit.adjustments = edit.adjustments.for_sidecar_save(cam_default);
         }
         let has_edits = sidecar.has_edits();
-        self.library.apply_sidecar_edited(&path, has_edits);
+        let summaries = sidecar.edit_summaries();
+        self.library.apply_sidecar_edits(&path, summaries, has_edits);
+        if self.workspace != Workspace::Stage(Stage::Develop) {
+            let index_summary = SidecarIndexSummary::from_sidecar(&sidecar);
+            let desired_key = match (
+                index_summary.active_edit_id,
+                index_summary.active_edit_is_edited,
+                index_summary.active_edit_hash,
+            ) {
+                (Some(edit_id), true, hash) if hash != 0 => Some((edit_id, hash)),
+                _ => None,
+            };
+            let thumb_needs_refresh = self.library.set_active_edit_key(&path, desired_key);
+            if let Some(worker) = self.index_worker.as_ref() {
+                worker.sidecar_saved(path.clone(), index_summary);
+            }
+            if thumb_needs_refresh {
+                self.library
+                    .request_thumb_refresh_for_paths(vec![path.clone()]);
+            }
+        }
         if let Some(worker) = self.sidecar_worker.as_ref() {
             worker.save(path, sidecar);
+        }
+    }
+
+    fn show_develop_virtual_edit_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+    ) -> Option<VirtualEditAction> {
+        let Some(active) = self
+            .active_sidecar
+            .as_ref()
+            .filter(|active| active.path == path)
+        else {
+            return virtual_edits::show_develop_bar(
+                ui,
+                None,
+                true,
+                None,
+                &mut self.virtual_edit_ui,
+            );
+        };
+        match &active.state {
+            ActiveSidecarState::Loading => virtual_edits::show_develop_bar(
+                ui,
+                None,
+                true,
+                None,
+                &mut self.virtual_edit_ui,
+            ),
+            ActiveSidecarState::Failed(error) => virtual_edits::show_develop_bar(
+                ui,
+                None,
+                false,
+                Some(error.as_str()),
+                &mut self.virtual_edit_ui,
+            ),
+            ActiveSidecarState::Ready { sidecar, .. } => virtual_edits::show_develop_bar(
+                ui,
+                Some(sidecar),
+                false,
+                None,
+                &mut self.virtual_edit_ui,
+            ),
+        }
+    }
+
+    fn show_library_virtual_edits(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &Path,
+    ) -> Option<VirtualEditAction> {
+        let Some(active) = self
+            .active_sidecar
+            .as_ref()
+            .filter(|active| active.path == path)
+        else {
+            return virtual_edits::show_library_inspector_section(
+                ui,
+                None,
+                true,
+                None,
+                &mut self.virtual_edit_ui,
+            );
+        };
+        match &active.state {
+            ActiveSidecarState::Loading => virtual_edits::show_library_inspector_section(
+                ui,
+                None,
+                true,
+                None,
+                &mut self.virtual_edit_ui,
+            ),
+            ActiveSidecarState::Failed(error) => virtual_edits::show_library_inspector_section(
+                ui,
+                None,
+                false,
+                Some(error.as_str()),
+                &mut self.virtual_edit_ui,
+            ),
+            ActiveSidecarState::Ready { sidecar, .. } => {
+                virtual_edits::show_library_inspector_section(
+                    ui,
+                    Some(sidecar),
+                    false,
+                    None,
+                    &mut self.virtual_edit_ui,
+                )
+            }
+        }
+    }
+
+    /// Resets ephemeral Develop viewport tool state when switching Virtual
+    /// Edits while keeping the current Develop Step and viewport zoom/pan.
+    fn reset_ephemeral_tools_for_edit_switch(&mut self) {
+        self.exit_technical_tools(false);
+        self.wb_ui.reset_for_new_photo();
+        self.wb_sample_in_flight = false;
+        self.auto_wb_in_flight = false;
+        self.auto_tone_in_flight = false;
+        self.auto_wb_and_tone_in_flight = false;
+        self.footer_undo = None;
+        self.masks_ui.reset_selection();
+        self.exit_masks_overlay();
+        self.cancel_presets_dialog_if_open();
+    }
+
+    fn handle_virtual_edit_action(&mut self, action: VirtualEditAction, ctx: &egui::Context) {
+        self.flush_pending_develop_thumb();
+        let in_develop = self.workspace == Workspace::Stage(Stage::Develop);
+        let cam_default = if in_develop {
+            self.active_camera_default()
+        } else {
+            None
+        };
+
+        let mut switched_edit = false;
+        let mut open_after: Option<PathBuf> = None;
+        let mut begin_rename_new: Option<(Uuid, String)> = None;
+        let mut status_msg: Option<String> = None;
+        let mut mutated = false;
+
+        if let Some(active) = self.active_sidecar.as_mut() {
+            let active_path = active.path.clone();
+            if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                match action {
+                    VirtualEditAction::CreateBlank => {
+                        if let Some(prev) = sidecar.active_edit_mut() {
+                            prev.adjustments = prev.adjustments.for_sidecar_save(cam_default);
+                        }
+                        let name = sidecar.next_blank_edit_name();
+                        match sidecar.create_edit(name.clone()) {
+                            Ok(new_id) => {
+                                begin_rename_new = Some((new_id, name));
+                                switched_edit = true;
+                                mutated = true;
+                            }
+                            Err(err) => {
+                                status_msg = Some(format!("Could not create edit: {err}"));
+                            }
+                        }
+                    }
+                    VirtualEditAction::DuplicateActive => match sidecar.duplicate_active() {
+                        Ok(new_id) => {
+                            let name = sidecar.active_edit_name().to_string();
+                            begin_rename_new = Some((new_id, name));
+                            switched_edit = true;
+                            mutated = true;
+                        }
+                        Err(err) => {
+                            status_msg = Some(format!("Could not duplicate edit: {err}"));
+                        }
+                    },
+                    VirtualEditAction::Select(id) => {
+                        if sidecar.active_edit_id != id {
+                            if let Some(prev) = sidecar.active_edit_mut() {
+                                prev.adjustments = prev.adjustments.for_sidecar_save(cam_default);
+                            }
+                            match sidecar.select_edit(id) {
+                                Ok(()) => {
+                                    switched_edit = true;
+                                    mutated = true;
+                                }
+                                Err(err) => {
+                                    status_msg = Some(format!("Could not switch edit: {err}"));
+                                }
+                            }
+                        }
+                    }
+                    VirtualEditAction::Cycle(delta) => {
+                        if let Some(prev) = sidecar.active_edit_mut() {
+                            prev.adjustments = prev.adjustments.for_sidecar_save(cam_default);
+                        }
+                        if sidecar.cycle_edit(delta).is_some() {
+                            switched_edit = true;
+                            mutated = true;
+                        }
+                    }
+                    VirtualEditAction::Rename { id, name } => match sidecar.rename_edit(id, name) {
+                        Ok(()) => {
+                            mutated = true;
+                        }
+                        Err(err) => {
+                            status_msg = Some(format!("Could not rename edit: {err}"));
+                        }
+                    },
+                    VirtualEditAction::Delete(id) => {
+                        let deleting_active = sidecar.active_edit_id == id;
+                        match sidecar.delete_edit(id) {
+                            Ok(()) => {
+                                if deleting_active {
+                                    switched_edit = true;
+                                }
+                                mutated = true;
+                            }
+                            Err(err) => {
+                                status_msg = Some(format!("Could not delete edit: {err}"));
+                            }
+                        }
+                    }
+                    VirtualEditAction::OpenInDevelop(id) => {
+                        if sidecar.active_edit_id != id {
+                            if let Some(prev) = sidecar.active_edit_mut() {
+                                prev.adjustments = prev.adjustments.for_sidecar_save(cam_default);
+                            }
+                            if sidecar.select_edit(id).is_ok() {
+                                mutated = true;
+                            }
+                        }
+                        open_after = Some(active_path);
+                    }
+                }
+            }
+        }
+
+        if let Some(msg) = status_msg {
+            self.footer_message = Some(msg);
+        }
+        if let Some((id, name)) = begin_rename_new {
+            self.virtual_edit_ui.begin_rename(id, name);
+        }
+        if mutated {
+            self.save_active_sidecar();
+        }
+        if switched_edit && in_develop {
+            self.reset_ephemeral_tools_for_edit_switch();
+            self.apply_camera_default_to_active_sidecar();
+            self.dispatch_active_render(RenderMode::Final);
+            ctx.request_repaint();
+        }
+        if let Some(path) = open_after {
+            self.open_file(path);
+        }
+    }
+
+    fn select_virtual_edit_for_path(&mut self, path: &Path, edit_id: Uuid) {
+        if !loader::is_raw_path(path) {
+            return;
+        }
+        if let Some(edits) = self.library.virtual_edits(path).map(|e| e.to_vec()) {
+            let mut updated = edits;
+            for edit in &mut updated {
+                edit.is_active = edit.id == edit_id;
+            }
+            let has_edits = updated.iter().any(|e| e.is_edited);
+            self.library.apply_sidecar_edits(path, updated, has_edits);
+        }
+        if let Some(active) = self
+            .active_sidecar
+            .as_mut()
+            .filter(|active| active.path == path)
+        {
+            if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                if sidecar.select_edit(edit_id).is_ok() {
+                    self.save_active_sidecar();
+                    return;
+                }
+            }
+        }
+        if let Some(worker) = self.sidecar_worker.as_ref() {
+            worker.select_edit(path.to_path_buf(), edit_id);
+        }
+    }
+
+    fn apply_batch_create_virtual_edit(
+        &mut self,
+        paths: Vec<PathBuf>,
+        duplicate: bool,
+        preferred_name: Option<String>,
+    ) {
+        let mut applied = 0usize;
+        let trimmed_name = preferred_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        for path in paths {
+            if !loader::is_raw_path(&path) {
+                continue;
+            }
+            let mut handled_in_memory = false;
+            if let Some(active) = self
+                .active_sidecar
+                .as_mut()
+                .filter(|active| active.path == path)
+            {
+                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                    let res = match (duplicate, trimmed_name.as_deref()) {
+                        (false, Some(pref)) => sidecar
+                            .unique_edit_name(pref)
+                            .and_then(|name| sidecar.create_edit(name)),
+                        (false, None) => {
+                            let name = sidecar.next_blank_edit_name();
+                            sidecar.create_edit(name)
+                        }
+                        (true, Some(pref)) => sidecar
+                            .unique_edit_name(pref)
+                            .and_then(|name| sidecar.duplicate_active_with_name(name)),
+                        (true, None) => sidecar.duplicate_active(),
+                    };
+                    if res.is_ok() {
+                        handled_in_memory = true;
+                    }
+                }
+            }
+            if handled_in_memory {
+                self.save_active_sidecar();
+            } else if let Some(worker) = self.sidecar_worker.as_ref() {
+                if duplicate {
+                    worker.duplicate_active_edit(path, trimmed_name.clone());
+                } else {
+                    worker.create_edit(path, trimmed_name.clone());
+                }
+            }
+            applied += 1;
+        }
+        if applied > 0 {
+            let verb = if duplicate {
+                "Duplicated active Virtual Edit"
+            } else {
+                "Created new Virtual Edit"
+            };
+            let noun = if applied == 1 { "photo" } else { "photos" };
+            self.footer_message = Some(format!("{verb} on {applied} {noun}"));
         }
     }
 

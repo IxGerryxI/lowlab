@@ -37,6 +37,7 @@ pub enum MultiSelectionAction {
     PasteAdjustments { open_picker: bool },
     OpenBatchPresetPicker,
     RequestResetEdits,
+    BatchVirtualEdit { duplicate: bool },
     OpenStackDialog(StackMode),
     GroupSelected,
     UngroupSelected,
@@ -178,10 +179,26 @@ pub fn show(
         }
         if ui
             .add_enabled(has_raw, egui::Button::new("Reset Edits"))
-            .on_hover_text("Reset Develop edits on selected photos")
+            .on_hover_text("Reset active Virtual Edit on selected photos")
             .clicked()
         {
             action = Some(MultiSelectionAction::RequestResetEdits);
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(has_raw, egui::Button::new("New Virtual Edit…"))
+            .on_hover_text("Create a new blank Virtual Edit on selected RAW photos and set it active")
+            .clicked()
+        {
+            action = Some(MultiSelectionAction::BatchVirtualEdit { duplicate: false });
+        }
+        if ui
+            .add_enabled(has_raw, egui::Button::new("Duplicate Edit…"))
+            .on_hover_text("Duplicate the active Virtual Edit on selected RAW photos and set it active")
+            .clicked()
+        {
+            action = Some(MultiSelectionAction::BatchVirtualEdit { duplicate: true });
         }
     });
 

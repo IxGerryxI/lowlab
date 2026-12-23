@@ -17,10 +17,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use uuid::Uuid;
+
 use crate::core::library_index::{
-    self, current_unix_secs, extract_for_index, stat_file, stat_sidecar_for_image, EncodedThumb,
-    IndexQueryResult, IndexReadinessCounts, IndexStats, IndexedImageRow, IndexedImageWrite,
-    LibraryIndex, SidecarIndexSummary,
+    self, current_unix_secs, extract_for_index, stat_file, stat_sidecar_for_image,
+    ActiveThumbLookup, EncodedThumb, IndexQueryResult, IndexReadinessCounts, IndexStats,
+    IndexedImageRow, IndexedImageWrite, LibraryIndex, SidecarIndexSummary,
 };
 use crate::core::library_query::{IndexScope, LibraryFilter};
 use crate::core::loader;
@@ -93,6 +95,12 @@ pub enum IndexCommand {
         generation: u64,
         paths: Vec<PathBuf>,
     },
+    StoreEditThumbnail {
+        path: PathBuf,
+        edit_id: Uuid,
+        adjustments_hash: i64,
+        thumb: ThumbImage,
+    },
     RescanFolder(PathBuf),
     SetPaused(bool),
     SetBusyThrottle(bool),
@@ -119,6 +127,13 @@ pub enum IndexUpdate {
         generation: u64,
         path: PathBuf,
         image: Option<ThumbImage>,
+        /// `Some((edit_id, hash))` when `image` is a cached rendered edit
+        /// thumbnail; `None` when `image` is the base embedded thumbnail.
+        rendered_key: Option<(Uuid, i64)>,
+        /// `Some((edit_id, hash))` when the photo is an online edited RAW
+        /// whose rendered thumbnail missed `edit_thumbnails` and should be
+        /// rendered lazily on `EditThumbWorker`.
+        needs_edit_render: Option<(Uuid, i64)>,
     },
     Progress(IndexProgress),
     IndexMutated {
@@ -257,6 +272,24 @@ impl IndexWorker {
 
     pub fn sidecar_saved(&self, path: PathBuf, summary: SidecarIndexSummary) {
         let _ = self.tx.send(IndexCommand::SidecarSaved { path, summary });
+    }
+
+    pub fn store_edit_thumbnail(
+        &self,
+        path: PathBuf,
+        edit_id: Uuid,
+        adjustments_hash: i64,
+        thumb: ThumbImage,
+    ) {
+        if adjustments_hash == 0 {
+            return;
+        }
+        let _ = self.tx.send(IndexCommand::StoreEditThumbnail {
+            path,
+            edit_id,
+            adjustments_hash,
+            thumb,
+        });
     }
 
     pub fn paths_trashed(&self, paths: Vec<PathBuf>) {
@@ -609,6 +642,23 @@ impl<W: Fn()> WorkerState<W> {
                     for path in paths {
                         self.thumb_queue.push_back(path);
                     }
+                }
+            }
+            IndexCommand::StoreEditThumbnail {
+                path,
+                edit_id,
+                adjustments_hash,
+                thumb,
+            } => {
+                let now = current_unix_secs();
+                if let Some(encoded) = library_index::encode_thumb_jpeg(&thumb) {
+                    let _ = self.index.store_edit_thumbnail(
+                        &path,
+                        edit_id,
+                        adjustments_hash,
+                        &encoded,
+                        now,
+                    );
                 }
             }
             IndexCommand::RescanFolder(folder) => {
@@ -1163,32 +1213,74 @@ impl<W: Fn()> WorkerState<W> {
 
     fn serve_thumbnail(&mut self, path: PathBuf) {
         let now = current_unix_secs();
-        if let Ok(Some(cached)) = self.index.load_thumbnail(&path, now) {
-            self.send(IndexUpdate::ThumbnailReady {
-                generation: self.thumb_gen,
-                path,
-                image: Some(cached),
-            });
-            return;
-        }
-        // Cache miss: extract on demand if the file is online, store back in
-        // `thumbnails`, and emit immediately.
-        let image = if path.is_file() && loader::is_importable_image(&path) {
-            let extracted = thumb_worker::extract_file_data(&path, false).image;
-            if let Some(ref thumb) = extracted {
-                if let Some(encoded) = library_index::encode_thumb_jpeg(thumb) {
-                    let _ = self.index.store_thumbnail(&path, &encoded, now);
-                }
+        match self.index.load_active_thumbnail(&path, now) {
+            Ok(ActiveThumbLookup::EditedHit {
+                edit_id,
+                adjustments_hash,
+                thumb,
+            }) => {
+                self.send(IndexUpdate::ThumbnailReady {
+                    generation: self.thumb_gen,
+                    path,
+                    image: Some(thumb),
+                    rendered_key: Some((edit_id, adjustments_hash)),
+                    needs_edit_render: None,
+                });
+                return;
             }
-            extracted
-        } else {
-            None
-        };
+            Ok(ActiveThumbLookup::EditedMiss {
+                edit_id,
+                adjustments_hash,
+                base_thumb,
+                is_offline,
+            }) => {
+                let image = match base_thumb {
+                    Some(thumb) => Some(thumb),
+                    None => self.extract_and_cache_base_thumb(&path, now),
+                };
+                self.send(IndexUpdate::ThumbnailReady {
+                    generation: self.thumb_gen,
+                    path,
+                    image,
+                    rendered_key: None,
+                    needs_edit_render: (!is_offline).then_some((edit_id, adjustments_hash)),
+                });
+                return;
+            }
+            Ok(ActiveThumbLookup::Base(Some(cached))) => {
+                self.send(IndexUpdate::ThumbnailReady {
+                    generation: self.thumb_gen,
+                    path,
+                    image: Some(cached),
+                    rendered_key: None,
+                    needs_edit_render: None,
+                });
+                return;
+            }
+            Ok(ActiveThumbLookup::Base(None)) | Err(_) => {}
+        }
+
+        let image = self.extract_and_cache_base_thumb(&path, now);
         self.send(IndexUpdate::ThumbnailReady {
             generation: self.thumb_gen,
             path,
             image,
+            rendered_key: None,
+            needs_edit_render: None,
         });
+    }
+
+    fn extract_and_cache_base_thumb(&mut self, path: &Path, now: i64) -> Option<ThumbImage> {
+        if !path.is_file() || !loader::is_importable_image(path) {
+            return None;
+        }
+        let extracted = thumb_worker::extract_file_data(path, false).image;
+        if let Some(ref thumb) = extracted {
+            if let Some(encoded) = library_index::encode_thumb_jpeg(thumb) {
+                let _ = self.index.store_thumbnail(path, &encoded, now);
+            }
+        }
+        extracted
     }
 }
 

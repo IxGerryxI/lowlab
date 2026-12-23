@@ -1971,6 +1971,26 @@ impl AdjustmentState {
             && self.preset.is_none()
     }
 
+    /// Deterministic 64-bit content fingerprint (FNV-1a over canonical TOML)
+    /// used to validate cached rendered edit thumbnails in `index.sqlite3`.
+    /// Returns `0` when neutral and a non-zero `i64` for any non-neutral state.
+    pub fn fingerprint_hash(&self) -> i64 {
+        if self.is_neutral() {
+            return 0;
+        }
+        let serialized = toml::to_string(self).unwrap_or_default();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in serialized.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if hash == 0 {
+            1
+        } else {
+            hash as i64
+        }
+    }
+
     /// True when the image renders in Monochrome mode, either via Step 2's
     /// `Color | Monochrome` toggle or via a monochrome creative preset / Step 3 flag.
     pub fn effective_monochrome(&self) -> bool {
@@ -2120,6 +2140,16 @@ pub struct VirtualEdit {
     pub adjustments: AdjustmentState,
 }
 
+/// Compact, egui-free summary of one Virtual Edit carried across `ThumbWorker`,
+/// `LibraryIndex`, `LibraryState`, and `ExportWorkspace`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualEditSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub is_active: bool,
+    pub is_edited: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CullFlag {
@@ -2236,9 +2266,6 @@ pub struct ImageSidecar {
     pub edits: Vec<VirtualEdit>,
 }
 
-// The virtual-copy edit controls were removed from the UI, but the edit
-// model below is retained (and covered by tests) for the upcoming edit UI.
-#[allow(dead_code)]
 impl ImageSidecar {
     pub fn new() -> Self {
         let edit = VirtualEdit {
@@ -2265,12 +2292,116 @@ impl ImageSidecar {
         self.edits.iter_mut().find(|edit| edit.id == active_id)
     }
 
-    /// True when the active virtual edit contains any non-neutral develop
-    /// adjustments (technical, normalization, color grading, masks, effects,
-    /// or an applied preset). Ratings and cull flags alone do not count.
+    pub fn active_edit_name(&self) -> &str {
+        self.active_edit()
+            .map(|edit| edit.name.as_str())
+            .unwrap_or("Default")
+    }
+
+    /// True when **any** Virtual Edit on this photo contains non-neutral
+    /// develop adjustments (technical, normalization, color grading, masks,
+    /// effects, or an applied preset). Ratings and cull flags alone do not
+    /// count.
     pub fn has_edits(&self) -> bool {
+        self.edits
+            .iter()
+            .any(|edit| !edit.adjustments.is_neutral())
+    }
+
+    /// True when the **active** Virtual Edit contains non-neutral develop
+    /// adjustments.
+    pub fn has_active_edits(&self) -> bool {
         self.active_edit()
             .is_some_and(|edit| !edit.adjustments.is_neutral())
+    }
+
+    /// Returns `(active_edit_id, active_edit_is_edited, active_edit_hash)` for
+    /// rendered edit-thumbnail cache lookup in `index.sqlite3`.
+    pub fn active_edit_fingerprint(&self) -> (Uuid, bool, i64) {
+        match self.active_edit() {
+            Some(edit) => {
+                let edited = !edit.adjustments.is_neutral();
+                let hash = if edited {
+                    edit.adjustments.fingerprint_hash()
+                } else {
+                    0
+                };
+                (edit.id, edited, hash)
+            }
+            None => (self.active_edit_id, false, 0),
+        }
+    }
+
+    /// Builds lightweight per-edit summaries in sidecar order for Library
+    /// badges, popovers, SQLite index caching, and Export selection.
+    pub fn edit_summaries(&self) -> Vec<VirtualEditSummary> {
+        self.edits
+            .iter()
+            .map(|edit| VirtualEditSummary {
+                id: edit.id,
+                name: edit.name.clone(),
+                is_active: edit.id == self.active_edit_id,
+                is_edited: !edit.adjustments.is_neutral(),
+            })
+            .collect()
+    }
+
+    /// Returns `true` when any Virtual Edit (optionally excluding `excluding`)
+    /// already uses `candidate` (trimmed, case-insensitive).
+    pub fn has_edit_name(&self, candidate: &str, excluding: Option<Uuid>) -> bool {
+        let trimmed = candidate.trim();
+        self.edits.iter().any(|edit| {
+            excluding != Some(edit.id) && edit.name.trim().eq_ignore_ascii_case(trimmed)
+        })
+    }
+
+    /// Picks the next unique `"Edit N"` name (starting at `"Edit 2"`).
+    pub fn next_blank_edit_name(&self) -> String {
+        let mut n = self.edits.len().saturating_add(1).max(2);
+        loop {
+            let candidate = format!("Edit {n}");
+            if !self.has_edit_name(&candidate, None) {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
+    /// Picks a unique duplicate name (`"<base> copy"`, `"<base> copy 2"`, …)
+    /// without stacking `"copy copy"`.
+    pub fn next_duplicate_edit_name(&self, source_name: &str) -> String {
+        let base = strip_copy_suffix(source_name);
+        let first = truncate_with_suffix(base, " copy", 128);
+        if !self.has_edit_name(&first, None) {
+            return first;
+        }
+        let mut n = 2usize;
+        loop {
+            let suffix = format!(" copy {n}");
+            let candidate = truncate_with_suffix(base, &suffix, 128);
+            if !self.has_edit_name(&candidate, None) {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
+    /// Validates `preferred` and returns it unchanged if unique, or appends
+    /// `" 2"`, `" 3"`, … (case-insensitive uniqueness) for batch creation.
+    pub fn unique_edit_name(&self, preferred: &str) -> Result<String, SidecarError> {
+        let base = valid_name(preferred.to_string())?;
+        if !self.has_edit_name(&base, None) {
+            return Ok(base);
+        }
+        let mut n = 2usize;
+        loop {
+            let suffix = format!(" {n}");
+            let candidate = truncate_with_suffix(&base, &suffix, 128);
+            if !self.has_edit_name(&candidate, None) {
+                return Ok(candidate);
+            }
+            n = n.saturating_add(1);
+        }
     }
 
     pub fn select_edit(&mut self, id: Uuid) -> Result<(), SidecarError> {
@@ -2281,8 +2412,32 @@ impl ImageSidecar {
         Ok(())
     }
 
+    /// Wraps to the previous (`delta < 0`) or next (`delta > 0`) Virtual Edit.
+    /// Returns the newly active `Uuid`, or `None` when fewer than 2 edits exist.
+    pub fn cycle_edit(&mut self, delta: isize) -> Option<Uuid> {
+        let len = self.edits.len();
+        if len <= 1 || delta == 0 {
+            return None;
+        }
+        let current = self
+            .edits
+            .iter()
+            .position(|edit| edit.id == self.active_edit_id)
+            .unwrap_or(0);
+        let len_isize = isize::try_from(len).ok()?;
+        let next = (current as isize + delta).rem_euclid(len_isize) as usize;
+        let next_id = self.edits[next].id;
+        self.active_edit_id = next_id;
+        Some(next_id)
+    }
+
     pub fn create_edit(&mut self, name: impl Into<String>) -> Result<Uuid, SidecarError> {
         let name = valid_name(name.into())?;
+        if self.has_edit_name(&name, None) {
+            return Err(SidecarError::Invalid(
+                "an edit with this name already exists".to_string(),
+            ));
+        }
         let edit = VirtualEdit {
             id: Uuid::new_v4(),
             name,
@@ -2295,12 +2450,34 @@ impl ImageSidecar {
     }
 
     pub fn duplicate_active(&mut self) -> Result<Uuid, SidecarError> {
+        let source_name = self
+            .active_edit()
+            .map(|edit| edit.name.clone())
+            .ok_or_else(|| SidecarError::Invalid("active edit is missing".to_string()))?;
+        let name = self.next_duplicate_edit_name(&source_name);
+        self.duplicate_active_with_name(name)
+    }
+
+    pub fn duplicate_active_with_name(
+        &mut self,
+        name: impl Into<String>,
+    ) -> Result<Uuid, SidecarError> {
+        let name = valid_name(name.into())?;
+        if self.has_edit_name(&name, None) {
+            return Err(SidecarError::Invalid(
+                "an edit with this name already exists".to_string(),
+            ));
+        }
         let mut duplicate = self
             .active_edit()
             .cloned()
             .ok_or_else(|| SidecarError::Invalid("active edit is missing".to_string()))?;
         duplicate.id = Uuid::new_v4();
-        duplicate.name = valid_name(format!("{} copy", duplicate.name))?;
+        duplicate.name = name;
+        if !duplicate.adjustments.masks.is_neutral() {
+            duplicate.adjustments.masks =
+                clone_masks_with_fresh_ids(&duplicate.adjustments.masks);
+        }
         let id = duplicate.id;
         self.edits.push(duplicate);
         self.active_edit_id = id;
@@ -2309,12 +2486,17 @@ impl ImageSidecar {
 
     pub fn rename_edit(&mut self, id: Uuid, name: impl Into<String>) -> Result<(), SidecarError> {
         let name = valid_name(name.into())?;
-        let edit = self
-            .edits
-            .iter_mut()
-            .find(|edit| edit.id == id)
-            .ok_or_else(|| SidecarError::Invalid("edit ID does not exist".to_string()))?;
-        edit.name = name;
+        if !self.edits.iter().any(|edit| edit.id == id) {
+            return Err(SidecarError::Invalid("edit ID does not exist".to_string()));
+        }
+        if self.has_edit_name(&name, Some(id)) {
+            return Err(SidecarError::Invalid(
+                "an edit with this name already exists".to_string(),
+            ));
+        }
+        if let Some(edit) = self.edits.iter_mut().find(|edit| edit.id == id) {
+            edit.name = name;
+        }
         Ok(())
     }
 
@@ -2539,6 +2721,32 @@ fn valid_name(name: String) -> Result<String, SidecarError> {
         ));
     }
     Ok(name)
+}
+
+fn strip_copy_suffix(name: &str) -> &str {
+    let trimmed = name.trim();
+    if let Some(prefix) = trimmed.strip_suffix(" copy") {
+        let p = prefix.trim_end();
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    if let Some((prefix, tail)) = trimmed.rsplit_once(" copy ") {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            let p = prefix.trim_end();
+            if !p.is_empty() {
+                return p;
+            }
+        }
+    }
+    trimmed
+}
+
+fn truncate_with_suffix(base: &str, suffix: &str, max_chars: usize) -> String {
+    let suffix_len = suffix.chars().count();
+    let max_base = max_chars.saturating_sub(suffix_len);
+    let truncated_base: String = base.chars().take(max_base).collect();
+    format!("{}{suffix}", truncated_base.trim_end())
 }
 
 #[cfg(test)]
@@ -3612,5 +3820,118 @@ mod tests {
         assert_eq!(target.normalization.exposure_ev, 0.0);
 
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn multi_edit_has_edits_checks_any_edit_while_has_active_edits_checks_active_only() {
+        let mut sidecar = ImageSidecar::new();
+        let default_id = sidecar.active_edit_id;
+        assert!(!sidecar.has_edits());
+        assert!(!sidecar.has_active_edits());
+
+        sidecar.active_edit_mut().unwrap().adjustments.normalization.exposure_ev = 0.75;
+        assert!(sidecar.has_edits());
+        assert!(sidecar.has_active_edits());
+
+        // Switching to a fresh blank edit keeps photo-level `has_edits()` true
+        // while `has_active_edits()` reflects the blank active edit.
+        let blank_id = sidecar.create_edit("B&W").unwrap();
+        assert_eq!(sidecar.active_edit_id, blank_id);
+        assert!(sidecar.has_edits());
+        assert!(!sidecar.has_active_edits());
+
+        let summaries = sidecar.edit_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].id, default_id);
+        assert!(!summaries[0].is_active);
+        assert!(summaries[0].is_edited);
+        assert_eq!(summaries[1].id, blank_id);
+        assert!(summaries[1].is_active);
+        assert!(!summaries[1].is_edited);
+    }
+
+    #[test]
+    fn virtual_edit_naming_enforces_case_insensitive_uniqueness_and_smart_copies() {
+        let mut sidecar = ImageSidecar::new();
+        let default_id = sidecar.active_edit_id;
+
+        // Case-insensitive collision rejected on create & rename.
+        assert!(sidecar.create_edit("default").is_err());
+        let second = sidecar.create_edit(sidecar.next_blank_edit_name()).unwrap();
+        assert_eq!(sidecar.active_edit().unwrap().name, "Edit 2");
+        assert!(sidecar.rename_edit(second, "DEFAULT").is_err());
+        // Renaming an edit to a different casing of its own name is allowed.
+        sidecar.rename_edit(second, "edit 2").unwrap();
+        assert_eq!(sidecar.active_edit().unwrap().name, "edit 2");
+
+        // Smart duplicate naming avoids "copy copy".
+        sidecar.select_edit(default_id).unwrap();
+        let c1 = sidecar.duplicate_active().unwrap();
+        assert_eq!(sidecar.active_edit().unwrap().name, "Default copy");
+        let c2 = sidecar.duplicate_active().unwrap();
+        assert_eq!(sidecar.active_edit().unwrap().name, "Default copy 2");
+        assert_ne!(c1, c2);
+
+        // unique_edit_name suffixes collisions cleanly for batch creation.
+        assert_eq!(sidecar.unique_edit_name("B&W").unwrap(), "B&W");
+        sidecar.create_edit("B&W").unwrap();
+        assert_eq!(sidecar.unique_edit_name("b&w").unwrap(), "b&w 2");
+    }
+
+    #[test]
+    fn duplicate_active_refreshes_mask_uuids_and_cycle_edit_wraps() {
+        let mut sidecar = ImageSidecar::new();
+        let first_id = sidecar.active_edit_id;
+        assert_eq!(sidecar.cycle_edit(1), None);
+
+        let mask = LocalMask::new(
+            "Sky",
+            MaskShape::LinearGradient(LinearGradientMask::default()),
+        );
+        let orig_mask_id = mask.id;
+        let orig_comp_id = mask.components[0].id;
+        sidecar.active_edit_mut().unwrap().adjustments.masks.items.push(mask);
+
+        let dup_id = sidecar.duplicate_active().unwrap();
+        let dup_mask = &sidecar.active_edit().unwrap().adjustments.masks.items[0];
+        assert_ne!(dup_mask.id, orig_mask_id);
+        assert_ne!(dup_mask.components[0].id, orig_comp_id);
+
+        let third_id = sidecar.create_edit("Warm").unwrap();
+        assert_eq!(sidecar.active_edit_id, third_id);
+        assert_eq!(sidecar.cycle_edit(1), Some(first_id));
+        assert_eq!(sidecar.cycle_edit(-1), Some(third_id));
+        assert_eq!(sidecar.cycle_edit(-1), Some(dup_id));
+    }
+
+    #[test]
+    fn adjustment_fingerprint_hash_is_deterministic_zero_when_neutral_and_sensitive() {
+        let neutral = AdjustmentState::default();
+        assert_eq!(neutral.fingerprint_hash(), 0);
+
+        let mut a = AdjustmentState::default();
+        a.normalization.exposure_ev = 0.5;
+        let h1 = a.fingerprint_hash();
+        let h2 = a.fingerprint_hash();
+        assert_ne!(h1, 0);
+        assert_eq!(h1, h2);
+
+        let mut b = a.clone();
+        b.normalization.monochrome = true;
+        assert_ne!(b.fingerprint_hash(), h1);
+
+        let mut c = a.clone();
+        c.technical.crop.left = 0.1;
+        assert_ne!(c.fingerprint_hash(), h1);
+
+        let mut sc = ImageSidecar::new();
+        let (id, edited, hash) = sc.active_edit_fingerprint();
+        assert_eq!(id, sc.active_edit_id);
+        assert!(!edited);
+        assert_eq!(hash, 0);
+        sc.active_edit_mut().unwrap().adjustments = a;
+        let (_, edited2, hash2) = sc.active_edit_fingerprint();
+        assert!(edited2);
+        assert_eq!(hash2, h1);
     }
 }

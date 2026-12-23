@@ -811,6 +811,35 @@ Step 2 (`Exposure & WB`) needed an off-UI-thread **Auto Exposure & Tone** action
 
 Keeping Auto Tone strictly off the UI thread, idempotent, and calibrated to LowLab's own linear tone equations delivers natural results across diverse scenes without adding dependencies or mutating sidecar schema version.
 
+---
+
+## Phase 7.2: Multiple Edits (`VirtualEdit`) UI — Single-Tile Library, Pinned Develop Bar & Per-Photo Export Cherry-Picking
+
+**Date:** 2026-12-23
+**Status:** Accepted (user-approved design & plan, implemented)
+
+### Context
+
+LowLab's `.lowlab` sidecar v1 already stored multiple UUID-keyed `VirtualEdit`s per RAW file alongside global `SidecarMetadata`, but only the single active edit was exposed in the UI. Surfacing multiple Virtual Edits required coherent decisions across Library representation, metadata scope, `"Edited"` semantics, indexing, Develop UX, and Export naming/selection.
+
+### Decision
+
+1. **Single-tile Library & file-level metadata (`schema_version = 1` unchanged):**
+   - Each RAW file remains one tile in Library, `Working Set`, `Collection`s, and `Image Group`s (`PathBuf`-keyed). Ratings, Cull Flags, GPS overrides, and Image Group membership remain file-level in `SidecarMetadata`.
+   - Photos with `>1` Virtual Edit show a compact clickable bottom-left edit-count pill (`N ▾`) alongside the Edited icon opening a quick-switch popover, backed by full CRUD in the Library single-selection right-sidebar `Virtual Edits` section (RAW-only), right-click context menu submenus, and batch `"New Virtual Edit…"` / `"Duplicate Active Edit…"` (with a 1-field shared-name modal that auto-suffixes per-photo collisions).
+2. **`Edited` semantics & Library Index v2 (`core/sidecar.rs`, `core/library_index.rs`, `core/library_query.rs`):**
+   - `ImageSidecar::has_edits()` returns `true` if **any** Virtual Edit has non-neutral adjustments (while `has_active_edits()` tracks active-edit neutrality for camera-default inheritance and delete confirmation).
+   - Bumped disposable `$XDG_CACHE_HOME/lowlab/index.sqlite3` to `schema_version = 2` (auto-rebuilt cleanly per ADR-0004), adding `edit_count`, `active_edit_name`, and a cascading `image_edits` table populated for multi-edit photos so Library badges, popovers, Export checklists, and the new `EditedFilter::MultipleEdits` option (also usable in Smart Collections) run with zero UI-thread disk I/O.
+3. **Develop UX (`ui/virtual_edits.rs`, `ui/app.rs`):**
+   - Pinned a compact Virtual Edit bar directly below the Histogram in Develop's right sidebar (RAW-only) with 1-click `New Blank` / `Duplicate` (unique case-insensitive naming, fresh mask UUIDs, per-camera default inheritance on blank edits, and auto-focused inline rename), confirmation only when deleting non-neutral edits (last edit protected), and `◀ / ▶` cycle buttons + `Alt+[` / `Alt+]` shortcuts re-rendering via cached `RenderAdjustments` while keeping Develop Step and viewport zoom/pan.
+4. **Export cherry-picking & filename convention (`core/export.rs`, `ui/export.rs`):**
+   - Multi-edit tiles in Export's preview grid show a clickable `"N/M edits ▾"` pill popover with `All / Edited / Active` quick buttons and per-edit checkboxes. Under `"Edited in Working Set"`, all non-neutral Virtual Edits are pre-checked; under all other scopes and manual clicks, the active Virtual Edit is pre-checked.
+   - Single-edit photos export as `<stem>.jpg`; multi-edit photos (`>1` Virtual Edit) always suffix `<stem>_<sanitized_edit_name>.jpg` on every edit including `"Default"`. When exporting multiple edits of the same RAW in one batch, `export.rs` decodes `load_full_raw` once per source file and passes full `in_memory_sidecars` so pending debounced edits export accurately.
+
+### Rationale
+
+Keeping Library single-tile avoids identical-looking embedded RAW duplicate tiles and preserves `Working Set` simplicity, while per-photo Export cherry-picking, single-decode-per-RAW rendering, and unambiguous multi-edit filename suffixing deliver a fast, friction-free multi-look workflow.
+
 
 
 

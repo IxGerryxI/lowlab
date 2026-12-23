@@ -39,6 +39,7 @@ use crate::core::sidecar::{
     AdjustmentState, AppliedPreset, BlemishSpot, ColorGradingState, ColorProfile, EffectsState,
     LensCorrectionState, NegativeInversionState, NormalizationState, TechnicalState, WbRange,
 };
+use crate::core::thumb_worker::{self, ThumbImage};
 use crate::pipeline::{self, AutoToneResult, ColorMatrix, Histogram, LinearRgbImage};
 
 /// Compact 8-bit alpha map of the currently inspected Step 4 mask, evaluated
@@ -165,6 +166,10 @@ pub enum WorkerResponse {
         adjustment_state: AdjustmentState,
         content: Box<LoadedContent>,
         mask_overlay: Option<MaskOverlayData>,
+        /// Zero-decode downscaled Library thumbnail (`<= 256 px`) captured from
+        /// the final sRGB preview whenever a non-neutral RAW is rendered in
+        /// `RenderMode::Final`.
+        rendered_thumb: Option<ThumbImage>,
     },
     Rendered {
         generation: u64,
@@ -176,6 +181,10 @@ pub enum WorkerResponse {
         applied_lens_label: Option<String>,
         histogram: Box<Histogram>,
         mask_overlay: Option<MaskOverlayData>,
+        /// Zero-decode downscaled Library thumbnail (`<= 256 px`) captured from
+        /// the final sRGB preview whenever a non-neutral RAW is rendered in
+        /// `RenderMode::Final`.
+        rendered_thumb: Option<ThumbImage>,
     },
     WhiteBalanceSampled {
         generation: u64,
@@ -1408,6 +1417,12 @@ fn process_open_file(
                     overlay_mask_id,
                 );
             let histogram = Histogram::from_srgb_rgb8(&preview_rgb);
+            let rendered_thumb =
+                if mode == RenderMode::Final && !adjustment_state.is_neutral() {
+                    thumb_worker::downscale_rgb8_to_thumb(&preview_rgb, preview_size)
+                } else {
+                    None
+                };
 
             *cached_raw = Some(raw_cache);
 
@@ -1422,22 +1437,24 @@ fn process_open_file(
                     histogram,
                 },
                 mask_overlay,
+                rendered_thumb,
             )
         })
     } else {
         // Switching to a non-RAW display image releases any cached RAW buffer.
         *cached_raw = None;
-        loader::load_display_image(path).map(|img| (LoadedContent::Display(img), None))
+        loader::load_display_image(path).map(|img| (LoadedContent::Display(img), None, None))
     };
 
     match result {
-        Ok((content, mask_overlay)) => {
+        Ok((content, mask_overlay, rendered_thumb)) => {
             let _ = responses.send(WorkerResponse::Loaded {
                 generation,
                 decode_time: started.elapsed(),
                 adjustment_state,
                 content: Box::new(content),
                 mask_overlay,
+                rendered_thumb,
             });
         }
         Err(error) => {
@@ -1467,6 +1484,11 @@ fn process_render_adjustments(
         let (preview_rgb, preview_size, applied_lens_label, mask_overlay) =
             render_from_cached_raw(cached, lens_db, &adjustment_state, mode, overlay_mask_id);
         let histogram = Box::new(Histogram::from_srgb_rgb8(&preview_rgb));
+        let rendered_thumb = if mode == RenderMode::Final && !adjustment_state.is_neutral() {
+            thumb_worker::downscale_rgb8_to_thumb(&preview_rgb, preview_size)
+        } else {
+            None
+        };
         let _ = responses.send(WorkerResponse::Rendered {
             generation,
             path: cached.path.clone(),
@@ -1477,6 +1499,7 @@ fn process_render_adjustments(
             applied_lens_label,
             histogram,
             mask_overlay,
+            rendered_thumb,
         });
         return;
     }

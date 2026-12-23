@@ -19,13 +19,14 @@ use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::imageops::FilterType;
 use image::{ExtendedColorType, ImageEncoder, RgbImage};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::core::export_metadata;
 use crate::core::import::is_safe_subfolder;
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader;
 use crate::core::settings::{find_camera_default, CameraDefaultRecord};
-use crate::core::sidecar::{self, AdjustmentState, GpsOverride};
+use crate::core::sidecar::{self, AdjustmentState, GpsOverride, ImageSidecar, VirtualEdit};
 use crate::pipeline;
 
 pub const MIN_JPEG_QUALITY: u8 = 1;
@@ -190,11 +191,22 @@ pub enum ExportFinishedDestination {
     OriginalFolders { subfolder: Option<String> },
 }
 
-/// One validated source image scheduled for export.
+/// One source photo and the specific Virtual Edit IDs to export from it.
+/// An empty `edit_ids` list exports the photo's active Virtual Edit (used for
+/// single-edit photos and non-RAW display images).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportTarget {
+    pub source: PathBuf,
+    pub edit_ids: Vec<Uuid>,
+}
+
+/// One validated source image scheduled for export (potentially yielding
+/// multiple output JPEGs when multiple Virtual Edits are selected).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportJob {
     pub source: PathBuf,
     pub target_stem: String,
+    pub edit_ids: Vec<Uuid>,
 }
 
 /// Prepared export batch plus any selections skipped up front.
@@ -204,6 +216,17 @@ pub struct ExportPlan {
     pub skipped: Vec<(PathBuf, &'static str)>,
 }
 
+impl ExportPlan {
+    /// Total output files expected across all planned jobs (counting each
+    /// selected Virtual Edit separately).
+    pub fn total_outputs(&self) -> usize {
+        self.jobs
+            .iter()
+            .map(|job| job.edit_ids.len().max(1))
+            .sum()
+    }
+}
+
 /// Shared read-only context passed into the background export thread.
 #[derive(Default)]
 pub struct ExportContext {
@@ -211,9 +234,9 @@ pub struct ExportContext {
     pub lens_db: Option<Arc<LensDatabase>>,
     /// Fallback extra Lensfun XML directory if `lens_db` was not yet ready.
     pub lensfun_extra_dir: Option<PathBuf>,
-    /// In-memory active sidecar adjustments overriding disk (avoids reading a
-    /// stale sidecar while `SidecarWorker`'s 300 ms debounce is pending).
-    pub in_memory_adjustments: HashMap<PathBuf, AdjustmentState>,
+    /// In-memory sidecar snapshots overriding disk (avoids reading stale edits
+    /// while `SidecarWorker`'s 300 ms debounce is pending).
+    pub in_memory_sidecars: HashMap<PathBuf, ImageSidecar>,
     /// In-memory sidecar GPS overrides overriding disk (covers recent GPS
     /// Space edits while `SidecarWorker`'s debounce is pending).
     pub in_memory_gps: HashMap<PathBuf, Option<GpsOverride>>,
@@ -260,26 +283,85 @@ impl ExportHandle {
     }
 }
 
-/// Validates selected files and builds a deterministic export plan.
+/// Sanitizes a Virtual Edit name for safe use inside an exported filename.
+pub fn sanitize_edit_name_for_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_was_sep = false;
+    for ch in name.trim().chars() {
+        let unsafe_char = ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        if unsafe_char || ch.is_whitespace() {
+            if !last_was_sep && !out.is_empty() {
+                out.push('_');
+                last_was_sep = true;
+            }
+        } else {
+            out.push(ch);
+            last_was_sep = ch == '_';
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '_' || c == '.');
+    if trimmed.is_empty() {
+        "edit".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Formats the output filename stem (without `.jpg`):
+/// - Single-edit photos always keep `<base_stem>`.
+/// - Multi-edit photos (`>1` Virtual Edit) always append `_<sanitized_edit_name>`,
+///   including `"Default"` (e.g. `IMG_001_Default`, `IMG_001_BW`).
+pub fn format_export_stem(base_stem: &str, edit_name: &str, is_multi_edit: bool) -> String {
+    if !is_multi_edit {
+        base_stem.to_string()
+    } else {
+        format!("{base_stem}_{}", sanitize_edit_name_for_filename(edit_name))
+    }
+}
+
+/// Validates selected files (exporting each file's active edit) and builds a
+/// deterministic export plan.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn plan_export(selected: &[PathBuf], settings: &ExportSettings) -> ExportPlan {
+    let targets: Vec<ExportTarget> = selected
+        .iter()
+        .cloned()
+        .map(|source| ExportTarget {
+            source,
+            edit_ids: Vec::new(),
+        })
+        .collect();
+    plan_export_targets(&targets, settings)
+}
+
+/// Validates selected per-photo edit targets and builds a deterministic export
+/// plan sorted by source path.
+pub fn plan_export_targets(targets: &[ExportTarget], settings: &ExportSettings) -> ExportPlan {
     if let Err(reason) = settings.validate() {
         return ExportPlan {
             jobs: Vec::new(),
-            skipped: selected
+            skipped: targets
                 .iter()
-                .cloned()
-                .map(|path| (path, reason))
+                .map(|target| (target.source.clone(), reason))
                 .collect(),
         };
     }
 
-    let mut ordered: Vec<PathBuf> = selected.to_vec();
-    ordered.sort();
-    ordered.dedup();
+    let mut merged: std::collections::BTreeMap<PathBuf, Vec<Uuid>> =
+        std::collections::BTreeMap::new();
+    for target in targets {
+        let entry = merged.entry(target.source.clone()).or_default();
+        for id in &target.edit_ids {
+            if !entry.contains(id) {
+                entry.push(*id);
+            }
+        }
+    }
 
     let mut jobs = Vec::new();
     let mut skipped = Vec::new();
-    for source in ordered {
+    for (source, edit_ids) in merged {
         if !source.is_file() {
             skipped.push((source, "missing on disk"));
             continue;
@@ -300,6 +382,7 @@ pub fn plan_export(selected: &[PathBuf], settings: &ExportSettings) -> ExportPla
         jobs.push(ExportJob {
             source,
             target_stem,
+            edit_ids,
         });
     }
 
@@ -371,7 +454,7 @@ fn execute_export(
     updates: mpsc::Sender<ExportUpdate>,
     on_update: impl Fn(),
 ) {
-    let total = plan.jobs.len();
+    let total = plan.total_outputs();
     let finish = |exported: usize,
                   skipped: usize,
                   failed: usize,
@@ -409,31 +492,26 @@ fn execute_export(
     let mut exported = 0usize;
     let mut skipped = plan.skipped.len();
     let mut failed = 0usize;
+    let mut done = 0usize;
     let mut used_destinations: HashSet<PathBuf> = HashSet::new();
 
-    for (index, job) in plan.jobs.into_iter().enumerate() {
-        let current_file = display_file_name(&job.source);
-        // Report start before heavy full-res decoding so the UI shows the active
-        // filename immediately.
-        let _ = updates.send(ExportUpdate::Progress {
-            done: index,
-            total,
-            current_file: current_file.clone(),
-        });
-        on_update();
+    for job in plan.jobs {
+        let job_outputs = job.edit_ids.len().max(1);
+        let base_file_name = display_file_name(&job.source);
 
         let job_dest = match settings.destination_for_source(&job.source) {
             Ok(dir) => dir,
             Err(error) => {
-                failed += 1;
+                failed += job_outputs;
+                done += job_outputs;
                 eprintln!(
                     "[lowlab] failed to resolve destination for {}: {error}",
                     job.source.display()
                 );
                 let _ = updates.send(ExportUpdate::Progress {
-                    done: index + 1,
+                    done,
                     total,
-                    current_file,
+                    current_file: base_file_name,
                 });
                 on_update();
                 continue;
@@ -442,15 +520,16 @@ fn execute_export(
 
         if !created_dirs.contains(&job_dest) {
             if let Err(error) = fs::create_dir_all(&job_dest) {
-                failed += 1;
+                failed += job_outputs;
+                done += job_outputs;
                 eprintln!(
                     "[lowlab] export destination {} unusable: {error}",
                     job_dest.display()
                 );
                 let _ = updates.send(ExportUpdate::Progress {
-                    done: index + 1,
+                    done,
                     total,
-                    current_file,
+                    current_file: base_file_name,
                 });
                 on_update();
                 continue;
@@ -458,39 +537,65 @@ fn execute_export(
             created_dirs.insert(job_dest.clone());
         }
 
-        match export_single_job(
-            &job,
-            &job_dest,
-            &settings,
-            &mut lens_db,
-            context.lensfun_extra_dir.as_deref(),
-            &context.in_memory_adjustments,
-            &context.in_memory_gps,
-            &context.camera_defaults,
-        ) {
-            Ok(SingleExportOutcome::Exported) => {
-                exported += 1;
+        if loader::is_raw_path(&job.source) {
+            let batch_outcome = export_raw_job(
+                &job,
+                &job_dest,
+                &settings,
+                &mut lens_db,
+                context.lensfun_extra_dir.as_deref(),
+                &context.in_memory_sidecars,
+                &context.in_memory_gps,
+                &context.camera_defaults,
+                &mut done,
+                total,
+                &updates,
+                &on_update,
+            );
+            exported += batch_outcome.exported;
+            skipped += batch_outcome.skipped;
+            failed += batch_outcome.failed;
+            if batch_outcome.exported > 0 || batch_outcome.skipped > 0 {
                 used_destinations.insert(job_dest);
             }
-            Ok(SingleExportOutcome::Skipped) => {
-                skipped += 1;
-                used_destinations.insert(job_dest);
+        } else {
+            let _ = updates.send(ExportUpdate::Progress {
+                done,
+                total,
+                current_file: base_file_name.clone(),
+            });
+            on_update();
+            match export_display_job(
+                &job,
+                &job_dest,
+                &settings,
+                &context.in_memory_sidecars,
+                &context.in_memory_gps,
+            ) {
+                Ok(SingleExportOutcome::Exported) => {
+                    exported += 1;
+                    used_destinations.insert(job_dest);
+                }
+                Ok(SingleExportOutcome::Skipped) => {
+                    skipped += 1;
+                    used_destinations.insert(job_dest);
+                }
+                Err(error) => {
+                    failed += 1;
+                    eprintln!(
+                        "[lowlab] failed to export {}: {error}",
+                        job.source.display()
+                    );
+                }
             }
-            Err(error) => {
-                failed += 1;
-                eprintln!(
-                    "[lowlab] failed to export {}: {error}",
-                    job.source.display()
-                );
-            }
+            done += 1;
+            let _ = updates.send(ExportUpdate::Progress {
+                done,
+                total,
+                current_file: base_file_name,
+            });
+            on_update();
         }
-
-        let _ = updates.send(ExportUpdate::Progress {
-            done: index + 1,
-            total,
-            current_file,
-        });
-        on_update();
     }
 
     let finished_destination = if let Some(folder) = single_folder {
@@ -512,20 +617,290 @@ fn execute_export(
     finish(exported, skipped, failed, finished_destination);
 }
 
+#[derive(Default)]
+struct RawJobBatchOutcome {
+    exported: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+fn resolve_job_edits(sidecar: &ImageSidecar, requested_ids: &[Uuid]) -> Vec<VirtualEdit> {
+    if requested_ids.is_empty() {
+        return sidecar
+            .active_edit()
+            .cloned()
+            .into_iter()
+            .collect();
+    }
+    let requested: HashSet<Uuid> = requested_ids.iter().copied().collect();
+    let matched: Vec<VirtualEdit> = sidecar
+        .edits
+        .iter()
+        .filter(|edit| requested.contains(&edit.id))
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        sidecar.active_edit().cloned().into_iter().collect()
+    } else {
+        matched
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn export_single_job(
+fn export_raw_job(
     job: &ExportJob,
     destination_folder: &Path,
     settings: &ExportSettings,
     lens_db: &mut Option<Arc<LensDatabase>>,
     lensfun_extra_dir: Option<&Path>,
-    in_memory_adjustments: &HashMap<PathBuf, AdjustmentState>,
+    in_memory_sidecars: &HashMap<PathBuf, ImageSidecar>,
     in_memory_gps: &HashMap<PathBuf, Option<GpsOverride>>,
     camera_defaults: &[CameraDefaultRecord],
+    done: &mut usize,
+    total: usize,
+    updates: &mpsc::Sender<ExportUpdate>,
+    on_update: &impl Fn(),
+) -> RawJobBatchOutcome {
+    let mut outcome = RawJobBatchOutcome::default();
+    let base_name = display_file_name(&job.source);
+    let expected_count = job.edit_ids.len().max(1);
+
+    let sidecar = match resolve_sidecar(&job.source, in_memory_sidecars) {
+        Ok(sc) => sc,
+        Err(error) => {
+            eprintln!("[lowlab] failed to export {}: {error}", job.source.display());
+            outcome.failed += expected_count;
+            *done += expected_count;
+            let _ = updates.send(ExportUpdate::Progress {
+                done: *done,
+                total,
+                current_file: base_name,
+            });
+            on_update();
+            return outcome;
+        }
+    };
+
+    let is_multi_edit = sidecar.edits.len() > 1;
+    let edits_to_export = resolve_job_edits(&sidecar, &job.edit_ids);
+    let gps_override = in_memory_gps
+        .get(&job.source)
+        .cloned()
+        .unwrap_or_else(|| sidecar.metadata.gps_override.clone());
+
+    // Pre-check Skip / same-file Overwrite per edit before spending seconds
+    // decoding the full-resolution RAW.
+    let mut pending_render: Vec<(VirtualEdit, String, String)> = Vec::new();
+    for edit in edits_to_export {
+        let output_stem = format_export_stem(&job.target_stem, &edit.name, is_multi_edit);
+        let label = if is_multi_edit {
+            format!("{base_name} ({})", edit.name)
+        } else {
+            base_name.clone()
+        };
+        let base_target = destination_folder.join(format!("{output_stem}.jpg"));
+        match settings.collision {
+            ExportCollisionPolicy::Skip if base_target.exists() => {
+                outcome.skipped += 1;
+                *done += 1;
+                let _ = updates.send(ExportUpdate::Progress {
+                    done: *done,
+                    total,
+                    current_file: label,
+                });
+                on_update();
+                continue;
+            }
+            ExportCollisionPolicy::Overwrite
+                if paths_refer_to_same_file(&job.source, &base_target) =>
+            {
+                eprintln!(
+                    "[lowlab] failed to export {} ({}): refusing to overwrite source image",
+                    job.source.display(),
+                    edit.name
+                );
+                outcome.failed += 1;
+                *done += 1;
+                let _ = updates.send(ExportUpdate::Progress {
+                    done: *done,
+                    total,
+                    current_file: label,
+                });
+                on_update();
+                continue;
+            }
+            ExportCollisionPolicy::AutoRename
+            | ExportCollisionPolicy::Skip
+            | ExportCollisionPolicy::Overwrite => {
+                pending_render.push((edit, output_stem, label));
+            }
+        }
+    }
+
+    if pending_render.is_empty() {
+        return outcome;
+    }
+
+    // Report start of full-resolution RAW decode for the first pending edit.
+    let _ = updates.send(ExportUpdate::Progress {
+        done: *done,
+        total,
+        current_file: pending_render[0].2.clone(),
+    });
+    on_update();
+
+    let loaded = match loader::load_full_raw(&job.source) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!(
+                "[lowlab] failed to decode {}: {error}",
+                job.source.display()
+            );
+            let n = pending_render.len();
+            outcome.failed += n;
+            *done += n;
+            let _ = updates.send(ExportUpdate::Progress {
+                done: *done,
+                total,
+                current_file: base_name,
+            });
+            on_update();
+            return outcome;
+        }
+    };
+
+    let metadata = loaded.metadata;
+    let mut raw_image = Some(loaded.image);
+    let max_long_edge = settings.clamped_max_long_edge();
+    let dpi = settings.clamped_dpi();
+    let pending_len = pending_render.len();
+
+    for (idx, (edit, output_stem, label)) in pending_render.into_iter().enumerate() {
+        if idx > 0 {
+            let _ = updates.send(ExportUpdate::Progress {
+                done: *done,
+                total,
+                current_file: label.clone(),
+            });
+            on_update();
+        }
+
+        let mut adjustments = edit.adjustments;
+        let edit_has_edits = !adjustments.is_neutral();
+        apply_export_camera_default(
+            &mut adjustments,
+            edit_has_edits,
+            &metadata.image.make,
+            &metadata.image.model,
+            camera_defaults,
+        );
+        let lens_profile = if adjustments.technical.lens.is_active() {
+            let db = lens_db.get_or_insert_with(|| {
+                Arc::new(LensDatabase::load_with_extra_dir(lensfun_extra_dir))
+            });
+            db.resolve_for_shot(&metadata, adjustments.technical.lens.profile_override.as_ref())
+        } else {
+            None
+        };
+
+        // Pass the decoded LinearRgbImage by value on the final edit so it is
+        // dropped immediately; clone only when another edit still needs it.
+        let image_for_edit = if idx + 1 == pending_len {
+            raw_image.take()
+        } else {
+            raw_image.as_ref().cloned()
+        };
+        let Some(image_for_edit) = image_for_edit else {
+            outcome.failed += 1;
+            *done += 1;
+            continue;
+        };
+
+        let (rgb8, size) = pipeline::render_full_export_srgb(
+            image_for_edit,
+            metadata.camera_wb,
+            &metadata.camera_to_srgb,
+            lens_profile.as_ref(),
+            &adjustments,
+            max_long_edge,
+            (!metadata.is_hdr_float).then_some(metadata.sensor_clip),
+        );
+
+        let write_result = (|| -> Result<SingleExportOutcome, String> {
+            let width =
+                u32::try_from(size[0]).map_err(|_| "image width exceeds u32".to_string())?;
+            let height =
+                u32::try_from(size[1]).map_err(|_| "image height exceeds u32".to_string())?;
+            if width == 0 || height == 0 {
+                return Err("decoded image has zero dimensions".to_string());
+            }
+            let exif_bytes = export_metadata::build_export_exif(
+                &job.source,
+                Some(&metadata),
+                gps_override.as_ref(),
+                width,
+                height,
+                dpi,
+                settings.remove_metadata,
+                settings.effective_remove_gps(),
+            );
+            let tmp_path = write_jpeg_temp_file(
+                destination_folder,
+                &rgb8,
+                width,
+                height,
+                settings.clamped_quality(),
+                dpi,
+                exif_bytes,
+            )?;
+            drop(rgb8);
+            match commit_temp_jpeg(
+                &tmp_path,
+                &job.source,
+                destination_folder,
+                &output_stem,
+                settings.collision,
+            ) {
+                Ok(res) => Ok(res),
+                Err(error) => {
+                    remove_if_present(&tmp_path);
+                    Err(error)
+                }
+            }
+        })();
+
+        match write_result {
+            Ok(SingleExportOutcome::Exported) => outcome.exported += 1,
+            Ok(SingleExportOutcome::Skipped) => outcome.skipped += 1,
+            Err(error) => {
+                outcome.failed += 1;
+                eprintln!(
+                    "[lowlab] failed to export {}: {error}",
+                    label
+                );
+            }
+        }
+        *done += 1;
+        let _ = updates.send(ExportUpdate::Progress {
+            done: *done,
+            total,
+            current_file: label,
+        });
+        on_update();
+    }
+
+    outcome
+}
+
+fn export_display_job(
+    job: &ExportJob,
+    destination_folder: &Path,
+    settings: &ExportSettings,
+    in_memory_sidecars: &HashMap<PathBuf, ImageSidecar>,
+    in_memory_gps: &HashMap<PathBuf, Option<GpsOverride>>,
 ) -> Result<SingleExportOutcome, String> {
     let base_target = destination_folder.join(format!("{}.jpg", job.target_stem));
 
-    // Fast-path collision & safety checks before spending seconds decoding a RAW.
     match settings.collision {
         ExportCollisionPolicy::Skip if base_target.exists() => {
             return Ok(SingleExportOutcome::Skipped);
@@ -541,56 +916,19 @@ fn export_single_job(
     }
 
     let max_long_edge = settings.clamped_max_long_edge();
-    let (rgb8, size, raw_metadata) = if loader::is_raw_path(&job.source) {
-        let (mut adjustments, has_edits) = resolve_adjustments(&job.source, in_memory_adjustments)?;
-        let loaded = loader::load_full_raw(&job.source).map_err(|error| error.to_string())?;
-        apply_export_camera_default(
-            &mut adjustments,
-            has_edits,
-            &loaded.metadata.image.make,
-            &loaded.metadata.image.model,
-            camera_defaults,
-        );
-        let lens_profile = if adjustments.technical.lens.is_active() {
-            let db = lens_db.get_or_insert_with(|| {
-                Arc::new(LensDatabase::load_with_extra_dir(lensfun_extra_dir))
-            });
-            db.resolve_for_shot(
-                &loaded.metadata,
-                adjustments.technical.lens.profile_override.as_ref(),
-            )
-        } else {
-            None
-        };
-        let (rgb8, size) = pipeline::render_full_export_srgb(
-            loaded.image,
-            loaded.metadata.camera_wb,
-            &loaded.metadata.camera_to_srgb,
-            lens_profile.as_ref(),
-            &adjustments,
-            max_long_edge,
-            (!loaded.metadata.is_hdr_float).then_some(loaded.metadata.sensor_clip),
-        );
-        (rgb8, size, Some(loaded.metadata))
-    } else {
-        let decoded = loader::load_display_image_with_metadata(&job.source, false)
-            .map_err(|error| error.to_string())?;
-        let (rgb8, width, height) =
-            resize_rgb8_if_needed(decoded.rgb8, decoded.width, decoded.height, max_long_edge)?;
-        (rgb8, [width as usize, height as usize], None)
-    };
-
-    let width = u32::try_from(size[0]).map_err(|_| "image width exceeds u32".to_string())?;
-    let height = u32::try_from(size[1]).map_err(|_| "image height exceeds u32".to_string())?;
+    let decoded = loader::load_display_image_with_metadata(&job.source, false)
+        .map_err(|error| error.to_string())?;
+    let (rgb8, width, height) =
+        resize_rgb8_if_needed(decoded.rgb8, decoded.width, decoded.height, max_long_edge)?;
     if width == 0 || height == 0 {
         return Err("decoded image has zero dimensions".to_string());
     }
 
-    let gps_override = resolve_gps_override(&job.source, in_memory_gps)?;
+    let gps_override = resolve_gps_override(&job.source, in_memory_sidecars, in_memory_gps)?;
     let dpi = settings.clamped_dpi();
     let exif_bytes = export_metadata::build_export_exif(
         &job.source,
-        raw_metadata.as_ref(),
+        None,
         gps_override.as_ref(),
         width,
         height,
@@ -651,33 +989,32 @@ fn resize_rgb8_if_needed(
     Ok((resized.into_raw(), target_w, target_h))
 }
 
+fn resolve_sidecar(
+    source: &Path,
+    in_memory_sidecars: &HashMap<PathBuf, ImageSidecar>,
+) -> Result<ImageSidecar, String> {
+    if let Some(sidecar) = in_memory_sidecars.get(source) {
+        return Ok(sidecar.clone());
+    }
+    let (sidecar, _exists) = sidecar::read_for_image(source)
+        .map_err(|error| format!("failed to read sidecar: {error}"))?;
+    Ok(sidecar)
+}
+
 fn resolve_gps_override(
     source: &Path,
+    in_memory_sidecars: &HashMap<PathBuf, ImageSidecar>,
     in_memory_gps: &HashMap<PathBuf, Option<GpsOverride>>,
 ) -> Result<Option<GpsOverride>, String> {
     if let Some(override_) = in_memory_gps.get(source) {
         return Ok(override_.clone());
     }
-    let (sidecar, _exists) = sidecar::read_for_image(source)
-        .map_err(|error| format!("failed to read sidecar: {error}"))?;
-    Ok(sidecar.metadata.gps_override)
-}
-
-fn resolve_adjustments(
-    source: &Path,
-    in_memory_adjustments: &HashMap<PathBuf, AdjustmentState>,
-) -> Result<(AdjustmentState, bool), String> {
-    if let Some(adjustments) = in_memory_adjustments.get(source) {
-        return Ok((adjustments.clone(), true));
+    if let Some(sidecar) = in_memory_sidecars.get(source) {
+        return Ok(sidecar.metadata.gps_override.clone());
     }
     let (sidecar, _exists) = sidecar::read_for_image(source)
         .map_err(|error| format!("failed to read sidecar: {error}"))?;
-    let has_edits = sidecar.has_edits();
-    let adjustments = sidecar
-        .active_edit()
-        .map(|edit| edit.adjustments.clone())
-        .unwrap_or_default();
-    Ok((adjustments, has_edits))
+    Ok(sidecar.metadata.gps_override)
 }
 
 fn apply_export_camera_default(
@@ -1042,6 +1379,7 @@ mod tests {
             vec![ExportJob {
                 source: img,
                 target_stem: "frame".to_string(),
+                edit_ids: Vec::new(),
             }]
         );
         assert_eq!(plan.skipped.len(), 2);
@@ -1537,5 +1875,77 @@ mod tests {
         apply_export_camera_default(&mut hot_mirror, false, "SONY", "ILCE-6000", &defaults);
         assert_eq!(hot_mirror.normalization.color_profile, ColorProfile::CameraDefault);
         assert_eq!(hot_mirror.normalization.wb_range, WbRange::Standard);
+    }
+
+    #[test]
+    fn format_export_stem_suffixes_all_edits_when_multi_edit_and_sanitizes_names() {
+        assert_eq!(format_export_stem("IMG_001", "Default", false), "IMG_001");
+        assert_eq!(format_export_stem("IMG_001", "B&W", false), "IMG_001");
+        assert_eq!(
+            format_export_stem("IMG_001", "Default", true),
+            "IMG_001_Default"
+        );
+        assert_eq!(format_export_stem("IMG_001", "B&W", true), "IMG_001_B&W");
+        assert_eq!(
+            format_export_stem("IMG_001", "Warm / Sunset: Final?", true),
+            "IMG_001_Warm_Sunset_Final"
+        );
+        assert_eq!(format_export_stem("IMG_001", "///", true), "IMG_001_edit");
+    }
+
+    #[test]
+    fn plan_export_targets_merges_edit_ids_and_counts_total_outputs() {
+        let src = temp_dir("targets-src");
+        let dst = temp_dir("targets-dst");
+        let a = src.join("a.nef");
+        let b = src.join("b.png");
+        fs::write(&a, b"raw").unwrap();
+        write_test_png(&b, 16, 16);
+
+        let e1 = Uuid::new_v4();
+        let e2 = Uuid::new_v4();
+        let settings = folder_settings(dst.clone());
+        let plan = plan_export_targets(
+            &[
+                ExportTarget {
+                    source: a.clone(),
+                    edit_ids: vec![e1],
+                },
+                ExportTarget {
+                    source: a.clone(),
+                    edit_ids: vec![e2, e1],
+                },
+                ExportTarget {
+                    source: b.clone(),
+                    edit_ids: Vec::new(),
+                },
+            ],
+            &settings,
+        );
+        assert_eq!(plan.jobs.len(), 2);
+        assert_eq!(plan.jobs[0].edit_ids, vec![e1, e2]);
+        assert!(plan.jobs[1].edit_ids.is_empty());
+        assert_eq!(plan.total_outputs(), 3);
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn resolve_job_edits_preserves_sidecar_order_and_falls_back_to_active() {
+        let mut sc = ImageSidecar::new();
+        let id1 = sc.active_edit_id;
+        let id2 = sc.create_edit("B&W").unwrap();
+        let id3 = sc.create_edit("Warm").unwrap();
+        sc.select_edit(id2).unwrap();
+
+        let default_pick = resolve_job_edits(&sc, &[]);
+        assert_eq!(default_pick.len(), 1);
+        assert_eq!(default_pick[0].id, id2);
+
+        let subset = resolve_job_edits(&sc, &[id3, id1]);
+        assert_eq!(subset.len(), 2);
+        assert_eq!(subset[0].id, id1);
+        assert_eq!(subset[1].id, id3);
     }
 }

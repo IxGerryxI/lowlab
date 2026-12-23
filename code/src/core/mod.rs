@@ -4,6 +4,7 @@
 mod app_state;
 pub mod collections;
 pub mod dng;
+pub mod edit_thumb_worker;
 pub mod export;
 pub mod export_metadata;
 pub mod export_presets;

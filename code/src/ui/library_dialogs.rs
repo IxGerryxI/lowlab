@@ -49,6 +49,13 @@ pub enum LibraryDialogState {
         error: Option<String>,
         focus_input: bool,
     },
+    BatchVirtualEdit {
+        targets: Vec<PathBuf>,
+        duplicate: bool,
+        name_input: String,
+        error: Option<String>,
+        focus_input: bool,
+    },
 }
 
 impl LibraryDialogState {
@@ -75,6 +82,11 @@ pub enum LibraryDialogAction {
         name: String,
         paths: Vec<PathBuf>,
     },
+    BatchVirtualEdit {
+        targets: Vec<PathBuf>,
+        duplicate: bool,
+        preferred_name: Option<String>,
+    },
 }
 
 /// Renders the currently open Library dialog, if any.
@@ -95,6 +107,9 @@ pub fn show(
         LibraryDialogState::ConfirmTrash { .. } => show_trash_confirm_dialog(ctx, state),
         LibraryDialogState::NewCollectionFromSelection { .. } => {
             show_new_collection_dialog(ctx, state, collections)
+        }
+        LibraryDialogState::BatchVirtualEdit { .. } => {
+            show_batch_virtual_edit_dialog(ctx, state)
         }
     }
 }
@@ -524,6 +539,98 @@ fn show_new_collection_dialog(
             std::mem::replace(state, LibraryDialogState::None)
         {
             return Some(LibraryDialogAction::CreateCollectionWithPaths { name, paths });
+        }
+    } else if modal.should_close() {
+        *state = LibraryDialogState::None;
+    }
+    None
+}
+
+fn show_batch_virtual_edit_dialog(
+    ctx: &egui::Context,
+    state: &mut LibraryDialogState,
+) -> Option<LibraryDialogAction> {
+    let mut confirmed_name: Option<Option<String>> = None;
+    let modal = egui::Modal::new(egui::Id::new("lowlab-library-batch-virtual-edit")).show(ctx, |ui| {
+        let LibraryDialogState::BatchVirtualEdit {
+            targets,
+            duplicate,
+            name_input,
+            error,
+            focus_input,
+        } = state
+        else {
+            return;
+        };
+        ui.set_min_width(360.0);
+        let title = if *duplicate {
+            "Duplicate Active Virtual Edit"
+        } else {
+            "New Virtual Edit"
+        };
+        ui.heading(title);
+        let count = targets.len();
+        let noun = if count == 1 { "RAW photo" } else { "RAW photos" };
+        let desc = if *duplicate {
+            format!(
+                "Duplicate the active Virtual Edit on {count} selected {noun} and make it active. Colliding names are auto-suffixed per photo."
+            )
+        } else {
+            format!(
+                "Create a new blank Virtual Edit on {count} selected {noun} and make it active. Colliding names are auto-suffixed per photo."
+            )
+        };
+        ui.add(egui::Label::new(egui::RichText::new(desc).weak().small()).wrap());
+        ui.add_space(8.0);
+
+        let mut commit = false;
+        let response = ui.add(
+            egui::TextEdit::singleline(name_input)
+                .hint_text("Edit name (leave blank to auto-name, e.g. B&W)")
+                .desired_width(ui.available_width()),
+        );
+        if *focus_input {
+            response.request_focus();
+            *focus_input = false;
+        }
+        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            commit = true;
+        }
+        if let Some(err) = error.as_deref() {
+            ui.colored_label(egui::Color32::LIGHT_RED, err);
+        }
+        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let btn_label = if *duplicate { "Duplicate" } else { "Create" };
+            if ui.button(btn_label).clicked() {
+                commit = true;
+            }
+            if ui.button("Cancel").clicked() {
+                ui.close();
+            }
+        });
+
+        if commit {
+            let trimmed = name_input.trim();
+            if trimmed.chars().count() > 128 {
+                *error = Some("Edit name must be 128 characters or fewer".to_string());
+            } else {
+                confirmed_name = Some((!trimmed.is_empty()).then(|| trimmed.to_string()));
+                ui.close();
+            }
+        }
+    });
+
+    if let Some(preferred_name) = confirmed_name {
+        if let LibraryDialogState::BatchVirtualEdit {
+            targets, duplicate, ..
+        } = std::mem::replace(state, LibraryDialogState::None)
+        {
+            return Some(LibraryDialogAction::BatchVirtualEdit {
+                targets,
+                duplicate,
+                preferred_name,
+            });
         }
     } else if modal.should_close() {
         *state = LibraryDialogState::None;

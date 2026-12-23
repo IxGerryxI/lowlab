@@ -23,13 +23,14 @@ use std::thread;
 use uuid::Uuid;
 
 use crate::core::loader::{self, ImageMetadata};
-use crate::core::sidecar;
+use crate::core::sidecar::{self, VirtualEditSummary};
 
 /// Longest edge of a generated thumbnail. Displayed cells are smaller;
 /// the headroom covers hi-dpi screens.
-const THUMB_MAX_DIM: u32 = 256;
+pub const THUMB_MAX_DIM: u32 = 256;
 
 /// One generated thumbnail: 8-bit sRGB rows plus its size.
+#[derive(Clone, Debug)]
 pub struct ThumbImage {
     pub rgb8: Vec<u8>,
     pub size: [usize; 2],
@@ -57,6 +58,7 @@ pub struct ListingOptions {
 }
 
 impl ListingOptions {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn import() -> Self {
         Self {
             include_subfolders: true,
@@ -108,6 +110,7 @@ pub enum ThumbResponse {
         sidecar_rating_override: Option<Option<u8>>,
         sidecar_cull: Option<sidecar::CullFlag>,
         sidecar_has_edits: Option<bool>,
+        sidecar_edits: Option<Vec<VirtualEditSummary>>,
         sidecar_gps_override: Option<Option<sidecar::GpsOverride>>,
         sidecar_group_id: Option<Option<Uuid>>,
         sidecar_group_cover: Option<bool>,
@@ -141,6 +144,7 @@ impl ThumbWorker {
     /// Asks for a folder's listing followed by its thumbnails (latest
     /// wins). Sending fails only when the worker thread is gone; the
     /// dialog then shows whatever it has.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request(&self, folder: PathBuf, generation: u64) {
         self.request_with_options(folder, generation, ListingOptions::import());
     }
@@ -241,6 +245,7 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
                             sidecar_rating_override: file_data.sidecar.rating_override,
                             sidecar_cull: file_data.sidecar.cull_flag,
                             sidecar_has_edits: file_data.sidecar.has_edits,
+                            sidecar_edits: file_data.sidecar.edits,
                             sidecar_gps_override: file_data.sidecar.gps_override,
                             sidecar_group_id: file_data.sidecar.group_id,
                             sidecar_group_cover: file_data.sidecar.group_cover,
@@ -325,6 +330,10 @@ pub(crate) struct SidecarReadSummary {
     pub(crate) rating_override: Option<Option<u8>>,
     pub(crate) cull_flag: Option<sidecar::CullFlag>,
     pub(crate) has_edits: Option<bool>,
+    pub(crate) edits: Option<Vec<VirtualEditSummary>>,
+    pub(crate) active_edit_id: Option<Uuid>,
+    pub(crate) active_edit_is_edited: Option<bool>,
+    pub(crate) active_edit_hash: Option<i64>,
     pub(crate) gps_override: Option<Option<sidecar::GpsOverride>>,
     pub(crate) group_id: Option<Option<Uuid>>,
     pub(crate) group_cover: Option<bool>,
@@ -393,19 +402,30 @@ fn read_sidecar_summary(path: &Path, include_metadata: bool) -> SidecarReadSumma
         return SidecarReadSummary::default();
     }
     match sidecar::read_for_image(path) {
-        Ok((sidecar, _exists)) => SidecarReadSummary {
-            rating_override: Some(sidecar.metadata.rating_override),
-            cull_flag: Some(sidecar.metadata.cull_flag),
-            has_edits: Some(sidecar.has_edits()),
-            gps_override: Some(sidecar.metadata.gps_override),
-            group_id: Some(sidecar.metadata.group_id),
-            group_cover: Some(sidecar.metadata.group_cover),
-            error: None,
-        },
+        Ok((sidecar, exists)) => {
+            let (active_id, active_edited, active_hash) = sidecar.active_edit_fingerprint();
+            SidecarReadSummary {
+                rating_override: Some(sidecar.metadata.rating_override),
+                cull_flag: Some(sidecar.metadata.cull_flag),
+                has_edits: Some(sidecar.has_edits()),
+                edits: exists.then(|| sidecar.edit_summaries()),
+                active_edit_id: exists.then_some(active_id),
+                active_edit_is_edited: Some(active_edited),
+                active_edit_hash: Some(active_hash),
+                gps_override: Some(sidecar.metadata.gps_override),
+                group_id: Some(sidecar.metadata.group_id),
+                group_cover: Some(sidecar.metadata.group_cover),
+                error: None,
+            }
+        }
         Err(error) => SidecarReadSummary {
             rating_override: Some(None),
             cull_flag: Some(sidecar::CullFlag::None),
             has_edits: Some(false),
+            edits: None,
+            active_edit_id: None,
+            active_edit_is_edited: Some(false),
+            active_edit_hash: Some(0),
             gps_override: Some(None),
             group_id: Some(None),
             group_cover: Some(false),
@@ -487,6 +507,60 @@ fn raw_thumbnail(path: &Path, include_metadata: bool) -> FileThumbData {
         sidecar,
         has_gps,
     }
+}
+
+/// Fast box/area downscaler for already-rendered sRGB 8-bit buffers to fit
+/// within `THUMB_MAX_DIM` (`<=256 px` long edge, aspect preserved, never
+/// upscales). Used by Develop preview capture and `EditThumbWorker`.
+pub fn downscale_rgb8_to_thumb(rgb8: &[u8], size: [usize; 2]) -> Option<ThumbImage> {
+    let [src_w, src_h] = size;
+    if src_w == 0 || src_h == 0 || rgb8.len() < src_w.saturating_mul(src_h).saturating_mul(3) {
+        return None;
+    }
+    let max_dim = THUMB_MAX_DIM as usize;
+    if src_w.max(src_h) <= max_dim {
+        return Some(ThumbImage {
+            rgb8: rgb8[..src_w * src_h * 3].to_vec(),
+            size: [src_w, src_h],
+        });
+    }
+    let (dst_w, dst_h) = if src_w >= src_h {
+        let h = ((src_h * max_dim) as f64 / src_w as f64).round().max(1.0) as usize;
+        (max_dim, h)
+    } else {
+        let w = ((src_w * max_dim) as f64 / src_h as f64).round().max(1.0) as usize;
+        (w, max_dim)
+    };
+    let mut out = vec![0u8; dst_w * dst_h * 3];
+    for dy in 0..dst_h {
+        let y0 = dy * src_h / dst_h;
+        let y1 = ((dy + 1) * src_h / dst_h).max(y0 + 1).min(src_h);
+        for dx in 0..dst_w {
+            let x0 = dx * src_w / dst_w;
+            let x1 = ((dx + 1) * src_w / dst_w).max(x0 + 1).min(src_w);
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let count = ((y1 - y0) * (x1 - x0)) as u64;
+            for sy in y0..y1 {
+                let row = sy * src_w * 3;
+                for sx in x0..x1 {
+                    let idx = row + sx * 3;
+                    sum_r += u64::from(rgb8[idx]);
+                    sum_g += u64::from(rgb8[idx + 1]);
+                    sum_b += u64::from(rgb8[idx + 2]);
+                }
+            }
+            let dst_idx = (dy * dst_w + dx) * 3;
+            out[dst_idx] = ((sum_r + count / 2) / count) as u8;
+            out[dst_idx + 1] = ((sum_g + count / 2) / count) as u8;
+            out[dst_idx + 2] = ((sum_b + count / 2) / count) as u8;
+        }
+    }
+    Some(ThumbImage {
+        rgb8: out,
+        size: [dst_w, dst_h],
+    })
 }
 
 /// Downscales to fit within `THUMB_MAX_DIM` (aspect preserved, never
@@ -920,5 +994,30 @@ mod tests {
         assert_eq!(metadata.make, "Nikon");
         assert_eq!(metadata.lens_name, "Sigma 150-600mm F5-6.3 DG OS HSM | C");
         assert!(metadata.captured_at.is_some());
+    }
+
+    #[test]
+    fn downscale_rgb8_to_thumb_respects_max_dim_aspect_and_no_upscale() {
+        // Small input never upscales.
+        let small = vec![120u8; 64 * 32 * 3];
+        let out_small = downscale_rgb8_to_thumb(&small, [64, 32]).unwrap();
+        assert_eq!(out_small.size, [64, 32]);
+        assert_eq!(out_small.rgb8.len(), 64 * 32 * 3);
+
+        // Landscape input caps long edge at THUMB_MAX_DIM preserving 2:1 aspect.
+        let large = vec![200u8; 1024 * 512 * 3];
+        let out_large = downscale_rgb8_to_thumb(&large, [1024, 512]).unwrap();
+        assert_eq!(out_large.size, [256, 128]);
+        assert!(out_large.rgb8.iter().all(|&v| v == 200));
+
+        // Portrait input caps height at THUMB_MAX_DIM.
+        let portrait = vec![90u8; 400 * 800 * 3];
+        let out_port = downscale_rgb8_to_thumb(&portrait, [400, 800]).unwrap();
+        assert_eq!(out_port.size, [128, 256]);
+        assert!(out_port.rgb8.iter().all(|&v| v == 90));
+
+        // Invalid dimensions / truncated buffer return None.
+        assert!(downscale_rgb8_to_thumb(&[], [0, 10]).is_none());
+        assert!(downscale_rgb8_to_thumb(&[0u8; 10], [10, 10]).is_none());
     }
 }

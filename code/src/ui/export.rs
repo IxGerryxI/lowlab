@@ -18,10 +18,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use uuid::Uuid;
 
 use crate::core::export::{
     ExportCollisionPolicy, ExportDestination, ExportFinishedDestination, ExportSettings,
-    DEFAULT_RESIZE_LONG_EDGE, MAX_EXPORT_DPI, MAX_JPEG_QUALITY, MAX_MAX_LONG_EDGE,
+    ExportTarget, DEFAULT_RESIZE_LONG_EDGE, MAX_EXPORT_DPI, MAX_JPEG_QUALITY, MAX_MAX_LONG_EDGE,
     MIN_EXPORT_DPI, MIN_JPEG_QUALITY, MIN_MAX_LONG_EDGE,
 };
 use crate::core::export_presets::{
@@ -30,7 +31,8 @@ use crate::core::export_presets::{
 use crate::core::fs_watch::MountWatcher;
 use crate::core::import::is_safe_subfolder;
 use crate::core::loader;
-use crate::core::thumb_worker::{ThumbResponse, ThumbWorker};
+use crate::core::sidecar::VirtualEditSummary;
+use crate::core::thumb_worker::{ListingOptions, ThumbResponse, ThumbWorker};
 use crate::ui::folder_tree::{self, FolderTreeAction, TreeKind, TreeSelection, TreeState};
 use crate::ui::header::{HeaderJobProgress, Stage};
 use crate::ui::mounts;
@@ -120,7 +122,7 @@ pub struct ExportInitialSettings {
 
 /// Payload emitted when the user clicks `[ Export ]`.
 pub struct ExportStartRequest {
-    pub files: Vec<PathBuf>,
+    pub targets: Vec<ExportTarget>,
     pub settings: ExportSettings,
 }
 
@@ -181,6 +183,9 @@ pub struct ExportWorkspace {
     working_set_files: Vec<PathBuf>,
     working_set_lookup: HashSet<PathBuf>,
     edited_paths: HashSet<PathBuf>,
+    /// Per-photo Virtual Edit summaries (only populated for photos with `>1`
+    /// Virtual Edit, or sidecar-backed edits from extra folders).
+    photo_edits: HashMap<PathBuf, Vec<VirtualEditSummary>>,
     library_selection: Vec<PathBuf>,
     current_photo: Option<PathBuf>,
     active_quick_scope: QuickScope,
@@ -188,7 +193,10 @@ pub struct ExportWorkspace {
     /// True once the user explicitly clicks a Quick Scope or toggles any photo,
     /// so async `ThumbWorker` metadata arrival never overwrites manual choices.
     user_modified_selection: bool,
-    selected: HashSet<PathBuf>,
+    /// Selected photos mapped to their checked Virtual Edit `Uuid`s.
+    /// An empty `HashSet` represents the photo's active edit (single-edit or
+    /// non-RAW photos).
+    selected_edits: HashMap<PathBuf, HashSet<Uuid>>,
 
     // Optional "+ Add from other folders" state (collapsed by default).
     other_folders_expanded: bool,
@@ -232,11 +240,13 @@ pub struct ExportWorkspace {
 }
 
 impl ExportWorkspace {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         roots: &[PathBuf],
         initial_folder: Option<PathBuf>,
         working_set_files: Vec<PathBuf>,
         edited_paths: HashSet<PathBuf>,
+        photo_edits: HashMap<PathBuf, Vec<VirtualEditSummary>>,
         current_photo: Option<PathBuf>,
         initial: ExportInitialSettings,
         ctx: egui::Context,
@@ -299,12 +309,13 @@ impl ExportWorkspace {
             working_set_files,
             working_set_lookup,
             edited_paths,
+            photo_edits,
             library_selection: Vec::new(),
             current_photo,
             active_quick_scope: QuickScope::AllInWorkingSet,
             center_view: CenterView::QuickScope(QuickScope::AllInWorkingSet),
             user_modified_selection: false,
-            selected: HashSet::new(),
+            selected_edits: HashMap::new(),
             other_folders_expanded: false,
             roots: roots.to_vec(),
             fallback_root,
@@ -345,46 +356,113 @@ impl ExportWorkspace {
         ws
     }
 
+    /// Returns the default Virtual Edit UUID set for `path`:
+    /// - Single-edit or non-RAW photos return an empty set (active edit).
+    /// - Multi-edit photos under `edited_only = true` (`EditedInWorkingSet`)
+    ///   pre-check all non-neutral Virtual Edits (falling back to active).
+    /// - Multi-edit photos under `edited_only = false` (`AllInWorkingSet`,
+    ///   `LibrarySelection`, `CurrentPhoto`, manual tile click) pre-check the
+    ///   active Virtual Edit only.
+    fn default_edit_set(&self, path: &Path, edited_only: bool) -> HashSet<Uuid> {
+        let Some(edits) = self.photo_edits.get(path).filter(|e| e.len() > 1) else {
+            return HashSet::new();
+        };
+        if edited_only {
+            let edited: HashSet<Uuid> = edits
+                .iter()
+                .filter(|edit| edit.is_edited)
+                .map(|edit| edit.id)
+                .collect();
+            if !edited.is_empty() {
+                return edited;
+            }
+        }
+        edits
+            .iter()
+            .find(|edit| edit.is_active)
+            .or_else(|| edits.first())
+            .map(|edit| [edit.id].into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn select_photo_default(&mut self, path: PathBuf, edited_only: bool) {
+        let set = self.default_edit_set(&path, edited_only);
+        self.selected_edits.insert(path, set);
+    }
+
+    fn is_photo_selected(&self, path: &Path) -> bool {
+        self.selected_edits.contains_key(path)
+    }
+
+    fn total_output_count(&self) -> usize {
+        self.selected_edits
+            .iter()
+            .map(|(path, ids)| {
+                let is_multi = self
+                    .photo_edits
+                    .get(path)
+                    .is_some_and(|edits| edits.len() > 1);
+                if is_multi && !ids.is_empty() {
+                    ids.len()
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+
     /// Evaluates the automatic default Quick Scope:
     /// 1. `EditedInWorkingSet` when `edited > 0`
     /// 2. `AllInWorkingSet` when `working_set > 0`
     /// 3. `CurrentPhoto` when Working Set is empty but a photo is open
     /// 4. Empty `AllInWorkingSet` otherwise (Center renders empty recovery).
     fn apply_default_scope(&mut self) {
+        self.selected_edits.clear();
         let edited = self.edited_in_working_set();
         if !edited.is_empty() {
             self.active_quick_scope = QuickScope::EditedInWorkingSet;
             self.center_view = CenterView::QuickScope(QuickScope::EditedInWorkingSet);
-            self.selected = edited.into_iter().collect();
+            for path in edited {
+                self.select_photo_default(path, true);
+            }
         } else if !self.working_set_files.is_empty() {
             self.active_quick_scope = QuickScope::AllInWorkingSet;
             self.center_view = CenterView::QuickScope(QuickScope::AllInWorkingSet);
-            self.selected = self.working_set_files.iter().cloned().collect();
+            let files = self.working_set_files.clone();
+            for path in files {
+                self.select_photo_default(path, false);
+            }
         } else if let Some(photo) = self.current_photo.clone() {
             self.active_quick_scope = QuickScope::CurrentPhoto;
             self.center_view = CenterView::QuickScope(QuickScope::CurrentPhoto);
-            self.selected.clear();
-            self.selected.insert(photo);
+            self.select_photo_default(photo, false);
         } else {
             self.active_quick_scope = QuickScope::AllInWorkingSet;
             self.center_view = CenterView::QuickScope(QuickScope::AllInWorkingSet);
-            self.selected.clear();
         }
     }
 
-    /// Syncs fresh Working Set files and edited flags discovered asynchronously
-    /// by Library's `ThumbWorker` (or after `[× Clear]` filters).
+    /// Syncs fresh Working Set files, edited flags, and Virtual Edit summaries
+    /// discovered asynchronously (or after `[× Clear]` filters).
     ///
     /// When `reset_selection` is false, never overwrites manual user selections.
     pub fn sync_working_set(
         &mut self,
         working_set_files: Vec<PathBuf>,
         edited_paths: HashSet<PathBuf>,
+        photo_edits: HashMap<PathBuf, Vec<VirtualEditSummary>>,
         reset_selection: bool,
     ) {
         self.working_set_lookup = working_set_files.iter().cloned().collect();
         self.working_set_files = working_set_files;
         self.edited_paths = edited_paths;
+        for (path, edits) in photo_edits {
+            if edits.len() > 1 {
+                self.photo_edits.insert(path, edits);
+            } else {
+                self.photo_edits.remove(&path);
+            }
+        }
 
         if reset_selection {
             self.user_modified_selection = false;
@@ -408,7 +486,7 @@ impl ExportWorkspace {
     ///
     /// - Switching to a **different** Quick Scope updates selection:
     ///   - `EditedInWorkingSet` / `AllInWorkingSet` replace only the Working Set
-    ///     subset of `selected` (preserving any extra-folder picks).
+    ///     subset of `selected_edits` (preserving any extra-folder picks).
     ///   - `CurrentPhoto` selects only the active photo.
     /// - Returning from `OtherFolder` to the **already-active** Quick Scope
     ///   restores the center view without overwriting manual per-photo toggles.
@@ -425,29 +503,31 @@ impl ExportWorkspace {
         self.selection_changed_since_completion = true;
         match scope {
             QuickScope::EditedInWorkingSet => {
-                self.selected
-                    .retain(|path| !self.working_set_lookup.contains(path));
+                self.selected_edits
+                    .retain(|path, _| !self.working_set_lookup.contains(path));
                 for path in self.edited_in_working_set() {
-                    self.selected.insert(path);
+                    self.select_photo_default(path, true);
                 }
             }
             QuickScope::AllInWorkingSet => {
-                self.selected
-                    .retain(|path| !self.working_set_lookup.contains(path));
-                for path in &self.working_set_files {
-                    self.selected.insert(path.clone());
+                self.selected_edits
+                    .retain(|path, _| !self.working_set_lookup.contains(path));
+                let files = self.working_set_files.clone();
+                for path in files {
+                    self.select_photo_default(path, false);
                 }
             }
             QuickScope::LibrarySelection => {
-                self.selected.clear();
-                for path in &self.library_selection {
-                    self.selected.insert(path.clone());
+                self.selected_edits.clear();
+                let sel = self.library_selection.clone();
+                for path in sel {
+                    self.select_photo_default(path, false);
                 }
             }
             QuickScope::CurrentPhoto => {
-                self.selected.clear();
+                self.selected_edits.clear();
                 if let Some(photo) = self.current_photo.clone() {
-                    self.selected.insert(photo);
+                    self.select_photo_default(photo, false);
                 }
             }
         }
@@ -472,10 +552,10 @@ impl ExportWorkspace {
 
     /// Clears only selections that were added from outside the active Working Set.
     pub fn clear_extra_folder_selections(&mut self) {
-        let before = self.selected.len();
-        self.selected
-            .retain(|path| self.working_set_lookup.contains(path));
-        if self.selected.len() != before {
+        let before = self.selected_edits.len();
+        self.selected_edits
+            .retain(|path, _| self.working_set_lookup.contains(path));
+        if self.selected_edits.len() != before {
             self.user_modified_selection = true;
             self.selection_changed_since_completion = true;
         }
@@ -594,15 +674,15 @@ impl ExportWorkspace {
     }
 
     fn working_set_selected_count(&self) -> usize {
-        self.selected
-            .iter()
+        self.selected_edits
+            .keys()
             .filter(|path| self.working_set_lookup.contains(*path))
             .count()
     }
 
     fn extra_selected_count(&self) -> usize {
-        self.selected
-            .iter()
+        self.selected_edits
+            .keys()
             .filter(|path| !self.working_set_lookup.contains(*path))
             .count()
     }
@@ -657,7 +737,36 @@ impl ExportWorkspace {
                 });
                 self.extra_thumbs.insert(path, texture);
             }
-            ThumbResponse::Complete { .. } | ThumbResponse::Metadata { .. } => {}
+            ThumbResponse::Metadata {
+                generation,
+                path,
+                sidecar_has_edits,
+                sidecar_edits,
+                ..
+            } => {
+                if generation != self.extra_listing_generation {
+                    return;
+                }
+                if sidecar_has_edits == Some(true) {
+                    self.edited_paths.insert(path.clone());
+                }
+                if let Some(edits) = sidecar_edits {
+                    if edits.len() > 1 {
+                        self.photo_edits.insert(path.clone(), edits);
+                        // If the user already checked this extra-folder photo
+                        // before metadata arrived, seed its active edit ID.
+                        if let Some(set) = self.selected_edits.get(&path) {
+                            if set.is_empty() {
+                                let default_set = self.default_edit_set(&path, false);
+                                self.selected_edits.insert(path, default_set);
+                            }
+                        }
+                    } else {
+                        self.photo_edits.remove(&path);
+                    }
+                }
+            }
+            ThumbResponse::Complete { .. } => {}
         }
     }
 
@@ -680,7 +789,16 @@ impl ExportWorkspace {
         self.extra_files.clear();
         self.extra_listing_state = ListingState::Loading;
         if let Some(worker) = self.extra_worker.as_ref() {
-            worker.request(folder, self.extra_listing_generation);
+            worker.request_with_options(
+                folder,
+                self.extra_listing_generation,
+                ListingOptions {
+                    include_subfolders: true,
+                    images_only: true,
+                    raw_only: false,
+                    include_metadata: true,
+                },
+            );
         } else {
             self.extra_listing_state = ListingState::Failed("thumbnail worker unavailable".into());
         }
@@ -858,14 +976,31 @@ impl ExportWorkspace {
 
     fn build_start_request(&mut self) -> Option<ExportStartRequest> {
         let settings = self.settings()?;
-        if self.selected.is_empty() {
+        if self.selected_edits.is_empty() {
             return None;
         }
-        let mut files: Vec<PathBuf> = self.selected.iter().cloned().collect();
-        files.sort();
+        let mut paths: Vec<PathBuf> = self.selected_edits.keys().cloned().collect();
+        paths.sort();
+        let targets: Vec<ExportTarget> = paths
+            .into_iter()
+            .map(|source| {
+                let edit_ids = match (
+                    self.photo_edits.get(&source).filter(|e| e.len() > 1),
+                    self.selected_edits.get(&source),
+                ) {
+                    (Some(edits), Some(chosen)) if !chosen.is_empty() => edits
+                        .iter()
+                        .filter(|edit| chosen.contains(&edit.id))
+                        .map(|edit| edit.id)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                ExportTarget { source, edit_ids }
+            })
+            .collect();
         self.last_completion = None;
         self.selection_changed_since_completion = false;
-        Some(ExportStartRequest { files, settings })
+        Some(ExportStartRequest { targets, settings })
     }
 
     fn destination_preview_text(&self) -> Option<String> {
@@ -875,8 +1010,8 @@ impl ExportWorkspace {
             None => {
                 let sub = settings.validated_subfolder().ok().flatten();
                 let mut parents = self
-                    .selected
-                    .iter()
+                    .selected_edits
+                    .keys()
                     .filter_map(|file| file.parent().map(Path::to_path_buf));
                 let first_parent = parents.next();
                 let single_parent =
@@ -1235,7 +1370,7 @@ pub fn show_grid(
     let empty_working_set_state = matches!(ws.center_view, CenterView::QuickScope(_))
         && ws.working_set_files.is_empty()
         && ws.current_photo.is_none()
-        && ws.selected.is_empty();
+        && ws.selected_edits.is_empty();
 
     if empty_working_set_state {
         if summary.source_label.is_some() {
@@ -1271,20 +1406,20 @@ pub fn show_grid(
 
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let has_any_selected = !ws.selected.is_empty();
+            let has_any_selected = !ws.selected_edits.is_empty();
             if ui
                 .add_enabled(has_any_selected, egui::Button::new("Clear all").small())
                 .on_hover_text("Clear selected photos across Working Set and other folders")
                 .clicked()
             {
-                ws.selected.clear();
+                ws.selected_edits.clear();
                 ws.user_modified_selection = true;
                 ws.selection_changed_since_completion = true;
             }
 
             let view_selected_count = visible_files
                 .iter()
-                .filter(|file| ws.selected.contains(*file))
+                .filter(|file| ws.is_photo_selected(file))
                 .count();
             let deselect_label = if in_other_folder {
                 "Deselect folder"
@@ -1299,7 +1434,7 @@ pub fn show_grid(
                 .clicked()
             {
                 for file in &visible_files {
-                    ws.selected.remove(file);
+                    ws.selected_edits.remove(file);
                 }
                 ws.user_modified_selection = true;
                 ws.selection_changed_since_completion = true;
@@ -1314,8 +1449,14 @@ pub fn show_grid(
                 )
                 .clicked()
             {
+                let edited_only = matches!(
+                    ws.center_view,
+                    CenterView::QuickScope(QuickScope::EditedInWorkingSet)
+                );
                 for file in &visible_files {
-                    ws.selected.insert(file.clone());
+                    if !ws.is_photo_selected(file) {
+                        ws.select_photo_default(file.clone(), edited_only);
+                    }
                 }
                 ws.user_modified_selection = true;
                 ws.selection_changed_since_completion = true;
@@ -1428,13 +1569,20 @@ pub fn show_grid(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let mut toggled: Option<PathBuf> = None;
+            let mut edit_update: Option<(PathBuf, Option<HashSet<Uuid>>)> = None;
             let spacing = egui::vec2(8.0, 8.0);
             ui.spacing_mut().item_spacing = spacing;
             let layout = grid_layout(ui.available_width(), spacing.x);
             for row in visible_files.chunks(layout.columns) {
                 ui.horizontal(|ui| {
                     for file in row {
-                        let selected = ws.selected.contains(file);
+                        let selected = ws.is_photo_selected(file);
+                        let chosen_edits = ws.selected_edits.get(file);
+                        let multi_edits = ws
+                            .photo_edits
+                            .get(file)
+                            .filter(|edits| edits.len() > 1)
+                            .map(Vec::as_slice);
                         let thumb = if in_other_folder {
                             ws.extra_thumbs
                                 .get(file)
@@ -1445,15 +1593,38 @@ pub fn show_grid(
                                 .or_else(|| ws.extra_thumbs.get(file))
                         };
                         let edited = show_edited_badge && ws.is_edited(file);
-                        if grid_cell(ui, file, thumb, selected, edited, layout.cell_edge) {
+                        let cell_res = grid_cell(
+                            ui,
+                            file,
+                            thumb,
+                            selected,
+                            edited,
+                            multi_edits,
+                            chosen_edits,
+                            layout.cell_edge,
+                        );
+                        if let Some(next_edits) = cell_res.updated_edits {
+                            edit_update = Some((file.clone(), next_edits));
+                        } else if cell_res.toggled {
                             toggled = Some(file.clone());
                         }
                     }
                 });
             }
-            if let Some(file) = toggled {
-                if !ws.selected.remove(&file) {
-                    ws.selected.insert(file);
+            if let Some((file, next_edits)) = edit_update {
+                match next_edits {
+                    Some(ids) if !ids.is_empty() => {
+                        ws.selected_edits.insert(file, ids);
+                    }
+                    _ => {
+                        ws.selected_edits.remove(&file);
+                    }
+                }
+                ws.user_modified_selection = true;
+                ws.selection_changed_since_completion = true;
+            } else if let Some(file) = toggled {
+                if ws.selected_edits.remove(&file).is_none() {
+                    ws.select_photo_default(file, false);
                 }
                 ws.user_modified_selection = true;
                 ws.selection_changed_since_completion = true;
@@ -1463,19 +1634,29 @@ pub fn show_grid(
     action
 }
 
+#[derive(Default)]
+struct GridCellOutcome {
+    toggled: bool,
+    updated_edits: Option<Option<HashSet<Uuid>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn grid_cell(
     ui: &mut egui::Ui,
     file: &Path,
     thumb: Option<&Option<egui::TextureHandle>>,
     selected: bool,
     edited: bool,
+    multi_edits: Option<&[VirtualEditSummary]>,
+    chosen_edits: Option<&HashSet<Uuid>>,
     cell_edge: f32,
-) -> bool {
+) -> GridCellOutcome {
     let cell_size = egui::vec2(
         cell_edge,
         cell_edge + CELL_LABEL_HEIGHT + ui.spacing().item_spacing.y,
     );
     ui.allocate_ui_with_layout(cell_size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        let mut outcome = GridCellOutcome::default();
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(cell_edge, cell_edge), egui::Sense::click());
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1550,13 +1731,167 @@ fn grid_cell(
             );
         }
 
+        // Bottom-right clickable Virtual Edits pill ("2/3 edits" + vector triangle) for multi-edit photos.
+        let mut pill_clicked = false;
+        if let Some(edits) = multi_edits {
+            let total_edits = edits.len();
+            let chosen_count = if selected {
+                chosen_edits
+                    .map(|set| edits.iter().filter(|e| set.contains(&e.id)).count())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(1)
+            } else {
+                0
+            };
+            let pill_label = if selected {
+                format!("{chosen_count}/{total_edits} edits")
+            } else {
+                format!("{total_edits} edits")
+            };
+            let font = egui::FontId::proportional(10.5);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(pill_label, font, egui::Color32::WHITE);
+            let tri_space = 9.0;
+            let pill_size = egui::vec2(galley.size().x + tri_space + 10.0, 18.0);
+            let pill_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    rect.max.x - pill_size.x - 4.0,
+                    rect.max.y - pill_size.y - 4.0,
+                ),
+                pill_size,
+            );
+            let pill_resp = ui
+                .interact(
+                    pill_rect,
+                    ui.make_persistent_id(("export-edit-pill", file)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Choose which Virtual Edits of this photo to export");
+            if pill_resp.clicked() {
+                pill_clicked = true;
+            }
+            let pill_bg = if pill_resp.hovered() {
+                egui::Color32::from_rgba_unmultiplied(40, 110, 190, 230)
+            } else if selected {
+                egui::Color32::from_rgba_unmultiplied(24, 68, 122, 215)
+            } else {
+                egui::Color32::from_black_alpha(185)
+            };
+            let painter = ui.painter();
+            painter.rect_filled(pill_rect, 4.0, pill_bg);
+            let text_x = pill_rect.left() + 5.0;
+            let text_w = galley.size().x;
+            painter.galley(
+                egui::pos2(text_x, pill_rect.center().y - galley.size().y * 0.5),
+                galley,
+                egui::Color32::WHITE,
+            );
+            crate::ui::icons::paint_disclosure_triangle(
+                painter,
+                egui::pos2(text_x + text_w + 5.5, pill_rect.center().y),
+                true,
+                egui::Color32::WHITE,
+            );
+
+            egui::Popup::from_toggle_button_response(&pill_resp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(185.0);
+                    ui.set_max_width(260.0);
+                    let mut current: HashSet<Uuid> = if selected {
+                        chosen_edits.cloned().unwrap_or_default()
+                    } else {
+                        HashSet::new()
+                    };
+                    if selected && current.is_empty() {
+                        if let Some(active) = edits.iter().find(|e| e.is_active).or(edits.first()) {
+                            current.insert(active.id);
+                        }
+                    }
+                    let mut changed = false;
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Virtual Edits").small().strong());
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.small_button("Active").clicked() {
+                                    current.clear();
+                                    if let Some(active) =
+                                        edits.iter().find(|e| e.is_active).or(edits.first())
+                                    {
+                                        current.insert(active.id);
+                                    }
+                                    changed = true;
+                                }
+                                let any_edited = edits.iter().any(|e| e.is_edited);
+                                if ui
+                                    .add_enabled(any_edited, egui::Button::new("Edited").small())
+                                    .clicked()
+                                {
+                                    current = edits
+                                        .iter()
+                                        .filter(|e| e.is_edited)
+                                        .map(|e| e.id)
+                                        .collect();
+                                    changed = true;
+                                }
+                                if ui.small_button("All").clicked() {
+                                    current = edits.iter().map(|e| e.id).collect();
+                                    changed = true;
+                                }
+                            },
+                        );
+                    });
+                    ui.separator();
+
+                    for edit in edits {
+                        let mut checked = current.contains(&edit.id);
+                        let mut row_label = edit.name.clone();
+                        if edit.is_active {
+                            row_label.push_str(" (active)");
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut checked, &row_label).changed() {
+                                if checked {
+                                    current.insert(edit.id);
+                                } else {
+                                    current.remove(&edit.id);
+                                }
+                                changed = true;
+                            }
+                            if edit.is_edited {
+                                ui.label(
+                                    egui::RichText::new("•")
+                                        .color(ui.visuals().selection.stroke.color),
+                                )
+                                .on_hover_text("Has adjustments");
+                            }
+                        });
+                    }
+
+                    if changed {
+                        outcome.updated_edits = if current.is_empty() {
+                            Some(None)
+                        } else {
+                            Some(Some(current))
+                        };
+                    }
+                });
+        }
+
         let name = short_filename(file);
         ui.add_sized(
             egui::vec2(cell_edge, CELL_LABEL_HEIGHT),
             egui::Label::new(egui::RichText::new(&name).small()).truncate(),
         )
         .on_hover_text(name);
-        response.clicked()
+        if !pill_clicked && response.clicked() {
+            outcome.toggled = true;
+        }
+        outcome
     })
     .inner
 }
@@ -2066,42 +2401,46 @@ pub fn show_footer(
                 }
             }
         } else {
-            let selected_total = ws.selected.len();
+            let selected_photos = ws.selected_edits.len();
+            let output_files = ws.total_output_count();
             let in_ws = ws.working_set_selected_count();
             let extra = ws.extra_selected_count();
-            let count_text = if extra > 0 && in_ws > 0 {
-                format!("{selected_total} selected ({in_ws} in Working Set · {extra} from other folders)")
+            let count_text = if output_files > selected_photos {
+                let photo_noun = if selected_photos == 1 { "photo" } else { "photos" };
+                format!("{output_files} exports from {selected_photos} {photo_noun}")
+            } else if extra > 0 && in_ws > 0 {
+                format!("{selected_photos} selected ({in_ws} in Working Set · {extra} from other folders)")
             } else if matches!(ws.center_view, CenterView::OtherFolder(_)) {
                 let in_folder = ws
                     .extra_files
                     .iter()
-                    .filter(|file| ws.selected.contains(*file))
+                    .filter(|file| ws.is_photo_selected(file))
                     .count();
-                format!("{selected_total} selected ({in_folder} in this folder)")
+                format!("{selected_photos} selected ({in_folder} in this folder)")
             } else {
-                let noun = if selected_total == 1 { "photo" } else { "photos" };
-                format!("{selected_total} {noun} selected")
+                let noun = if selected_photos == 1 { "photo" } else { "photos" };
+                format!("{selected_photos} {noun} selected")
             };
             ui.label(egui::RichText::new(count_text).weak());
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let selected_count = ws.selected.len();
+            let output_count = ws.total_output_count();
             let settings_valid = ws.settings().is_some();
-            let export_enabled = settings_valid && selected_count > 0;
-            let button_label = if selected_count > 0 {
-                format!("Export ({selected_count})")
+            let export_enabled = settings_valid && output_count > 0;
+            let button_label = if output_count > 0 {
+                format!("Export ({output_count})")
             } else {
                 "Export".to_string()
             };
-            let tooltip = if selected_count == 0 {
+            let tooltip = if output_count == 0 {
                 "Select one or more photos to export".to_string()
             } else if !settings_valid {
                 "Choose a valid destination folder and subfolder name".to_string()
             } else if let Some(dest) = ws.destination_preview_text() {
-                format!("Export {selected_count} JPEG(s) to {dest}")
+                format!("Export {output_count} JPEG(s) to {dest}")
             } else {
-                format!("Export {selected_count} JPEG(s)")
+                format!("Export {output_count} JPEG(s)")
             };
             let visuals = ui.visuals();
             let button = egui::Button::new(egui::RichText::new(button_label).strong()).fill(
@@ -2205,12 +2544,16 @@ mod tests {
             Some(dir.clone()),
             vec![a.clone(), b.clone()],
             edited,
+            HashMap::new(),
             Some(b.clone()),
             default_initial_settings(Some(dir.clone())),
             ctx.clone(),
         );
         assert_eq!(ws.active_quick_scope, QuickScope::EditedInWorkingSet);
-        assert_eq!(ws.selected, [a.clone()].into_iter().collect());
+        assert_eq!(
+            ws.selected_edits.keys().cloned().collect::<HashSet<_>>(),
+            [a.clone()].into_iter().collect()
+        );
 
         // 2. Edited == 0 && Working Set > 0 -> pre-checks AllInWorkingSet.
         let ws = ExportWorkspace::open(
@@ -2218,12 +2561,16 @@ mod tests {
             Some(dir.clone()),
             vec![a.clone(), b.clone()],
             HashSet::new(),
+            HashMap::new(),
             Some(b.clone()),
             default_initial_settings(Some(dir.clone())),
             ctx.clone(),
         );
         assert_eq!(ws.active_quick_scope, QuickScope::AllInWorkingSet);
-        assert_eq!(ws.selected, [a.clone(), b.clone()].into_iter().collect());
+        assert_eq!(
+            ws.selected_edits.keys().cloned().collect::<HashSet<_>>(),
+            [a.clone(), b.clone()].into_iter().collect()
+        );
 
         // 3. Empty Working Set + Current photo -> pre-checks CurrentPhoto.
         let ws = ExportWorkspace::open(
@@ -2231,12 +2578,16 @@ mod tests {
             Some(dir.clone()),
             Vec::new(),
             HashSet::new(),
+            HashMap::new(),
             Some(b.clone()),
             default_initial_settings(Some(dir.clone())),
             ctx.clone(),
         );
         assert_eq!(ws.active_quick_scope, QuickScope::CurrentPhoto);
-        assert_eq!(ws.selected, [b.clone()].into_iter().collect());
+        assert_eq!(
+            ws.selected_edits.keys().cloned().collect::<HashSet<_>>(),
+            [b.clone()].into_iter().collect()
+        );
 
         // 4. Empty Working Set + no Current photo -> empty selection.
         let ws = ExportWorkspace::open(
@@ -2244,11 +2595,12 @@ mod tests {
             Some(dir.clone()),
             Vec::new(),
             HashSet::new(),
+            HashMap::new(),
             None,
             default_initial_settings(Some(dir.clone())),
             ctx,
         );
-        assert!(ws.selected.is_empty());
+        assert!(ws.selected_edits.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2271,6 +2623,7 @@ mod tests {
             Some(dir.clone()),
             vec![a.clone(), b.clone()],
             [a.clone()].into_iter().collect(),
+            HashMap::new(),
             Some(b.clone()),
             default_initial_settings(Some(dir.clone())),
             egui::Context::default(),
@@ -2278,8 +2631,8 @@ mod tests {
 
         // Simulate adding a photo from another folder and manually unchecking `a`.
         ws.center_view = CenterView::OtherFolder(dir.clone());
-        ws.selected.insert(extra.clone());
-        ws.selected.remove(&a);
+        ws.select_photo_default(extra.clone(), false);
+        ws.selected_edits.remove(&a);
         assert_eq!(ws.extra_selected_count(), 1);
 
         // Clicking back on the already-active Quick Scope preserves manual unchecks + extra.
@@ -2288,23 +2641,29 @@ mod tests {
             ws.center_view,
             CenterView::QuickScope(QuickScope::EditedInWorkingSet)
         );
-        assert!(!ws.selected.contains(&a));
-        assert!(ws.selected.contains(&extra));
+        assert!(!ws.is_photo_selected(&a));
+        assert!(ws.is_photo_selected(&extra));
 
         // Switching to AllInWorkingSet selects all Working Set photos + preserves extra.
         ws.select_quick_scope(QuickScope::AllInWorkingSet);
         assert_eq!(
-            ws.selected,
+            ws.selected_edits.keys().cloned().collect::<HashSet<_>>(),
             [a.clone(), b.clone(), extra.clone()].into_iter().collect()
         );
 
         // Switching to EditedInWorkingSet drops unedited WS photo `b`, keeps `a` + `extra`.
         ws.select_quick_scope(QuickScope::EditedInWorkingSet);
-        assert_eq!(ws.selected, [a.clone(), extra.clone()].into_iter().collect());
+        assert_eq!(
+            ws.selected_edits.keys().cloned().collect::<HashSet<_>>(),
+            [a.clone(), extra.clone()].into_iter().collect()
+        );
 
         // Switching to CurrentPhoto selects strictly the current photo (`b`).
         ws.select_quick_scope(QuickScope::CurrentPhoto);
-        assert_eq!(ws.selected, [b.clone()].into_iter().collect());
+        assert_eq!(
+            ws.selected_edits.keys().cloned().collect::<HashSet<_>>(),
+            [b.clone()].into_iter().collect()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2325,40 +2684,53 @@ mod tests {
             Some(dir.clone()),
             vec![a.clone(), b.clone()],
             HashSet::new(),
+            HashMap::new(),
             None,
             default_initial_settings(Some(dir.clone())),
             egui::Context::default(),
         );
         assert_eq!(ws.active_quick_scope, QuickScope::AllInWorkingSet);
-        assert_eq!(ws.selected.len(), 2);
+        assert_eq!(ws.selected_edits.len(), 2);
 
         // Async metadata scan discovers `a` is edited -> auto-upgrades to EditedInWorkingSet.
         ws.sync_working_set(
             vec![a.clone(), b.clone()],
             [a.clone()].into_iter().collect(),
+            HashMap::new(),
             false,
         );
         assert_eq!(ws.active_quick_scope, QuickScope::EditedInWorkingSet);
-        assert_eq!(ws.selected, [a.clone()].into_iter().collect());
+        assert_eq!(
+            ws.selected_edits.keys().cloned().collect::<HashSet<_>>(),
+            [a.clone()].into_iter().collect()
+        );
 
         // Once the user manually changes scope, subsequent async scans keep their selection.
         ws.select_quick_scope(QuickScope::AllInWorkingSet);
         ws.sync_working_set(
             vec![a.clone(), b.clone()],
             [a.clone()].into_iter().collect(),
+            HashMap::new(),
             false,
         );
         assert_eq!(ws.active_quick_scope, QuickScope::AllInWorkingSet);
-        assert_eq!(ws.selected, [a.clone(), b.clone()].into_iter().collect());
+        assert_eq!(
+            ws.selected_edits.keys().cloned().collect::<HashSet<_>>(),
+            [a.clone(), b.clone()].into_iter().collect()
+        );
 
         // Explicit reset (e.g., clicking [× Clear] filters) re-evaluates default cleanly.
         ws.sync_working_set(
             vec![a.clone(), b.clone()],
             [a.clone()].into_iter().collect(),
+            HashMap::new(),
             true,
         );
         assert_eq!(ws.active_quick_scope, QuickScope::EditedInWorkingSet);
-        assert_eq!(ws.selected, [a.clone()].into_iter().collect());
+        assert_eq!(
+            ws.selected_edits.keys().cloned().collect::<HashSet<_>>(),
+            [a.clone()].into_iter().collect()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2404,6 +2776,7 @@ mod tests {
                     Some(dir.clone()),
                     Vec::new(),
                     HashSet::new(),
+                    HashMap::new(),
                     None,
                     ExportInitialSettings {
                         dest_dir: Some(dir.clone()),
@@ -2490,6 +2863,7 @@ mod tests {
             Some(dir.clone()),
             vec![a.clone(), b.clone(), c.clone()],
             HashSet::new(),
+            HashMap::new(),
             Some(a.clone()),
             ExportInitialSettings {
                 dest_dir: Some(dir.clone()),
@@ -2506,10 +2880,79 @@ mod tests {
         ws.set_library_selection(vec![b.clone(), c.clone()]);
         ws.select_quick_scope(QuickScope::LibrarySelection);
         assert_eq!(ws.working_set_files.len(), 3);
-        assert_eq!(ws.selected.len(), 2);
-        assert!(ws.selected.contains(&b));
-        assert!(ws.selected.contains(&c));
-        assert!(!ws.selected.contains(&a));
+        assert_eq!(ws.selected_edits.len(), 2);
+        assert!(ws.is_photo_selected(&b));
+        assert!(ws.is_photo_selected(&c));
+        assert!(!ws.is_photo_selected(&a));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_edit_default_selection_checks_all_edited_under_edited_scope_and_active_otherwise() {
+        let dir =
+            std::env::temp_dir().join(format!("lowlab-export-multiedit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.nef");
+        fs::write(&a, b"raw").unwrap();
+
+        let e_default = Uuid::new_v4();
+        let e_bw = Uuid::new_v4();
+        let e_blank = Uuid::new_v4();
+        let mut photo_edits = HashMap::new();
+        photo_edits.insert(
+            a.clone(),
+            vec![
+                VirtualEditSummary {
+                    id: e_default,
+                    name: "Default".to_string(),
+                    is_active: false,
+                    is_edited: true,
+                },
+                VirtualEditSummary {
+                    id: e_bw,
+                    name: "B&W".to_string(),
+                    is_active: true,
+                    is_edited: true,
+                },
+                VirtualEditSummary {
+                    id: e_blank,
+                    name: "Blank".to_string(),
+                    is_active: false,
+                    is_edited: false,
+                },
+            ],
+        );
+
+        let mut ws = ExportWorkspace::open(
+            std::slice::from_ref(&dir),
+            Some(dir.clone()),
+            vec![a.clone()],
+            [a.clone()].into_iter().collect(),
+            photo_edits,
+            Some(a.clone()),
+            default_initial_settings(Some(dir.clone())),
+            egui::Context::default(),
+        );
+        // Under EditedInWorkingSet: both edited edits (Default + B&W) are checked; Blank is not.
+        assert_eq!(ws.active_quick_scope, QuickScope::EditedInWorkingSet);
+        assert_eq!(ws.total_output_count(), 2);
+        let req = ws.build_start_request().expect("request");
+        assert_eq!(req.targets.len(), 1);
+        assert_eq!(req.targets[0].edit_ids, vec![e_default, e_bw]);
+
+        // Switching to AllInWorkingSet checks active edit (B&W) only.
+        ws.select_quick_scope(QuickScope::AllInWorkingSet);
+        assert_eq!(ws.total_output_count(), 1);
+        let req = ws.build_start_request().expect("request");
+        assert_eq!(req.targets[0].edit_ids, vec![e_bw]);
+
+        // Switching to CurrentPhoto checks active edit (B&W) only.
+        ws.select_quick_scope(QuickScope::CurrentPhoto);
+        assert_eq!(ws.total_output_count(), 1);
+        let req = ws.build_start_request().expect("request");
+        assert_eq!(req.targets[0].edit_ids, vec![e_bw]);
 
         let _ = fs::remove_dir_all(&dir);
     }

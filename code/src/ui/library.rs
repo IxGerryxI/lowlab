@@ -26,7 +26,7 @@ pub use crate::core::library_query::{
 };
 use crate::core::loader::{self, ImageMetadata};
 use crate::core::settings::LibrarySort;
-use crate::core::sidecar::{self, CullFlag, GpsOverride};
+use crate::core::sidecar::{self, CullFlag, GpsOverride, VirtualEditSummary};
 use crate::core::stack_worker::StackMode;
 use crate::core::thumb_worker::{ListingOptions, ThumbImage, ThumbResponse, ThumbWorker};
 use crate::ui::icons;
@@ -187,6 +187,18 @@ pub enum LibraryAction {
     },
     OpenBatchPresetPicker(Vec<PathBuf>),
     RequestResetEdits(Vec<PathBuf>),
+    SelectVirtualEdit {
+        path: PathBuf,
+        edit_id: Uuid,
+    },
+    OpenVirtualEditInDevelop {
+        path: PathBuf,
+        edit_id: Uuid,
+    },
+    CreateVirtualEdit {
+        paths: Vec<PathBuf>,
+        duplicate: bool,
+    },
     OpenStackDialog {
         mode: StackMode,
         paths: Vec<PathBuf>,
@@ -288,12 +300,19 @@ pub struct LibraryState {
     sidecar_rating_overrides: HashMap<PathBuf, Option<u8>>,
     sidecar_cull_overrides: HashMap<PathBuf, CullFlag>,
     sidecar_has_edits: HashMap<PathBuf, bool>,
+    sidecar_edits: HashMap<PathBuf, Vec<VirtualEditSummary>>,
     sidecar_gps_overrides: HashMap<PathBuf, Option<GpsOverride>>,
     sidecar_groups: HashMap<PathBuf, GroupMembership>,
     expanded_groups: HashSet<Uuid>,
     has_gps: HashMap<PathBuf, bool>,
     sidecar_errors: HashMap<PathBuf, String>,
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// Desired active-edit thumbnail key per photo (`Some((edit_id, hash))` for
+    /// non-neutral active edits, `None` for neutral/base thumbnails).
+    active_edit_keys: HashMap<PathBuf, Option<(Uuid, i64)>>,
+    /// Thumbnail key currently uploaded in `thumbs` for each photo, enabling
+    /// flicker-free refreshes without evicting the old GPU texture first.
+    loaded_thumb_keys: HashMap<PathBuf, Option<(Uuid, i64)>>,
     pending_deletes: HashSet<PathBuf>,
     visible_files: Vec<PathBuf>,
     display_slots: Vec<DisplaySlot>,
@@ -355,12 +374,15 @@ impl LibraryState {
             sidecar_rating_overrides: HashMap::new(),
             sidecar_cull_overrides: HashMap::new(),
             sidecar_has_edits: HashMap::new(),
+            sidecar_edits: HashMap::new(),
             sidecar_gps_overrides: HashMap::new(),
             sidecar_groups: HashMap::new(),
             expanded_groups: HashSet::new(),
             has_gps: HashMap::new(),
             sidecar_errors: HashMap::new(),
             thumbs: HashMap::new(),
+            active_edit_keys: HashMap::new(),
+            loaded_thumb_keys: HashMap::new(),
             pending_deletes: HashSet::new(),
             visible_files: Vec::new(),
             display_slots: Vec::new(),
@@ -1137,6 +1159,47 @@ impl LibraryState {
         }
     }
 
+    pub fn apply_sidecar_edits(
+        &mut self,
+        path: &Path,
+        edits: Vec<VirtualEditSummary>,
+        has_edits: bool,
+    ) {
+        let prev_edited = self.sidecar_has_edits.insert(path.to_path_buf(), has_edits);
+        let prev_count = self.edit_count(path);
+        let next_count = edits.len().max(1);
+        if edits.len() > 1 {
+            self.sidecar_edits.insert(path.to_path_buf(), edits);
+        } else {
+            self.sidecar_edits.remove(path);
+        }
+        if prev_edited != Some(has_edits) || prev_count != next_count {
+            self.files_dirty = true;
+        }
+    }
+
+    pub fn virtual_edits(&self, path: &Path) -> Option<&[VirtualEditSummary]> {
+        self.sidecar_edits
+            .get(path)
+            .filter(|edits| edits.len() > 1)
+            .map(Vec::as_slice)
+    }
+
+    pub fn edit_count(&self, path: &Path) -> usize {
+        self.sidecar_edits
+            .get(path)
+            .map_or(1, |edits| edits.len().max(1))
+    }
+
+    /// Snapshot of per-photo Virtual Edit summaries (`>1` edit) for `ExportWorkspace`.
+    pub fn snapshot_virtual_edits(&self) -> HashMap<PathBuf, Vec<VirtualEditSummary>> {
+        self.sidecar_edits
+            .iter()
+            .filter(|(_, edits)| edits.len() > 1)
+            .map(|(path, edits)| (path.clone(), edits.clone()))
+            .collect()
+    }
+
     pub fn apply_sidecar_group(
         &mut self,
         path: &Path,
@@ -1186,6 +1249,60 @@ impl LibraryState {
         self.thumbs.get(path).and_then(Clone::clone)
     }
 
+    pub fn current_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Updates the desired active-edit thumbnail key for `path` without
+    /// evicting its existing GPU texture. Returns `true` if the currently
+    /// loaded thumbnail key does not match `key` and should be refreshed.
+    pub fn set_active_edit_key(&mut self, path: &Path, key: Option<(Uuid, i64)>) -> bool {
+        self.active_edit_keys.insert(path.to_path_buf(), key);
+        self.loaded_thumb_keys.get(path) != Some(&key)
+    }
+
+    /// Uploads a rendered active-edit thumbnail directly into `thumbs` (used by
+    /// Develop zero-decode capture and `EditThumbWorker`), guarding against
+    /// stale edits when the photo's active edit has already moved on.
+    pub fn apply_rendered_edit_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        edit_id: Uuid,
+        adjustments_hash: i64,
+        thumb: &ThumbImage,
+    ) {
+        let key = Some((edit_id, adjustments_hash));
+        if let Some(expected) = self.active_edit_keys.get(path) {
+            if *expected != key {
+                return;
+            }
+        }
+        let texture = ctx.load_texture(
+            format!("lowlab-library-thumb:{}", path.display()),
+            egui::ColorImage::from_rgb(thumb.size, &thumb.rgb8),
+            egui::TextureOptions::LINEAR,
+        );
+        self.thumbs.insert(path.to_path_buf(), Some(texture));
+        self.loaded_thumb_keys.insert(path.to_path_buf(), key);
+        ctx.request_repaint();
+    }
+
+    /// Re-requests thumbnails from `IndexWorker` for specific paths in the
+    /// current listing without evicting their visible textures first.
+    pub fn request_thumb_refresh_for_paths(&self, paths: Vec<PathBuf>) {
+        let Some(handle) = self.index_handle.as_ref() else {
+            return;
+        };
+        let relevant: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| self.active_edit_keys.contains_key(p) || self.thumbs.contains_key(p))
+            .collect();
+        if !relevant.is_empty() {
+            handle.request_thumbnails(self.generation, relevant);
+        }
+    }
+
     /// Applies an `IndexUpdate::QueryResult` produced by `IndexWorker`.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_index_query(
@@ -1217,10 +1334,12 @@ impl LibraryState {
         self.sidecar_rating_overrides.clear();
         self.sidecar_cull_overrides.clear();
         self.sidecar_has_edits.clear();
+        self.sidecar_edits.clear();
         self.sidecar_gps_overrides.clear();
         self.sidecar_groups.clear();
         self.has_gps.clear();
         self.sidecar_errors.clear();
+        self.active_edit_keys.clear();
         self.offline_paths = offline_paths;
         self.missing_collection_files =
             if matches!(self.source, LibrarySource::Collection { .. }) {
@@ -1239,7 +1358,18 @@ impl LibraryState {
         let mut thumbs_to_fetch = Vec::new();
         for row in rows {
             let path = row.path;
-            if !self.thumbs.contains_key(&path) {
+            let desired_key = match (
+                row.active_edit_id,
+                row.active_edit_is_edited,
+                row.active_edit_hash,
+            ) {
+                (Some(edit_id), true, hash) if hash != 0 => Some((edit_id, hash)),
+                _ => None,
+            };
+            self.active_edit_keys.insert(path.clone(), desired_key);
+            if !self.thumbs.contains_key(&path)
+                || self.loaded_thumb_keys.get(&path) != Some(&desired_key)
+            {
                 thumbs_to_fetch.push(path.clone());
             }
             self.files.push(path.clone());
@@ -1249,6 +1379,9 @@ impl LibraryState {
             self.sidecar_cull_overrides
                 .insert(path.clone(), row.cull_flag);
             self.sidecar_has_edits.insert(path.clone(), row.has_edits);
+            if row.edits.len() > 1 {
+                self.sidecar_edits.insert(path.clone(), row.edits);
+            }
             self.sidecar_gps_overrides
                 .insert(path.clone(), row.gps_override);
             if let Some(gid) = row.group_id {
@@ -1292,8 +1425,18 @@ impl LibraryState {
         generation: u64,
         path: PathBuf,
         image: Option<ThumbImage>,
+        rendered_key: Option<(Uuid, i64)>,
     ) {
         if generation != self.generation {
+            return;
+        }
+        let desired_key = self.active_edit_keys.get(&path).copied().flatten();
+        if desired_key.is_some()
+            && rendered_key.is_none()
+            && self.loaded_thumb_keys.get(&path) == Some(&desired_key)
+        {
+            // Already displaying the up-to-date rendered edit thumbnail; do
+            // not regress to a stale base thumbnail.
             return;
         }
         self.thumbs.insert(
@@ -1306,6 +1449,7 @@ impl LibraryState {
                 )
             }),
         );
+        self.loaded_thumb_keys.insert(path, rendered_key);
         ctx.request_repaint();
     }
 
@@ -1403,6 +1547,7 @@ impl LibraryState {
                     sidecar_rating_override,
                     sidecar_cull,
                     sidecar_has_edits,
+                    sidecar_edits,
                     sidecar_gps_override,
                     sidecar_group_id,
                     sidecar_group_cover,
@@ -1431,6 +1576,14 @@ impl LibraryState {
                     if let Some(edited) = sidecar_has_edits {
                         self.sidecar_has_edits.insert(path.clone(), edited);
                         outcome.edits_changed = true;
+                    }
+                    if let Some(edits) = sidecar_edits {
+                        if edits.len() > 1 {
+                            self.sidecar_edits.insert(path.clone(), edits);
+                            outcome.edits_changed = true;
+                        } else {
+                            self.sidecar_edits.remove(&path);
+                        }
                     }
                     if let Some(gps_override) = sidecar_gps_override {
                         self.sidecar_gps_overrides
@@ -2638,10 +2791,13 @@ impl LibraryState {
         self.files.retain(|file| file != path);
         self.visible_files.retain(|file| file != path);
         self.thumbs.remove(path);
+        self.active_edit_keys.remove(path);
+        self.loaded_thumb_keys.remove(path);
         self.metadata.remove(path);
         self.sidecar_rating_overrides.remove(path);
         self.sidecar_cull_overrides.remove(path);
         self.sidecar_has_edits.remove(path);
+        self.sidecar_edits.remove(path);
         self.sidecar_gps_overrides.remove(path);
         self.sidecar_groups.remove(path);
         self.has_gps.remove(path);
@@ -2676,9 +2832,10 @@ impl LibraryState {
                     && self
                         .cull_filter
                         .matches(self.sidecar_cull_overrides.get(*path).copied())
-                    && self
-                        .edited_filter
-                        .matches(self.sidecar_has_edits.get(*path).copied())
+                    && self.edited_filter.matches(
+                        self.sidecar_has_edits.get(*path).copied(),
+                        Some(self.edit_count(path)),
+                    )
                     && self.gps_filter.matches(self.has_gps.get(*path).copied())
                     && matches_metadata_filters(
                         self.metadata.get(*path),
@@ -3009,13 +3166,126 @@ impl LibraryState {
                         );
                     }
 
-                    // Bottom-left: icon-only Edited SVG badge. Bottom-right: compact star pill.
+                    // Bottom-left: icon-only Edited SVG badge + clickable Virtual Edit count pill.
+                    // Bottom-right: compact star pill.
                     let edited = self.is_edited(&path);
                     let display_rating = self
                         .effective_rating(&path)
                         .filter(|r| (1..=5).contains(r));
                     if edited {
                         icons::paint_edited_badge(ui, rect);
+                    }
+                    if let Some(edits) = self.virtual_edits(&path).map(|e| e.to_vec()) {
+                        let count = edits.len();
+                        let active_name = edits
+                            .iter()
+                            .find(|e| e.is_active)
+                            .map(|e| e.name.as_str())
+                            .unwrap_or("Default");
+                        let tooltip = format!("{count} virtual edits · Active: {active_name}");
+                        let font = egui::FontId::proportional(10.5);
+                        let galley = ui.painter().layout_no_wrap(
+                            count.to_string(),
+                            font,
+                            egui::Color32::WHITE,
+                        );
+                        let inset = 4.0;
+                        let left_x = if edited {
+                            rect.left() + inset + 18.0 + 3.0
+                        } else {
+                            rect.left() + inset
+                        };
+                        let tri_space = 9.0;
+                        let pill_size = egui::vec2(galley.size().x + tri_space + 10.0, 18.0);
+                        let pill_rect = egui::Rect::from_min_size(
+                            egui::pos2(left_x, rect.bottom() - pill_size.y - inset),
+                            pill_size,
+                        );
+                        let edit_pill_resp = ui
+                            .interact(
+                                pill_rect,
+                                ui.make_persistent_id(("virtual-edits-pill", &path)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(&tooltip);
+                        if edit_pill_resp.clicked() {
+                            pill_clicked = true;
+                        }
+                        let bg = if edit_pill_resp.hovered() {
+                            egui::Color32::from_rgba_unmultiplied(40, 110, 190, 230)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(15, 24, 34, 215)
+                        };
+                        let stroke =
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(110, 175, 235));
+                        let painter = ui.painter();
+                        painter.rect_filled(pill_rect, 4.0, bg);
+                        painter.rect_stroke(pill_rect, 4.0, stroke, egui::StrokeKind::Inside);
+                        let text_x = pill_rect.left() + 5.0;
+                        let text_w = galley.size().x;
+                        painter.galley(
+                            egui::pos2(text_x, pill_rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            egui::Color32::WHITE,
+                        );
+                        icons::paint_disclosure_triangle(
+                            painter,
+                            egui::pos2(text_x + text_w + 5.5, pill_rect.center().y),
+                            true,
+                            egui::Color32::WHITE,
+                        );
+
+                        egui::Popup::from_toggle_button_response(&edit_pill_resp)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                ui.set_min_width(160.0);
+                                ui.label(
+                                    egui::RichText::new("Virtual Edits").small().strong().weak(),
+                                );
+                                ui.separator();
+                                for edit in &edits {
+                                    if crate::ui::virtual_edits::show_edit_menu_row(
+                                        ui,
+                                        &edit.name,
+                                        edit.is_active,
+                                        edit.is_edited,
+                                    )
+                                    .clicked()
+                                    {
+                                        if !edit.is_active {
+                                            *ops.action = Some(LibraryAction::SelectVirtualEdit {
+                                                path: path.clone(),
+                                                edit_id: edit.id,
+                                            });
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                let active_id = edits
+                                    .iter()
+                                    .find(|e| e.is_active)
+                                    .or_else(|| edits.first())
+                                    .map(|e| e.id);
+                                if let Some(active_id) = active_id {
+                                    if ui.button("Open in Develop").clicked() {
+                                        *ops.action =
+                                            Some(LibraryAction::OpenVirtualEditInDevelop {
+                                                path: path.clone(),
+                                                edit_id: active_id,
+                                            });
+                                        ui.close();
+                                    }
+                                }
+                                if ui.button("Duplicate Active").clicked() {
+                                    *ops.action = Some(LibraryAction::CreateVirtualEdit {
+                                        paths: vec![path.clone()],
+                                        duplicate: true,
+                                    });
+                                    ui.close();
+                                }
+                            });
                     }
                     if let Some(stars) = display_rating {
                         let star_text = "★".repeat(usize::from(stars));
@@ -3241,6 +3511,63 @@ impl LibraryState {
             ui.close();
         }
 
+        if has_raw {
+            ui.menu_button("Virtual Edits", |ui| {
+                if !multi && loader::is_raw_path(clicked_path) {
+                    if let Some(edits) = self.virtual_edits(clicked_path) {
+                        for edit in edits {
+                            if crate::ui::virtual_edits::show_edit_menu_row(
+                                ui,
+                                &edit.name,
+                                edit.is_active,
+                                edit.is_edited,
+                            )
+                            .clicked()
+                            {
+                                if !edit.is_active {
+                                    *ops.action = Some(LibraryAction::SelectVirtualEdit {
+                                        path: clicked_path.to_path_buf(),
+                                        edit_id: edit.id,
+                                    });
+                                }
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                    }
+                    if ui.button("New Blank Edit").clicked() {
+                        *ops.action = Some(LibraryAction::CreateVirtualEdit {
+                            paths: vec![clicked_path.to_path_buf()],
+                            duplicate: false,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Duplicate Active Edit").clicked() {
+                        *ops.action = Some(LibraryAction::CreateVirtualEdit {
+                            paths: vec![clicked_path.to_path_buf()],
+                            duplicate: true,
+                        });
+                        ui.close();
+                    }
+                } else {
+                    if ui.button("New Virtual Edit…").clicked() {
+                        *ops.action = Some(LibraryAction::CreateVirtualEdit {
+                            paths: selected_paths.clone(),
+                            duplicate: false,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Duplicate Active Edit…").clicked() {
+                        *ops.action = Some(LibraryAction::CreateVirtualEdit {
+                            paths: selected_paths.clone(),
+                            duplicate: true,
+                        });
+                        ui.close();
+                    }
+                }
+            });
+        }
+
         // Computational Image Stacking (multi-select RAW/DNG OR single collapsed Image Group).
         let stack_targets: Option<Vec<PathBuf>> = if selected_paths.len() >= 2 {
             let raw_count = selected_paths
@@ -3443,10 +3770,12 @@ impl LibraryState {
         self.sidecar_rating_overrides.clear();
         self.sidecar_cull_overrides.clear();
         self.sidecar_has_edits.clear();
+        self.sidecar_edits.clear();
         self.sidecar_gps_overrides.clear();
         self.sidecar_groups.clear();
         self.has_gps.clear();
         self.sidecar_errors.clear();
+        self.active_edit_keys.clear();
         self.visible_files.clear();
         self.display_slots.clear();
         self.ordered_slot_paths.clear();
@@ -3920,9 +4249,11 @@ mod tests {
         assert!(CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::Yellow)));
         assert!(!CullFlagFilter::GreenOrYellow.matches(Some(CullFlag::Red)));
 
-        assert!(EditedFilter::Any.matches(None));
-        assert!(EditedFilter::Edited.matches(Some(true)));
-        assert!(EditedFilter::Unedited.matches(Some(false)));
+        assert!(EditedFilter::Any.matches(None, None));
+        assert!(EditedFilter::Edited.matches(Some(true), Some(1)));
+        assert!(EditedFilter::Unedited.matches(Some(false), Some(1)));
+        assert!(EditedFilter::MultipleEdits.matches(Some(false), Some(2)));
+        assert!(!EditedFilter::MultipleEdits.matches(Some(true), Some(1)));
 
         assert!(GpsFilter::Any.matches(None));
         assert!(GpsFilter::Tagged.matches(Some(true)));
@@ -4072,5 +4403,65 @@ mod tests {
             wide.height(),
             narrow.height()
         );
+    }
+
+    #[test]
+    fn active_edit_thumb_keys_refresh_flicker_free_and_guard_against_stale_base_thumbs() {
+        let mut library = LibraryState::new(false, false, true, LibrarySort::CaptureDate, false);
+        let ctx = egui::Context::default();
+        let path = PathBuf::from("/photos/edit_test.nef");
+        let edit_a = Uuid::new_v4();
+        let edit_b = Uuid::new_v4();
+        let red_thumb = ThumbImage {
+            rgb8: vec![220, 20, 20, 220, 20, 20, 220, 20, 20, 220, 20, 20],
+            size: [2, 2],
+        };
+        let gray_thumb = ThumbImage {
+            rgb8: vec![120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120],
+            size: [2, 2],
+        };
+
+        // 1. Base thumbnail loads initially.
+        assert!(library.set_active_edit_key(&path, None));
+        library.apply_index_thumb(
+            &ctx,
+            library.current_generation(),
+            path.clone(),
+            Some(red_thumb.clone()),
+            None,
+        );
+        assert!(library.thumb_texture(&path).is_some());
+        assert!(!library.set_active_edit_key(&path, None));
+
+        // 2. Switching to non-neutral edit_a flags refresh WITHOUT evicting texture.
+        assert!(library.set_active_edit_key(&path, Some((edit_a, 101))));
+        assert!(library.thumb_texture(&path).is_some());
+
+        // 3. Direct rendered edit thumbnail updates loaded key; stale base thumb must not overwrite it.
+        library.apply_rendered_edit_thumb(&ctx, &path, edit_a, 101, &gray_thumb);
+        assert!(!library.set_active_edit_key(&path, Some((edit_a, 101))));
+        library.apply_index_thumb(
+            &ctx,
+            library.current_generation(),
+            path.clone(),
+            Some(red_thumb),
+            None,
+        );
+        assert_eq!(
+            library.loaded_thumb_keys.get(&path),
+            Some(&Some((edit_a, 101)))
+        );
+
+        // 4. Stale rendered thumbnail for edit_a is ignored once edit_b is active.
+        assert!(library.set_active_edit_key(&path, Some((edit_b, 202))));
+        library.apply_rendered_edit_thumb(&ctx, &path, edit_a, 101, &gray_thumb);
+        assert_eq!(
+            library.loaded_thumb_keys.get(&path),
+            Some(&Some((edit_a, 101)))
+        );
+
+        // Drain any egui texture deltas before dropping the headless context.
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
     }
 }

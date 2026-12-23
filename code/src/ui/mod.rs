@@ -28,6 +28,7 @@ mod sidecar_controls;
 mod spot_overlay;
 mod stack_dialog;
 mod viewport;
+mod virtual_edits;
 mod wb_overlay;
 mod workflow_bar;
 mod working_set_chip;

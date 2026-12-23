@@ -96,24 +96,32 @@ pub enum EditedFilter {
     Any,
     Edited,
     Unedited,
+    MultipleEdits,
 }
 
 impl EditedFilter {
-    pub const ALL: [Self; 3] = [Self::Any, Self::Edited, Self::Unedited];
+    pub const ALL: [Self; 4] = [
+        Self::Any,
+        Self::Edited,
+        Self::Unedited,
+        Self::MultipleEdits,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Any => "Any",
             Self::Edited => "Edited",
             Self::Unedited => "Unedited",
+            Self::MultipleEdits => "Multiple Edits",
         }
     }
 
-    pub fn matches(self, has_edits: Option<bool>) -> bool {
+    pub fn matches(self, has_edits: Option<bool>, edit_count: Option<usize>) -> bool {
         match self {
             Self::Any => true,
             Self::Edited => has_edits == Some(true),
             Self::Unedited => has_edits == Some(false),
+            Self::MultipleEdits => edit_count.is_some_and(|count| count > 1),
         }
     }
 }
@@ -476,5 +484,23 @@ mod tests {
 
         let future = "schema_version = 99\n";
         assert!(SmartCollectionQuery::from_toml(future).is_err());
+    }
+
+    #[test]
+    fn edited_filter_multiple_edits_matches_and_round_trips_in_smart_query() {
+        assert!(!EditedFilter::MultipleEdits.matches(Some(true), Some(1)));
+        assert!(!EditedFilter::MultipleEdits.matches(Some(false), None));
+        assert!(EditedFilter::MultipleEdits.matches(Some(false), Some(2)));
+        assert!(EditedFilter::MultipleEdits.matches(Some(true), Some(3)));
+        assert!(EditedFilter::Edited.matches(Some(true), Some(1)));
+        assert!(EditedFilter::Unedited.matches(Some(false), Some(2)));
+
+        let query = SmartCollectionQuery::new(LibraryFilter {
+            edited: EditedFilter::MultipleEdits,
+            ..LibraryFilter::default()
+        });
+        let raw = query.to_toml().expect("serialize");
+        let parsed = SmartCollectionQuery::from_toml(&raw).expect("parse");
+        assert_eq!(parsed.filter.edited, EditedFilter::MultipleEdits);
     }
 }

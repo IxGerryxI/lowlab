@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader::LoadedContent;
 use crate::core::sidecar::{AdjustmentState, NormalizationState, TechnicalState};
+use crate::core::thumb_worker::ThumbImage;
 use crate::core::worker::{
     MaskOverlayData, PresetThumbJob, RenderMode, WbSampleSource, WorkerHandle, WorkerRequest,
     WorkerResponse,
@@ -207,6 +208,9 @@ pub struct AppState {
     rendering: bool,
     current: Option<CurrentImage>,
     last_request: Option<(PathBuf, AdjustmentState, RenderMode)>,
+    /// Latest zero-decode Library thumbnail (`<= 256 px`) captured from a
+    /// non-neutral `RenderMode::Final` RAW preview on the decode worker.
+    latest_rendered_thumb: Option<(PathBuf, AdjustmentState, ThumbImage)>,
 }
 
 impl AppState {
@@ -244,6 +248,7 @@ impl AppState {
                 rendering: false,
                 current: None,
                 last_request: None,
+                latest_rendered_thumb: None,
             },
             Err(error) => Self {
                 worker: None,
@@ -272,6 +277,7 @@ impl AppState {
                 rendering: false,
                 current: None,
                 last_request: None,
+                latest_rendered_thumb: None,
             },
         }
     }
@@ -298,6 +304,16 @@ impl AppState {
 
     pub fn is_rendering(&self) -> bool {
         self.rendering
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.rendering || matches!(self.status, LoadStatus::Loading { .. })
+    }
+
+    /// Consumes the latest zero-decode Library thumbnail captured from a
+    /// `RenderMode::Final` RAW preview on the decode worker.
+    pub fn take_rendered_thumb(&mut self) -> Option<(PathBuf, AdjustmentState, ThumbImage)> {
+        self.latest_rendered_thumb.take()
     }
 
     pub fn current(&self) -> Option<&CurrentImage> {
@@ -719,7 +735,16 @@ impl AppState {
                 adjustment_state,
                 content,
                 mask_overlay,
+                rendered_thumb,
             } if generation == self.generation => {
+                if let Some(thumb) = rendered_thumb {
+                    let loaded_path = match content.as_ref() {
+                        LoadedContent::Raw { path, .. } => path.clone(),
+                        LoadedContent::Display(image) => image.path.clone(),
+                    };
+                    self.latest_rendered_thumb =
+                        Some((loaded_path, adjustment_state.clone(), thumb));
+                }
                 self.current = Some(CurrentImage {
                     content: *content,
                     decode_time,
@@ -765,6 +790,7 @@ impl AppState {
                 applied_lens_label,
                 histogram,
                 mask_overlay,
+                rendered_thumb,
             } if generation == self.generation => {
                 let mut updated = false;
                 if let Some(current) = self.current.as_mut() {
@@ -790,6 +816,10 @@ impl AppState {
                                 self.mask_overlay = mask_overlay;
                                 self.mask_overlay_generation =
                                     self.mask_overlay_generation.wrapping_add(1);
+                            }
+                            if let Some(thumb) = rendered_thumb {
+                                self.latest_rendered_thumb =
+                                    Some((path.clone(), adjustment_state.clone(), thumb));
                             }
                             if self.pending_first_frame {
                                 self.pending_first_frame = false;
@@ -992,6 +1022,7 @@ mod tests {
             rendering: false,
             current: None,
             last_request: None,
+            latest_rendered_thumb: None,
         };
         let path = PathBuf::from("/photos/edited.NEF");
         let edited = AdjustmentState {
@@ -1025,6 +1056,7 @@ mod tests {
                 adjustment_state: AdjustmentState::default(),
                 content: dummy_loaded_raw(path.clone(), vec![10; 2 * 2 * 3]),
                 mask_overlay: None,
+                rendered_thumb: None,
             },
             &mut outcome,
         );
@@ -1047,6 +1079,7 @@ mod tests {
                 applied_lens_label: None,
                 histogram: Box::new(Histogram::default()),
                 mask_overlay: None,
+                rendered_thumb: None,
             },
             &mut outcome,
         );
@@ -1089,6 +1122,7 @@ mod tests {
             rendering: false,
             current: None,
             last_request: None,
+            latest_rendered_thumb: None,
         };
         let path_a = PathBuf::from("/photos/a.NEF");
         let path_b = PathBuf::from("/photos/b.NEF");
@@ -1109,6 +1143,7 @@ mod tests {
                 adjustment_state: AdjustmentState::default(),
                 content: dummy_loaded_raw(path_a, vec![10; 12]),
                 mask_overlay: None,
+                rendered_thumb: None,
             },
             &mut outcome,
         );

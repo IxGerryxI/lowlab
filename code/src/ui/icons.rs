@@ -4,6 +4,7 @@ use eframe::egui;
 
 const MORE_VERTICAL: &[u8] = include_bytes!("../../assets/icons/more-vertical.svg");
 const SIDEBAR_LEFT: &[u8] = include_bytes!("../../assets/icons/sidebar-left.svg");
+const CHECK: &[u8] = include_bytes!("../../assets/icons/check.svg");
 const CLOSE: &[u8] = include_bytes!("../../assets/icons/close.svg");
 const TRASH: &[u8] = include_bytes!("../../assets/icons/trash.svg");
 const CHEVRON_LEFT: &[u8] = include_bytes!("../../assets/icons/chevron-left.svg");
@@ -667,4 +668,129 @@ pub fn paint_rating_badge(ui: &mut egui::Ui, thumb_rect: egui::Rect, rating: u8)
         badge_rect.center().y - galley.size().y * 0.5,
     );
     painter.galley(text_pos, galley, gold);
+}
+
+/// Compact fixed-size icon button unaffected by global `style.spacing.button_padding`.
+fn compact_icon_button(
+    ui: &mut egui::Ui,
+    uri: &'static str,
+    bytes: &'static [u8],
+    icon_size: f32,
+    button_size: egui::Vec2,
+    tint: egui::Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(button_size, egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let visuals = ui.visuals();
+    let (fill, stroke, resolved_tint) = if response.is_pointer_button_down_on() {
+        (
+            visuals.widgets.active.bg_fill,
+            visuals.widgets.active.bg_stroke,
+            visuals.strong_text_color(),
+        )
+    } else if response.hovered() {
+        (
+            visuals.widgets.hovered.bg_fill,
+            visuals.widgets.hovered.bg_stroke,
+            tint,
+        )
+    } else {
+        (egui::Color32::TRANSPARENT, egui::Stroke::NONE, tint)
+    };
+    if fill != egui::Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    if stroke != egui::Stroke::NONE {
+        ui.painter()
+            .rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+    }
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(icon_size, icon_size));
+    svg_image(uri, bytes, egui::vec2(icon_size, icon_size), resolved_tint)
+        .paint_at(ui, icon_rect);
+    response
+}
+
+/// Compact `24×24` SVG checkmark button for inline confirm actions.
+pub fn check_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let tint = ui.visuals().selection.stroke.color;
+    compact_icon_button(
+        ui,
+        "bytes://check.svg",
+        CHECK,
+        14.0,
+        egui::vec2(24.0, 24.0),
+        tint,
+        tooltip,
+    )
+}
+
+/// Compact `24×24` SVG close button for inline cancel actions.
+pub fn inline_close_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let tint = ui.visuals().text_color();
+    compact_icon_button(
+        ui,
+        "bytes://close.svg",
+        CLOSE,
+        13.0,
+        egui::vec2(24.0, 24.0),
+        tint,
+        tooltip,
+    )
+}
+
+/// Compact `20×22` SVG chevron button for inline prev/next cycling.
+pub fn inline_chevron_button(
+    ui: &mut egui::Ui,
+    direction: Chevron,
+    tooltip: &str,
+) -> egui::Response {
+    let (uri, bytes) = match direction {
+        Chevron::Left => ("bytes://chevron-left.svg", CHEVRON_LEFT),
+        Chevron::Right => ("bytes://chevron-right.svg", CHEVRON_RIGHT),
+    };
+    let tint = ui.visuals().text_color();
+    compact_icon_button(ui, uri, bytes, 13.0, egui::vec2(20.0, 22.0), tint, tooltip)
+}
+
+/// Paints a crisp vector disclosure triangle (down-pointing when `down == true`,
+/// right-pointing when `false`) without relying on Unicode font glyphs.
+pub fn paint_disclosure_triangle(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    down: bool,
+    color: egui::Color32,
+) {
+    let pts = if down {
+        vec![
+            egui::pos2(center.x - 3.0, center.y - 1.5),
+            egui::pos2(center.x + 3.0, center.y - 1.5),
+            egui::pos2(center.x, center.y + 2.5),
+        ]
+    } else {
+        vec![
+            egui::pos2(center.x - 1.5, center.y - 3.0),
+            egui::pos2(center.x + 2.5, center.y),
+            egui::pos2(center.x - 1.5, center.y + 3.0),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+}
+
+/// Paints a crisp vector radio indicator (filled circle when `active`, subtle
+/// stroked ring when inactive) without relying on `●`/`○` font glyphs.
+pub fn paint_radio_dot(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    active: bool,
+    active_color: egui::Color32,
+    inactive_color: egui::Color32,
+) {
+    if active {
+        painter.circle_filled(center, 3.5, active_color);
+    } else {
+        painter.circle_stroke(center, 3.2, egui::Stroke::new(1.2, inactive_color));
+    }
 }

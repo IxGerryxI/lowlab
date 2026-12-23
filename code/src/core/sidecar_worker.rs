@@ -63,6 +63,29 @@ enum Request {
     CopyAdjustments {
         image: PathBuf,
     },
+    SelectEdit {
+        image: PathBuf,
+        edit_id: Uuid,
+    },
+    CreateEdit {
+        image: PathBuf,
+        preferred_name: Option<String>,
+    },
+    DuplicateActiveEdit {
+        image: PathBuf,
+        preferred_name: Option<String>,
+    },
+    #[cfg_attr(not(test), allow(dead_code))]
+    RenameEdit {
+        image: PathBuf,
+        edit_id: Uuid,
+        name: String,
+    },
+    #[cfg_attr(not(test), allow(dead_code))]
+    DeleteEdit {
+        image: PathBuf,
+        edit_id: Uuid,
+    },
     TrashImages {
         images: Vec<PathBuf>,
     },
@@ -190,6 +213,42 @@ impl SidecarWorker {
 
     pub fn copy_adjustments(&self, image: PathBuf) {
         let _ = self.requests.send(Request::CopyAdjustments { image });
+    }
+
+    pub fn select_edit(&self, image: PathBuf, edit_id: Uuid) {
+        let _ = self
+            .requests
+            .send(Request::SelectEdit { image, edit_id });
+    }
+
+    pub fn create_edit(&self, image: PathBuf, preferred_name: Option<String>) {
+        let _ = self.requests.send(Request::CreateEdit {
+            image,
+            preferred_name,
+        });
+    }
+
+    pub fn duplicate_active_edit(&self, image: PathBuf, preferred_name: Option<String>) {
+        let _ = self.requests.send(Request::DuplicateActiveEdit {
+            image,
+            preferred_name,
+        });
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn rename_edit(&self, image: PathBuf, edit_id: Uuid, name: String) {
+        let _ = self.requests.send(Request::RenameEdit {
+            image,
+            edit_id,
+            name,
+        });
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn delete_edit(&self, image: PathBuf, edit_id: Uuid) {
+        let _ = self
+            .requests
+            .send(Request::DeleteEdit { image, edit_id });
     }
 
     pub fn trash_images(&self, images: Vec<PathBuf>) {
@@ -378,6 +437,53 @@ where
                         .map_err(|error| error.to_string()),
                 };
                 self.send_update(SidecarUpdate::CopiedAdjustments { image, result });
+            }
+            Request::SelectEdit { image, edit_id } => {
+                self.mutate_sidecar(image, |sidecar| sidecar.select_edit(edit_id));
+            }
+            Request::CreateEdit {
+                image,
+                preferred_name,
+            } => {
+                self.mutate_sidecar(image, |sidecar| {
+                    let name = match preferred_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(preferred) => sidecar.unique_edit_name(preferred)?,
+                        None => sidecar.next_blank_edit_name(),
+                    };
+                    sidecar.create_edit(name).map(|_| ())
+                });
+            }
+            Request::DuplicateActiveEdit {
+                image,
+                preferred_name,
+            } => {
+                self.mutate_sidecar(image, |sidecar| {
+                    match preferred_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(preferred) => {
+                            let name = sidecar.unique_edit_name(preferred)?;
+                            sidecar.duplicate_active_with_name(name).map(|_| ())
+                        }
+                        None => sidecar.duplicate_active().map(|_| ()),
+                    }
+                });
+            }
+            Request::RenameEdit {
+                image,
+                edit_id,
+                name,
+            } => {
+                self.mutate_sidecar(image, |sidecar| sidecar.rename_edit(edit_id, name));
+            }
+            Request::DeleteEdit { image, edit_id } => {
+                self.mutate_sidecar(image, |sidecar| sidecar.delete_edit(edit_id));
             }
             Request::TrashImages { images } => {
                 for image in images {
@@ -827,6 +933,45 @@ mod tests {
         assert_eq!(saved.metadata.rating_override, Some(4));
         assert_eq!(saved.metadata.group_id, Some(gid));
         assert!(saved.metadata.group_cover);
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn virtual_edit_worker_ops_coalesce_and_suffix_batch_names() {
+        let folder = make_temp_folder("virtual-edit-ops");
+        let image = folder.join("portrait.nef");
+        let worker = SidecarWorker::spawn().unwrap_or_else(|e| panic!("spawn failed: {e}"));
+
+        let mut source = AdjustmentState::default();
+        source.normalization.exposure_ev = 0.5;
+        worker.paste_adjustments(image.clone(), source, AdjustmentPasteMask::default());
+        worker.duplicate_active_edit(image.clone(), Some("B&W".to_string()));
+        worker.create_edit(image.clone(), Some("b&w".to_string()));
+        drop(worker);
+
+        let (saved, exists) = sidecar::read_for_image(&image).unwrap();
+        assert!(exists);
+        assert_eq!(saved.edits.len(), 3);
+        assert_eq!(saved.edits[0].name, "Default");
+        assert_eq!(saved.edits[1].name, "B&W");
+        assert_eq!(saved.edits[1].adjustments.normalization.exposure_ev, 0.5);
+        assert_eq!(saved.edits[2].name, "b&w 2");
+        assert!(saved.edits[2].adjustments.is_neutral());
+        assert_eq!(saved.active_edit_id, saved.edits[2].id);
+
+        // Select, rename, delete through worker.
+        let bw_id = saved.edits[1].id;
+        let third_id = saved.edits[2].id;
+        let worker = SidecarWorker::spawn().unwrap_or_else(|e| panic!("spawn failed: {e}"));
+        worker.select_edit(image.clone(), bw_id);
+        worker.rename_edit(image.clone(), bw_id, "Monochrome".to_string());
+        worker.delete_edit(image.clone(), third_id);
+        drop(worker);
+
+        let (reloaded, _) = sidecar::read_for_image(&image).unwrap();
+        assert_eq!(reloaded.edits.len(), 2);
+        assert_eq!(reloaded.active_edit_id, bw_id);
+        assert_eq!(reloaded.active_edit().unwrap().name, "Monochrome");
         let _ = fs::remove_dir_all(folder);
     }
 }

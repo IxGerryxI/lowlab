@@ -133,11 +133,11 @@ pub fn decimal_to_dms(value: f64) -> (bool, u32, u32, f64) {
     (negative, deg, min, sec)
 }
 
-/// Formats decimal degrees as `"48° 12′ 34.5″ N (48.2096°)"`.
+/// Formats decimal degrees as `"48° 12' 34.5\" N (48.2096°)"`.
 pub fn format_coordinate_dms(value: f64, positive: char, negative: char) -> String {
     let (is_neg, deg, min, sec) = decimal_to_dms(value);
     let hemisphere = if is_neg { negative } else { positive };
-    format!("{deg}° {min}′ {sec:.1}″ {hemisphere} ({value:.4}°)")
+    format!("{deg}° {min}' {sec:.1}\" {hemisphere} ({value:.4}°)")
 }
 
 pub fn format_latitude(lat: f64) -> String {

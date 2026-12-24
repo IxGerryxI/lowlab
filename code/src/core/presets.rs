@@ -304,316 +304,33 @@ fn compose_curves_state(preset: &CurvesState, user: &CurvesState) -> CurvesState
     }
 }
 
-/// Curated built-in presets shipped inside the binary (Color & B&W).
+/// Curated built-in presets shipped inside the binary (6 Color + 4 B&W).
+///
+/// Each look combines distinct Master + per-channel R/G/B tone curves,
+/// expressive Split Toning, purposeful HSL / B&W Mix, and deliberate Step 5
+/// grain/vignette so every card reads clearly at gallery thumbnail size across
+/// varied subjects.
 pub fn builtin_presets() -> Vec<PresetDefinition> {
     vec![
+        // 1. Clean Punch — crisp everyday baseline & reference card.
         PresetDefinition {
-            id: "builtin:natural-punch".to_string(),
-            name: "Natural Punch".to_string(),
+            id: "builtin:clean-punch".to_string(),
+            name: "Clean Punch".to_string(),
             category: PresetCategory::Color,
             builtin: true,
             path: None,
             color: ColorGradingState {
-                vibrance: 18.0,
-                saturation: 4.0,
-                curves: CurvesState {
-                    master: ToneCurve {
-                        points: vec![[0.0, 0.0], [0.25, 0.22], [0.75, 0.79], [1.0, 1.0]],
-                    },
-                    ..CurvesState::default()
-                },
-                ..ColorGradingState::default()
-            },
-            effects: EffectsState {
-                sharpening: SharpeningState {
-                    amount: 35.0,
-                    radius: 1.0,
-                    masking: 25.0,
-                },
-                vignette: VignetteState {
-                    amount: -10.0,
-                    ..VignetteState::default()
-                },
-                ..EffectsState::default()
-            },
-        },
-        PresetDefinition {
-            id: "builtin:warm-film".to_string(),
-            name: "Warm Film".to_string(),
-            category: PresetCategory::Color,
-            builtin: true,
-            path: None,
-            color: ColorGradingState {
-                vibrance: 8.0,
-                saturation: -6.0,
-                hsl: HslState {
-                    green: HslBand {
-                        hue: -12.0,
-                        saturation: -18.0,
-                        luminance: -6.0,
-                    },
-                    yellow: HslBand {
-                        hue: -10.0,
-                        saturation: 8.0,
-                        luminance: 4.0,
-                    },
-                    ..HslState::default()
-                },
-                split_toning: SplitToningState {
-                    shadows: ToneTint {
-                        hue: 210.0,
-                        saturation: 10.0,
-                    },
-                    midtones: ToneTint {
-                        hue: 38.0,
-                        saturation: 8.0,
-                    },
-                    highlights: ToneTint {
-                        hue: 44.0,
-                        saturation: 18.0,
-                    },
-                    balance: 10.0,
-                },
-                curves: CurvesState {
-                    master: ToneCurve {
-                        points: vec![[0.0, 0.03], [0.25, 0.23], [0.75, 0.78], [1.0, 0.96]],
-                    },
-                    ..CurvesState::default()
-                },
-                ..ColorGradingState::default()
-            },
-            effects: EffectsState {
-                grain: GrainState {
-                    amount: 18.0,
-                    size: 30.0,
-                    roughness: 55.0,
-                },
-                vignette: VignetteState {
-                    amount: -16.0,
-                    feather: 65.0,
-                    ..VignetteState::default()
-                },
-                ..EffectsState::default()
-            },
-        },
-        PresetDefinition {
-            id: "builtin:cool-matte".to_string(),
-            name: "Cool Matte".to_string(),
-            category: PresetCategory::Color,
-            builtin: true,
-            path: None,
-            color: ColorGradingState {
-                vibrance: -8.0,
-                saturation: -14.0,
-                split_toning: SplitToningState {
-                    shadows: ToneTint {
-                        hue: 218.0,
-                        saturation: 22.0,
-                    },
-                    midtones: ToneTint::default(),
-                    highlights: ToneTint {
-                        hue: 200.0,
-                        saturation: 8.0,
-                    },
-                    balance: -15.0,
-                },
-                curves: CurvesState {
-                    master: ToneCurve {
-                        points: vec![[0.0, 0.06], [0.25, 0.24], [0.75, 0.76], [1.0, 0.93]],
-                    },
-                    ..CurvesState::default()
-                },
-                ..ColorGradingState::default()
-            },
-            effects: EffectsState {
-                grain: GrainState {
-                    amount: 14.0,
-                    size: 25.0,
-                    roughness: 45.0,
-                },
-                vignette: VignetteState {
-                    amount: -18.0,
-                    feather: 70.0,
-                    ..VignetteState::default()
-                },
-                ..EffectsState::default()
-            },
-        },
-        PresetDefinition {
-            id: "builtin:golden-hour".to_string(),
-            name: "Golden Hour".to_string(),
-            category: PresetCategory::Color,
-            builtin: true,
-            path: None,
-            color: ColorGradingState {
-                vibrance: 20.0,
+                vibrance: 22.0,
                 saturation: 6.0,
-                hsl: HslState {
-                    orange: HslBand {
-                        hue: -6.0,
-                        saturation: 18.0,
-                        luminance: 8.0,
-                    },
-                    yellow: HslBand {
-                        hue: -18.0,
-                        saturation: 16.0,
-                        luminance: 6.0,
-                    },
-                    blue: HslBand {
-                        hue: -8.0,
-                        saturation: -14.0,
-                        luminance: -8.0,
-                    },
-                    ..HslState::default()
-                },
-                split_toning: SplitToningState {
-                    shadows: ToneTint {
-                        hue: 25.0,
-                        saturation: 10.0,
-                    },
-                    midtones: ToneTint::default(),
-                    highlights: ToneTint {
-                        hue: 42.0,
-                        saturation: 28.0,
-                    },
-                    balance: 20.0,
-                },
-                ..ColorGradingState::default()
-            },
-            effects: EffectsState {
-                vignette: VignetteState {
-                    amount: -12.0,
-                    feather: 60.0,
-                    ..VignetteState::default()
-                },
-                ..EffectsState::default()
-            },
-        },
-        PresetDefinition {
-            id: "builtin:teal-orange".to_string(),
-            name: "Teal & Orange".to_string(),
-            category: PresetCategory::Color,
-            builtin: true,
-            path: None,
-            color: ColorGradingState {
-                vibrance: 14.0,
-                saturation: 0.0,
-                hsl: HslState {
-                    orange: HslBand {
-                        hue: -4.0,
-                        saturation: 16.0,
-                        luminance: 6.0,
-                    },
-                    yellow: HslBand {
-                        hue: -22.0,
-                        saturation: -10.0,
-                        luminance: 0.0,
-                    },
-                    green: HslBand {
-                        hue: 28.0,
-                        saturation: -25.0,
-                        luminance: -6.0,
-                    },
-                    aqua: HslBand {
-                        hue: -10.0,
-                        saturation: 18.0,
-                        luminance: -4.0,
-                    },
-                    blue: HslBand {
-                        hue: -24.0,
-                        saturation: 12.0,
-                        luminance: -10.0,
-                    },
-                    ..HslState::default()
-                },
-                split_toning: SplitToningState {
-                    shadows: ToneTint {
-                        hue: 196.0,
-                        saturation: 24.0,
-                    },
-                    midtones: ToneTint::default(),
-                    highlights: ToneTint {
-                        hue: 34.0,
-                        saturation: 18.0,
-                    },
-                    balance: -5.0,
-                },
                 curves: CurvesState {
                     master: ToneCurve {
-                        points: vec![[0.0, 0.02], [0.25, 0.21], [0.75, 0.80], [1.0, 0.98]],
-                    },
-                    ..CurvesState::default()
-                },
-                ..ColorGradingState::default()
-            },
-            effects: EffectsState {
-                sharpening: SharpeningState {
-                    amount: 30.0,
-                    radius: 1.0,
-                    masking: 35.0,
-                },
-                vignette: VignetteState {
-                    amount: -20.0,
-                    feather: 60.0,
-                    ..VignetteState::default()
-                },
-                ..EffectsState::default()
-            },
-        },
-        PresetDefinition {
-            id: "builtin:faded-analog".to_string(),
-            name: "Faded Analog".to_string(),
-            category: PresetCategory::Color,
-            builtin: true,
-            path: None,
-            color: ColorGradingState {
-                vibrance: -12.0,
-                saturation: -18.0,
-                split_toning: SplitToningState {
-                    shadows: ToneTint {
-                        hue: 155.0,
-                        saturation: 12.0,
-                    },
-                    midtones: ToneTint::default(),
-                    highlights: ToneTint {
-                        hue: 48.0,
-                        saturation: 16.0,
-                    },
-                    balance: 0.0,
-                },
-                curves: CurvesState {
-                    master: ToneCurve {
-                        points: vec![[0.0, 0.08], [0.28, 0.27], [0.75, 0.77], [1.0, 0.92]],
-                    },
-                    ..CurvesState::default()
-                },
-                ..ColorGradingState::default()
-            },
-            effects: EffectsState {
-                grain: GrainState {
-                    amount: 32.0,
-                    size: 42.0,
-                    roughness: 60.0,
-                },
-                vignette: VignetteState {
-                    amount: -14.0,
-                    feather: 75.0,
-                    ..VignetteState::default()
-                },
-                ..EffectsState::default()
-            },
-        },
-        PresetDefinition {
-            id: "builtin:classic-bw".to_string(),
-            name: "Classic B&W".to_string(),
-            category: PresetCategory::BlackAndWhite,
-            builtin: true,
-            path: None,
-            color: ColorGradingState {
-                monochrome: true,
-                curves: CurvesState {
-                    master: ToneCurve {
-                        points: vec![[0.0, 0.0], [0.25, 0.21], [0.75, 0.80], [1.0, 1.0]],
+                        points: vec![
+                            [0.0, 0.0],
+                            [0.22, 0.17],
+                            [0.50, 0.51],
+                            [0.78, 0.84],
+                            [1.0, 1.0],
+                        ],
                     },
                     ..CurvesState::default()
                 },
@@ -623,7 +340,93 @@ pub fn builtin_presets() -> Vec<PresetDefinition> {
                 sharpening: SharpeningState {
                     amount: 40.0,
                     radius: 1.0,
-                    masking: 20.0,
+                    masking: 25.0,
+                },
+                vignette: VignetteState {
+                    amount: -14.0,
+                    feather: 60.0,
+                    ..VignetteState::default()
+                },
+                ..EffectsState::default()
+            },
+        },
+        // 2. Moody Forest — deep earthy dark-green editorial outdoor mood.
+        PresetDefinition {
+            id: "builtin:moody-forest".to_string(),
+            name: "Moody Forest".to_string(),
+            category: PresetCategory::Color,
+            builtin: true,
+            path: None,
+            color: ColorGradingState {
+                vibrance: -6.0,
+                saturation: -22.0,
+                hsl: HslState {
+                    orange: HslBand {
+                        hue: -6.0,
+                        saturation: 14.0,
+                        luminance: 8.0,
+                    },
+                    yellow: HslBand {
+                        hue: -26.0,
+                        saturation: -28.0,
+                        luminance: -12.0,
+                    },
+                    green: HslBand {
+                        hue: 18.0,
+                        saturation: -42.0,
+                        luminance: -28.0,
+                    },
+                    aqua: HslBand {
+                        hue: -8.0,
+                        saturation: -35.0,
+                        luminance: -15.0,
+                    },
+                    blue: HslBand {
+                        hue: -14.0,
+                        saturation: -38.0,
+                        luminance: -22.0,
+                    },
+                    ..HslState::default()
+                },
+                split_toning: SplitToningState {
+                    shadows: ToneTint {
+                        hue: 168.0,
+                        saturation: 36.0,
+                    },
+                    midtones: ToneTint::default(),
+                    highlights: ToneTint {
+                        hue: 38.0,
+                        saturation: 28.0,
+                    },
+                    balance: -10.0,
+                },
+                curves: CurvesState {
+                    master: ToneCurve {
+                        points: vec![
+                            [0.0, 0.04],
+                            [0.22, 0.16],
+                            [0.52, 0.46],
+                            [0.80, 0.77],
+                            [1.0, 0.93],
+                        ],
+                    },
+                    red: ToneCurve {
+                        points: vec![[0.0, 0.0], [0.25, 0.22], [0.75, 0.77], [1.0, 1.0]],
+                    },
+                    green: ToneCurve {
+                        points: vec![[0.0, 0.02], [0.25, 0.26], [0.75, 0.75], [1.0, 0.98]],
+                    },
+                    blue: ToneCurve {
+                        points: vec![[0.0, 0.01], [0.25, 0.23], [0.75, 0.71], [1.0, 0.94]],
+                    },
+                },
+                ..ColorGradingState::default()
+            },
+            effects: EffectsState {
+                sharpening: SharpeningState {
+                    amount: 25.0,
+                    radius: 1.0,
+                    masking: 30.0,
                 },
                 grain: GrainState {
                     amount: 16.0,
@@ -631,28 +434,394 @@ pub fn builtin_presets() -> Vec<PresetDefinition> {
                     roughness: 50.0,
                 },
                 vignette: VignetteState {
-                    amount: -15.0,
+                    amount: -34.0,
+                    midpoint: 46.0,
+                    feather: 68.0,
                     ..VignetteState::default()
                 },
             },
         },
+        // 3. Cinema Teal & Amber — bold theatrical contrast with teal shadows & golden highs.
         PresetDefinition {
-            id: "builtin:high-contrast-bw".to_string(),
-            name: "High Contrast B&W".to_string(),
+            id: "builtin:cinema-teal-amber".to_string(),
+            name: "Cinema Teal & Amber".to_string(),
+            category: PresetCategory::Color,
+            builtin: true,
+            path: None,
+            color: ColorGradingState {
+                vibrance: 18.0,
+                saturation: -8.0,
+                hsl: HslState {
+                    red: HslBand {
+                        hue: 8.0,
+                        saturation: 10.0,
+                        luminance: -4.0,
+                    },
+                    orange: HslBand {
+                        hue: -4.0,
+                        saturation: 28.0,
+                        luminance: 10.0,
+                    },
+                    yellow: HslBand {
+                        hue: -32.0,
+                        saturation: -20.0,
+                        luminance: -4.0,
+                    },
+                    green: HslBand {
+                        hue: 40.0,
+                        saturation: -45.0,
+                        luminance: -14.0,
+                    },
+                    aqua: HslBand {
+                        hue: -6.0,
+                        saturation: 32.0,
+                        luminance: -8.0,
+                    },
+                    blue: HslBand {
+                        hue: -28.0,
+                        saturation: 26.0,
+                        luminance: -18.0,
+                    },
+                    ..HslState::default()
+                },
+                split_toning: SplitToningState {
+                    shadows: ToneTint {
+                        hue: 196.0,
+                        saturation: 52.0,
+                    },
+                    midtones: ToneTint {
+                        hue: 190.0,
+                        saturation: 10.0,
+                    },
+                    highlights: ToneTint {
+                        hue: 34.0,
+                        saturation: 44.0,
+                    },
+                    balance: -8.0,
+                },
+                curves: CurvesState {
+                    master: ToneCurve {
+                        points: vec![
+                            [0.0, 0.02],
+                            [0.22, 0.14],
+                            [0.50, 0.49],
+                            [0.78, 0.85],
+                            [1.0, 0.98],
+                        ],
+                    },
+                    red: ToneCurve {
+                        points: vec![[0.0, 0.0], [0.25, 0.20], [0.75, 0.80], [1.0, 1.0]],
+                    },
+                    green: ToneCurve {
+                        points: vec![[0.0, 0.01], [0.25, 0.26], [0.75, 0.76], [1.0, 0.99]],
+                    },
+                    blue: ToneCurve {
+                        points: vec![[0.0, 0.05], [0.25, 0.30], [0.75, 0.70], [1.0, 0.92]],
+                    },
+                },
+                ..ColorGradingState::default()
+            },
+            effects: EffectsState {
+                sharpening: SharpeningState {
+                    amount: 35.0,
+                    radius: 1.0,
+                    masking: 35.0,
+                },
+                grain: GrainState {
+                    amount: 14.0,
+                    size: 24.0,
+                    roughness: 48.0,
+                },
+                vignette: VignetteState {
+                    amount: -30.0,
+                    feather: 62.0,
+                    ..VignetteState::default()
+                },
+            },
+        },
+        // 4. Warm Kodak Film — golden nostalgic analog warmth with creamy amber highs.
+        PresetDefinition {
+            id: "builtin:warm-kodak-film".to_string(),
+            name: "Warm Kodak Film".to_string(),
+            category: PresetCategory::Color,
+            builtin: true,
+            path: None,
+            color: ColorGradingState {
+                vibrance: 16.0,
+                saturation: -4.0,
+                hsl: HslState {
+                    red: HslBand {
+                        hue: 8.0,
+                        saturation: 12.0,
+                        luminance: 4.0,
+                    },
+                    orange: HslBand {
+                        hue: -8.0,
+                        saturation: 24.0,
+                        luminance: 10.0,
+                    },
+                    yellow: HslBand {
+                        hue: -22.0,
+                        saturation: 18.0,
+                        luminance: 6.0,
+                    },
+                    green: HslBand {
+                        hue: -20.0,
+                        saturation: -26.0,
+                        luminance: -8.0,
+                    },
+                    blue: HslBand {
+                        hue: -12.0,
+                        saturation: -24.0,
+                        luminance: -10.0,
+                    },
+                    ..HslState::default()
+                },
+                split_toning: SplitToningState {
+                    shadows: ToneTint {
+                        hue: 28.0,
+                        saturation: 24.0,
+                    },
+                    midtones: ToneTint {
+                        hue: 40.0,
+                        saturation: 22.0,
+                    },
+                    highlights: ToneTint {
+                        hue: 44.0,
+                        saturation: 46.0,
+                    },
+                    balance: 20.0,
+                },
+                curves: CurvesState {
+                    master: ToneCurve {
+                        points: vec![[0.0, 0.04], [0.25, 0.22], [0.75, 0.80], [1.0, 0.96]],
+                    },
+                    red: ToneCurve {
+                        points: vec![[0.0, 0.03], [0.25, 0.27], [0.75, 0.80], [1.0, 1.0]],
+                    },
+                    green: ToneCurve {
+                        points: vec![[0.0, 0.01], [0.25, 0.25], [0.75, 0.76], [1.0, 0.98]],
+                    },
+                    blue: ToneCurve {
+                        points: vec![[0.0, 0.0], [0.25, 0.20], [0.75, 0.68], [1.0, 0.90]],
+                    },
+                },
+                ..ColorGradingState::default()
+            },
+            effects: EffectsState {
+                grain: GrainState {
+                    amount: 24.0,
+                    size: 32.0,
+                    roughness: 55.0,
+                },
+                vignette: VignetteState {
+                    amount: -20.0,
+                    feather: 68.0,
+                    ..VignetteState::default()
+                },
+                ..EffectsState::default()
+            },
+        },
+        // 5. Nordic Cold — moody overcast slate-blue editorial look.
+        PresetDefinition {
+            id: "builtin:nordic-cold".to_string(),
+            name: "Nordic Cold".to_string(),
+            category: PresetCategory::Color,
+            builtin: true,
+            path: None,
+            color: ColorGradingState {
+                vibrance: -16.0,
+                saturation: -32.0,
+                hsl: HslState {
+                    orange: HslBand {
+                        hue: 4.0,
+                        saturation: -24.0,
+                        luminance: 6.0,
+                    },
+                    yellow: HslBand {
+                        hue: -10.0,
+                        saturation: -42.0,
+                        luminance: -6.0,
+                    },
+                    green: HslBand {
+                        hue: 22.0,
+                        saturation: -48.0,
+                        luminance: -16.0,
+                    },
+                    blue: HslBand {
+                        hue: -8.0,
+                        saturation: 18.0,
+                        luminance: -16.0,
+                    },
+                    ..HslState::default()
+                },
+                split_toning: SplitToningState {
+                    shadows: ToneTint {
+                        hue: 216.0,
+                        saturation: 48.0,
+                    },
+                    midtones: ToneTint {
+                        hue: 210.0,
+                        saturation: 16.0,
+                    },
+                    highlights: ToneTint {
+                        hue: 204.0,
+                        saturation: 22.0,
+                    },
+                    balance: -15.0,
+                },
+                curves: CurvesState {
+                    master: ToneCurve {
+                        points: vec![
+                            [0.0, 0.05],
+                            [0.22, 0.17],
+                            [0.50, 0.45],
+                            [0.78, 0.76],
+                            [1.0, 0.94],
+                        ],
+                    },
+                    red: ToneCurve {
+                        points: vec![[0.0, 0.0], [0.25, 0.21], [0.75, 0.71], [1.0, 0.95]],
+                    },
+                    green: ToneCurve {
+                        points: vec![[0.0, 0.01], [0.25, 0.24], [0.75, 0.74], [1.0, 0.97]],
+                    },
+                    blue: ToneCurve {
+                        points: vec![[0.0, 0.06], [0.25, 0.30], [0.75, 0.79], [1.0, 1.0]],
+                    },
+                },
+                ..ColorGradingState::default()
+            },
+            effects: EffectsState {
+                sharpening: SharpeningState {
+                    amount: 30.0,
+                    radius: 1.0,
+                    masking: 30.0,
+                },
+                grain: GrainState {
+                    amount: 18.0,
+                    size: 26.0,
+                    roughness: 48.0,
+                },
+                vignette: VignetteState {
+                    amount: -30.0,
+                    feather: 68.0,
+                    ..VignetteState::default()
+                },
+            },
+        },
+        // 6. Faded Vintage — unmistakable lifted matte analog print with aged paper highs.
+        PresetDefinition {
+            id: "builtin:faded-vintage".to_string(),
+            name: "Faded Vintage".to_string(),
+            category: PresetCategory::Color,
+            builtin: true,
+            path: None,
+            color: ColorGradingState {
+                vibrance: -18.0,
+                saturation: -28.0,
+                hsl: HslState {
+                    red: HslBand {
+                        hue: 10.0,
+                        saturation: -14.0,
+                        luminance: 4.0,
+                    },
+                    green: HslBand {
+                        hue: -16.0,
+                        saturation: -30.0,
+                        luminance: -4.0,
+                    },
+                    blue: HslBand {
+                        hue: -18.0,
+                        saturation: -26.0,
+                        luminance: 6.0,
+                    },
+                    ..HslState::default()
+                },
+                split_toning: SplitToningState {
+                    shadows: ToneTint {
+                        hue: 158.0,
+                        saturation: 36.0,
+                    },
+                    midtones: ToneTint {
+                        hue: 46.0,
+                        saturation: 14.0,
+                    },
+                    highlights: ToneTint {
+                        hue: 46.0,
+                        saturation: 42.0,
+                    },
+                    balance: 5.0,
+                },
+                curves: CurvesState {
+                    master: ToneCurve {
+                        points: vec![
+                            [0.0, 0.12],
+                            [0.25, 0.28],
+                            [0.55, 0.54],
+                            [0.80, 0.76],
+                            [1.0, 0.89],
+                        ],
+                    },
+                    red: ToneCurve {
+                        points: vec![[0.0, 0.0], [0.25, 0.23], [0.75, 0.79], [1.0, 0.99]],
+                    },
+                    green: ToneCurve {
+                        points: vec![[0.0, 0.03], [0.25, 0.27], [0.75, 0.76], [1.0, 0.97]],
+                    },
+                    blue: ToneCurve {
+                        points: vec![[0.0, 0.04], [0.25, 0.26], [0.75, 0.69], [1.0, 0.88]],
+                    },
+                },
+                ..ColorGradingState::default()
+            },
+            effects: EffectsState {
+                grain: GrainState {
+                    amount: 40.0,
+                    size: 44.0,
+                    roughness: 62.0,
+                },
+                vignette: VignetteState {
+                    amount: -22.0,
+                    feather: 78.0,
+                    ..VignetteState::default()
+                },
+                ..EffectsState::default()
+            },
+        },
+        // 7. Classic Silver — clean neutral silver-gelatin darkroom baseline.
+        PresetDefinition {
+            id: "builtin:classic-silver".to_string(),
+            name: "Classic Silver".to_string(),
             category: PresetCategory::BlackAndWhite,
             builtin: true,
             path: None,
             color: ColorGradingState {
                 monochrome: true,
-                // Slight red-filter emphasis (dramatic skies, bright skin/foliage).
-                channel_mixer: ChannelMixerState {
-                    red: [-55.0, 40.0, 15.0],
-                    green: [45.0, -60.0, 15.0],
-                    blue: [45.0, 40.0, -85.0],
+                hsl: HslState {
+                    orange: HslBand {
+                        luminance: 14.0,
+                        ..HslBand::default()
+                    },
+                    aqua: HslBand {
+                        luminance: -12.0,
+                        ..HslBand::default()
+                    },
+                    blue: HslBand {
+                        luminance: -22.0,
+                        ..HslBand::default()
+                    },
+                    ..HslState::default()
                 },
                 curves: CurvesState {
                     master: ToneCurve {
-                        points: vec![[0.0, 0.0], [0.22, 0.14], [0.78, 0.88], [1.0, 1.0]],
+                        points: vec![
+                            [0.0, 0.0],
+                            [0.22, 0.17],
+                            [0.50, 0.50],
+                            [0.78, 0.84],
+                            [1.0, 1.0],
+                        ],
                     },
                     ..CurvesState::default()
                 },
@@ -660,33 +829,141 @@ pub fn builtin_presets() -> Vec<PresetDefinition> {
             },
             effects: EffectsState {
                 sharpening: SharpeningState {
-                    amount: 55.0,
-                    radius: 1.1,
-                    masking: 30.0,
+                    amount: 45.0,
+                    radius: 1.0,
+                    masking: 22.0,
                 },
                 grain: GrainState {
-                    amount: 24.0,
-                    size: 35.0,
-                    roughness: 60.0,
+                    amount: 18.0,
+                    size: 26.0,
+                    roughness: 50.0,
                 },
                 vignette: VignetteState {
-                    amount: -28.0,
-                    feather: 55.0,
+                    amount: -18.0,
+                    feather: 62.0,
                     ..VignetteState::default()
                 },
             },
         },
+        // 8. Noir High Contrast — dramatic red-filter street/landscape B&W.
         PresetDefinition {
-            id: "builtin:soft-film-bw".to_string(),
-            name: "Soft Film B&W".to_string(),
+            id: "builtin:noir-high-contrast".to_string(),
+            name: "Noir High Contrast".to_string(),
             category: PresetCategory::BlackAndWhite,
             builtin: true,
             path: None,
             color: ColorGradingState {
                 monochrome: true,
+                // Strong red-filter emphasis (0.55 R + 0.35 G + 0.10 B): dark dramatic skies, luminous skin.
+                channel_mixer: ChannelMixerState {
+                    red: [-45.0, 35.0, 10.0],
+                    green: [55.0, -65.0, 10.0],
+                    blue: [55.0, 35.0, -90.0],
+                },
+                hsl: HslState {
+                    red: HslBand {
+                        luminance: 24.0,
+                        ..HslBand::default()
+                    },
+                    orange: HslBand {
+                        luminance: 18.0,
+                        ..HslBand::default()
+                    },
+                    aqua: HslBand {
+                        luminance: -38.0,
+                        ..HslBand::default()
+                    },
+                    blue: HslBand {
+                        luminance: -58.0,
+                        ..HslBand::default()
+                    },
+                    ..HslState::default()
+                },
                 curves: CurvesState {
                     master: ToneCurve {
-                        points: vec![[0.0, 0.05], [0.25, 0.25], [0.75, 0.78], [1.0, 0.94]],
+                        points: vec![
+                            [0.0, 0.0],
+                            [0.22, 0.09],
+                            [0.50, 0.45],
+                            [0.78, 0.90],
+                            [1.0, 1.0],
+                        ],
+                    },
+                    ..CurvesState::default()
+                },
+                ..ColorGradingState::default()
+            },
+            effects: EffectsState {
+                sharpening: SharpeningState {
+                    amount: 60.0,
+                    radius: 1.1,
+                    masking: 30.0,
+                },
+                grain: GrainState {
+                    amount: 28.0,
+                    size: 36.0,
+                    roughness: 62.0,
+                },
+                vignette: VignetteState {
+                    amount: -40.0,
+                    midpoint: 44.0,
+                    feather: 58.0,
+                    ..VignetteState::default()
+                },
+            },
+        },
+        // 9. Warm Selenium — moody warm-toned darkroom sepia/selenium print.
+        PresetDefinition {
+            id: "builtin:warm-selenium".to_string(),
+            name: "Warm Selenium".to_string(),
+            category: PresetCategory::BlackAndWhite,
+            builtin: true,
+            path: None,
+            color: ColorGradingState {
+                monochrome: true,
+                hsl: HslState {
+                    orange: HslBand {
+                        luminance: 12.0,
+                        ..HslBand::default()
+                    },
+                    yellow: HslBand {
+                        luminance: 10.0,
+                        ..HslBand::default()
+                    },
+                    green: HslBand {
+                        luminance: -16.0,
+                        ..HslBand::default()
+                    },
+                    blue: HslBand {
+                        luminance: -28.0,
+                        ..HslBand::default()
+                    },
+                    ..HslState::default()
+                },
+                split_toning: SplitToningState {
+                    shadows: ToneTint {
+                        hue: 28.0,
+                        saturation: 46.0,
+                    },
+                    midtones: ToneTint {
+                        hue: 36.0,
+                        saturation: 42.0,
+                    },
+                    highlights: ToneTint {
+                        hue: 42.0,
+                        saturation: 36.0,
+                    },
+                    balance: 0.0,
+                },
+                curves: CurvesState {
+                    master: ToneCurve {
+                        points: vec![[0.0, 0.06], [0.25, 0.21], [0.75, 0.78], [1.0, 0.94]],
+                    },
+                    red: ToneCurve {
+                        points: vec![[0.0, 0.02], [0.25, 0.27], [0.75, 0.79], [1.0, 1.0]],
+                    },
+                    blue: ToneCurve {
+                        points: vec![[0.0, 0.0], [0.25, 0.21], [0.75, 0.69], [1.0, 0.91]],
                     },
                     ..CurvesState::default()
                 },
@@ -695,12 +972,75 @@ pub fn builtin_presets() -> Vec<PresetDefinition> {
             effects: EffectsState {
                 grain: GrainState {
                     amount: 34.0,
-                    size: 45.0,
+                    size: 42.0,
                     roughness: 58.0,
                 },
                 vignette: VignetteState {
-                    amount: -14.0,
-                    feather: 75.0,
+                    amount: -26.0,
+                    feather: 72.0,
+                    ..VignetteState::default()
+                },
+                ..EffectsState::default()
+            },
+        },
+        // 10. Cold Matte B&W — atmospheric low-contrast misty slate monochrome.
+        PresetDefinition {
+            id: "builtin:cold-matte-bw".to_string(),
+            name: "Cold Matte B&W".to_string(),
+            category: PresetCategory::BlackAndWhite,
+            builtin: true,
+            path: None,
+            color: ColorGradingState {
+                monochrome: true,
+                hsl: HslState {
+                    green: HslBand {
+                        luminance: -20.0,
+                        ..HslBand::default()
+                    },
+                    blue: HslBand {
+                        luminance: 14.0,
+                        ..HslBand::default()
+                    },
+                    ..HslState::default()
+                },
+                split_toning: SplitToningState {
+                    shadows: ToneTint {
+                        hue: 214.0,
+                        saturation: 44.0,
+                    },
+                    midtones: ToneTint {
+                        hue: 210.0,
+                        saturation: 24.0,
+                    },
+                    highlights: ToneTint {
+                        hue: 206.0,
+                        saturation: 16.0,
+                    },
+                    balance: -15.0,
+                },
+                curves: CurvesState {
+                    master: ToneCurve {
+                        points: vec![[0.0, 0.11], [0.28, 0.29], [0.75, 0.75], [1.0, 0.90]],
+                    },
+                    red: ToneCurve {
+                        points: vec![[0.0, 0.0], [0.25, 0.22], [0.75, 0.72], [1.0, 0.95]],
+                    },
+                    blue: ToneCurve {
+                        points: vec![[0.0, 0.05], [0.25, 0.30], [0.75, 0.79], [1.0, 1.0]],
+                    },
+                    ..CurvesState::default()
+                },
+                ..ColorGradingState::default()
+            },
+            effects: EffectsState {
+                grain: GrainState {
+                    amount: 30.0,
+                    size: 38.0,
+                    roughness: 54.0,
+                },
+                vignette: VignetteState {
+                    amount: -22.0,
+                    feather: 76.0,
                     ..VignetteState::default()
                 },
                 ..EffectsState::default()
@@ -1065,7 +1405,7 @@ mod tests {
             .iter()
             .filter(|p| p.category == PresetCategory::BlackAndWhite)
             .collect();
-        assert_eq!(bw.len(), 3);
+        assert_eq!(bw.len(), 4);
         for preset in bw {
             assert!(
                 preset.color.monochrome,
@@ -1078,6 +1418,91 @@ mod tests {
                 preset.name
             );
         }
+    }
+
+    #[test]
+    fn all_builtin_presets_are_visually_distinct_on_synthetic_scene() {
+        // Synthetic 32x16 working-linear scene covering neutral shadow/mid/highlight
+        // ramps plus skin-orange, foliage-green, and sky-blue swatches.
+        let (w, h) = (32usize, 16usize);
+        let mut data = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let t = x as f32 / (w - 1) as f32;
+                let lum = 0.02 + 0.78 * t * t;
+                let rgb = match y / 4 {
+                    0 => [lum, lum, lum],                             // neutral ramp
+                    1 => [lum * 1.15, lum * 0.75, lum * 0.42],        // warm skin / amber
+                    2 => [lum * 0.45, lum * 0.95, lum * 0.35],        // foliage green
+                    _ => [lum * 0.35, lum * 0.60, lum * 1.15],        // sky blue
+                };
+                data.extend_from_slice(&rgb);
+            }
+        }
+        let base = pipeline::LinearRgbImage::new(w, h, data).unwrap();
+        let mut scratch = Vec::new();
+        let neutral_rgb = pipeline::render_preset_thumb_into(
+            &base,
+            &mut scratch,
+            &ColorGradingState::default(),
+            &EffectsState::default(),
+            None,
+            false,
+        );
+
+        let presets = builtin_presets();
+        assert_eq!(presets.len(), 10);
+        let rendered: Vec<(&str, Vec<u8>)> = presets
+            .iter()
+            .map(|p| {
+                let applied = p.to_applied_preset();
+                let rgb = pipeline::render_preset_thumb_into(
+                    &base,
+                    &mut scratch,
+                    &ColorGradingState::default(),
+                    &EffectsState::default(),
+                    Some(&applied),
+                    false,
+                );
+                (p.name.as_str(), rgb)
+            })
+            .collect();
+
+        let mean_abs_diff = |a: &[u8], b: &[u8]| -> f32 {
+            let sum: u64 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| x.abs_diff(y) as u64)
+                .sum();
+            sum as f32 / a.len() as f32
+        };
+
+        for (name, rgb) in &rendered {
+            let diff = mean_abs_diff(&neutral_rgb, rgb);
+            assert!(
+                diff >= 6.0,
+                "preset '{name}' is too subtle vs neutral (mean_abs_diff={diff:.2})"
+            );
+        }
+
+        for i in 0..rendered.len() {
+            for j in (i + 1)..rendered.len() {
+                let (name_i, rgb_i) = &rendered[i];
+                let (name_j, rgb_j) = &rendered[j];
+                let diff = mean_abs_diff(rgb_i, rgb_j);
+                assert!(
+                    diff >= 4.5,
+                    "presets '{name_i}' and '{name_j}' look too similar (mean_abs_diff={diff:.2})"
+                );
+            }
+        }
+
+        // Verify darkroom toning direction on Warm Selenium (R > B) vs Cold Matte B&W (B > R).
+        let warm_rgb = &rendered.iter().find(|(n, _)| *n == "Warm Selenium").unwrap().1;
+        let cold_rgb = &rendered.iter().find(|(n, _)| *n == "Cold Matte B&W").unwrap().1;
+        let center_idx = (2 * w + w / 2) * 3;
+        assert!(warm_rgb[center_idx] > warm_rgb[center_idx + 2]);
+        assert!(cold_rgb[center_idx + 2] > cold_rgb[center_idx]);
     }
 
     #[test]

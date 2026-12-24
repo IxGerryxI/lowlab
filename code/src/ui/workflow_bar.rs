@@ -7,6 +7,7 @@
 
 use eframe::egui;
 
+use crate::core::settings::PersistedDevelopStep;
 use crate::core::sidecar::AdjustmentState;
 
 /// Vertical height reserved for the 5-chevron workflow bar.
@@ -40,7 +41,28 @@ impl DevelopStep {
     ];
 
     /// Default landing step in Develop (Step 1: Technical Corrections).
+    #[allow(dead_code)]
     pub const DEFAULT_ACTIVE: Self = Self::Technical;
+
+    pub const fn from_persisted(step: PersistedDevelopStep) -> Self {
+        match step {
+            PersistedDevelopStep::Technical => Self::Technical,
+            PersistedDevelopStep::ExposureWb => Self::ExposureWb,
+            PersistedDevelopStep::ColorGrading => Self::ColorGrading,
+            PersistedDevelopStep::Masks => Self::Masks,
+            PersistedDevelopStep::Effects => Self::Effects,
+        }
+    }
+
+    pub const fn to_persisted(self) -> PersistedDevelopStep {
+        match self {
+            Self::Technical => PersistedDevelopStep::Technical,
+            Self::ExposureWb => PersistedDevelopStep::ExposureWb,
+            Self::ColorGrading => PersistedDevelopStep::ColorGrading,
+            Self::Masks => PersistedDevelopStep::Masks,
+            Self::Effects => PersistedDevelopStep::Effects,
+        }
+    }
 
     pub const fn number(self) -> u8 {
         match self {

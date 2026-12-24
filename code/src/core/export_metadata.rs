@@ -1,8 +1,10 @@
 //! Pure-Rust EXIF preservation, GPS stripping, and LibRaw metadata fallback
-//! for JPEG exports (using existing `kamadak-exif`, zero new crates).
+//! for JPEG, TIFF, PNG, and WebP exports (using existing `kamadak-exif`, zero
+//! new crates).
 //!
 //! Policy:
-//! - `remove_metadata = true` -> emits no EXIF APP1 block at all.
+//! - `remove_metadata = true` -> emits no EXIF metadata (JPEG APP1, PNG `eXIf`,
+//!   WebP `EXIF`, or TIFF camera/EXIF/GPS tags).
 //! - `remove_metadata = false` -> copies an allowlist of standard photographic
 //!   TIFF/EXIF/GPS tags from the source file's primary IFD (excluding RAW
 //!   structural tags, thumbnail IFDs, and vendor `MakerNote` blocks whose
@@ -29,10 +31,45 @@ use crate::core::sidecar::GpsOverride;
 /// `65535 - 2 (segment length) - 6 ("Exif\0\0") = 65527` bytes.
 pub const MAX_JPEG_EXIF_BYTES: usize = 65_527;
 
-/// Builds the raw TIFF EXIF payload to pass to `JpegEncoder::set_exif_metadata`.
+/// Collects filtered primary-IFD TIFF/EXIF/GPS fields for an exported image
+/// (used directly by the TIFF encoder and serialized for JPEG/PNG/WebP).
+///
+/// Returns an empty vector when `remove_metadata` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_export_fields_for_source(
+    source: &Path,
+    raw_metadata: Option<&RawMetadata>,
+    gps_override: Option<&GpsOverride>,
+    width: u32,
+    height: u32,
+    dpi: Option<u16>,
+    remove_metadata: bool,
+    remove_gps: bool,
+) -> Vec<Field> {
+    if remove_metadata {
+        return Vec::new();
+    }
+
+    let source_exif = File::open(source)
+        .ok()
+        .and_then(|file| ExifReader::new().read_from_container(&mut BufReader::new(file)).ok());
+
+    collect_export_fields(
+        source_exif.as_ref(),
+        raw_metadata,
+        gps_override,
+        width,
+        height,
+        dpi,
+        remove_gps,
+    )
+}
+
+/// Builds the raw TIFF EXIF payload for JPEG APP1, PNG `eXIf`, and WebP `EXIF`.
 ///
 /// Returns `None` when `remove_metadata` is true or if serialization fails.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_export_exif(
     source: &Path,
     raw_metadata: Option<&RawMetadata>,
@@ -47,24 +84,23 @@ pub fn build_export_exif(
         return None;
     }
 
-    let source_exif = File::open(source)
-        .ok()
-        .and_then(|file| ExifReader::new().read_from_container(&mut BufReader::new(file)).ok());
-
-    build_export_exif_from_parsed(
-        source_exif.as_ref(),
+    let fields = collect_export_fields_for_source(
+        source,
         raw_metadata,
         gps_override,
         width,
         height,
         dpi,
+        false,
         remove_gps,
-    )
+    );
+    serialize_fields_with_app1_limit(fields)
 }
 
 /// Pure testable core: builds a serialized TIFF EXIF block from an optional
 /// already-parsed source `exif::Exif`, optional LibRaw `RawMetadata`, and
 /// optional non-destructive sidecar [`GpsOverride`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_export_exif_from_parsed(
     source_exif: Option<&exif::Exif>,
     raw_metadata: Option<&RawMetadata>,
@@ -74,7 +110,7 @@ pub fn build_export_exif_from_parsed(
     dpi: Option<u16>,
     remove_gps: bool,
 ) -> Option<Vec<u8>> {
-    let mut fields = collect_export_fields(
+    let fields = collect_export_fields(
         source_exif,
         raw_metadata,
         gps_override,
@@ -83,7 +119,17 @@ pub fn build_export_exif_from_parsed(
         dpi,
         remove_gps,
     );
+    serialize_fields_with_app1_limit(fields)
+}
 
+/// Serializes already-collected export EXIF fields into a raw TIFF EXIF
+/// payload suitable for JPEG APP1, PNG `eXIf`, and WebP `EXIF`, enforcing the
+/// 64 KiB APP1 size limit.
+pub fn serialize_export_exif_fields(fields: Vec<Field>) -> Option<Vec<u8>> {
+    serialize_fields_with_app1_limit(fields)
+}
+
+fn serialize_fields_with_app1_limit(mut fields: Vec<Field>) -> Option<Vec<u8>> {
     if let Some(bytes) = serialize_fields(&fields) {
         if bytes.len() <= MAX_JPEG_EXIF_BYTES {
             return Some(bytes);

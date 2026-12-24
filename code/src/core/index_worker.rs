@@ -19,12 +19,14 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+use crate::core::collections::CollectionRelocation;
+use crate::core::fingerprint::ContentFingerprint;
 use crate::core::library_index::{
     self, current_unix_secs, extract_for_index, stat_file, stat_sidecar_for_image,
-    ActiveThumbLookup, EncodedThumb, IndexQueryResult, IndexReadinessCounts, IndexStats,
-    IndexedImageRow, IndexedImageWrite, LibraryIndex, SidecarIndexSummary,
+    ActiveThumbLookup, CollectionHealItem, EncodedThumb, IndexQueryResult, IndexReadinessCounts,
+    IndexStats, IndexedImageRow, IndexedImageWrite, LibraryIndex, SidecarIndexSummary,
 };
-use crate::core::library_query::{IndexScope, LibraryFilter};
+use crate::core::library_query::{IndexScope, LibraryFilter, TagChoice, TimelineSummary};
 use crate::core::loader;
 use crate::core::settings::LibrarySort;
 use crate::core::sidecar;
@@ -104,7 +106,19 @@ pub enum IndexCommand {
     RescanFolder(PathBuf),
     SetPaused(bool),
     SetBusyThrottle(bool),
+    SetThumbCapBytes(u64),
+    ClearThumbnails,
     RequestStats,
+    LookupFingerprints {
+        generation: u64,
+        items: Vec<(PathBuf, ContentFingerprint)>,
+    },
+    RequestAllFingerprints {
+        token: u64,
+    },
+    HealCollections {
+        items: Vec<CollectionHealItem>,
+    },
     RebuildAll,
     Shutdown,
 }
@@ -120,8 +134,25 @@ pub enum IndexUpdate {
         readiness: IndexReadinessCounts,
         camera_choices: BTreeSet<String>,
         lens_choices: BTreeSet<String>,
+        tag_choices: Vec<TagChoice>,
         total_indexed_count: usize,
         error: Option<String>,
+    },
+    CatalogMetadata {
+        timeline: TimelineSummary,
+        all_tags: Vec<TagChoice>,
+    },
+    FingerprintMatches {
+        generation: u64,
+        matches: Vec<(PathBuf, PathBuf)>,
+    },
+    AllFingerprints {
+        token: u64,
+        fingerprints: HashSet<ContentFingerprint>,
+    },
+    CollectionHealing {
+        relocations: Vec<CollectionRelocation>,
+        backfills: Vec<(PathBuf, ContentFingerprint)>,
     },
     ThumbnailReady {
         generation: u64,
@@ -185,6 +216,14 @@ impl IndexHandle {
                 .send(IndexCommand::RequestThumbnails { generation, paths });
         }
     }
+
+    pub fn lookup_fingerprints(&self, generation: u64, items: Vec<(PathBuf, ContentFingerprint)>) {
+        if !items.is_empty() {
+            let _ = self
+                .tx
+                .send(IndexCommand::LookupFingerprints { generation, items });
+        }
+    }
 }
 
 pub struct IndexWorker {
@@ -238,6 +277,7 @@ impl IndexWorker {
                     }
                 };
                 let mut state = WorkerState::new(index, upd_tx, wake);
+                state.emit_catalog_metadata();
                 state.run(cmd_rx);
             })?;
         Ok(Self {
@@ -330,8 +370,28 @@ impl IndexWorker {
         let _ = self.tx.send(IndexCommand::SetBusyThrottle(busy));
     }
 
+    pub fn set_thumb_cap_bytes(&self, max_bytes: u64) {
+        let _ = self.tx.send(IndexCommand::SetThumbCapBytes(max_bytes));
+    }
+
+    pub fn clear_thumbnails(&self) {
+        let _ = self.tx.send(IndexCommand::ClearThumbnails);
+    }
+
     pub fn request_stats(&self) {
         let _ = self.tx.send(IndexCommand::RequestStats);
+    }
+
+    pub fn request_all_fingerprints(&self, token: u64) {
+        let _ = self
+            .tx
+            .send(IndexCommand::RequestAllFingerprints { token });
+    }
+
+    pub fn heal_collections(&self, items: Vec<CollectionHealItem>) {
+        if !items.is_empty() {
+            let _ = self.tx.send(IndexCommand::HealCollections { items });
+        }
     }
 
     pub fn rebuild_all(&self) {
@@ -578,6 +638,7 @@ impl<W: Fn()> WorkerState<W> {
                             affected_dirs: parent,
                             total_indexed: total,
                         });
+                        self.emit_catalog_metadata();
                     }
                     Ok(false) => {
                         // Image wasn't indexed yet (e.g. opened from outside roots or
@@ -608,6 +669,7 @@ impl<W: Fn()> WorkerState<W> {
                     affected_dirs: dirs,
                     total_indexed: total,
                 });
+                self.emit_catalog_metadata();
                 self.emit_progress(true, None);
             }
             IndexCommand::VerifyFolder {
@@ -679,6 +741,56 @@ impl<W: Fn()> WorkerState<W> {
                     "Failed to read index stats: {error}"
                 ))),
             },
+            IndexCommand::LookupFingerprints { generation, items } => {
+                if let Ok(matches) = self.index.lookup_fingerprints(&items) {
+                    if !matches.is_empty() {
+                        self.send(IndexUpdate::FingerprintMatches {
+                            generation,
+                            matches,
+                        });
+                    }
+                }
+            }
+            IndexCommand::RequestAllFingerprints { token } => {
+                let fingerprints = self.index.all_fingerprints().unwrap_or_default();
+                self.send(IndexUpdate::AllFingerprints {
+                    token,
+                    fingerprints,
+                });
+            }
+            IndexCommand::HealCollections { items } => {
+                if let Ok(outcome) = self.index.heal_collections(&items) {
+                    if !outcome.relocations.is_empty() || !outcome.backfills.is_empty() {
+                        self.send(IndexUpdate::CollectionHealing {
+                            relocations: outcome.relocations,
+                            backfills: outcome.backfills,
+                        });
+                    }
+                }
+            }
+            IndexCommand::SetThumbCapBytes(max_bytes) => {
+                if let Err(error) = self.index.set_thumb_cap_and_evict(max_bytes) {
+                    self.send(IndexUpdate::Error(format!(
+                        "Failed to update thumbnail cache limit: {error}"
+                    )));
+                    return;
+                }
+                if let Ok(stats) = self.index.stats() {
+                    self.send(IndexUpdate::Stats(stats));
+                }
+            }
+            IndexCommand::ClearThumbnails => {
+                self.thumb_queue.clear();
+                if let Err(error) = self.index.clear_thumbnails() {
+                    self.send(IndexUpdate::Error(format!(
+                        "Failed to clear cached thumbnails: {error}"
+                    )));
+                    return;
+                }
+                if let Ok(stats) = self.index.stats() {
+                    self.send(IndexUpdate::Stats(stats));
+                }
+            }
             IndexCommand::RebuildAll => {
                 self.batch.clear();
                 self.batch_started = None;
@@ -701,6 +813,7 @@ impl<W: Fn()> WorkerState<W> {
                     self.scanning_roots.insert(root.clone());
                 }
                 self.was_active = !self.pending_roots.is_empty();
+                self.emit_catalog_metadata();
                 self.emit_progress(true, None);
                 if let Ok(stats) = self.index.stats() {
                     self.send(IndexUpdate::Stats(stats));
@@ -813,6 +926,7 @@ impl<W: Fn()> WorkerState<W> {
             images_only: true,
             raw_only: false,
             include_metadata: false,
+            compute_fingerprints: false,
         };
         let Ok(disk_files) = thumb_worker::list_files(folder, options) else {
             return;
@@ -875,6 +989,7 @@ impl<W: Fn()> WorkerState<W> {
             images_only: true,
             raw_only: false,
             include_metadata: false,
+            compute_fingerprints: false,
         };
         let Ok(disk_files) = thumb_worker::list_files(root, options) else {
             self.scanning_roots.remove(root);
@@ -1013,8 +1128,15 @@ impl<W: Fn()> WorkerState<W> {
                 affected_dirs: dirs,
                 total_indexed: total,
             });
+            self.emit_catalog_metadata();
         }
         self.emit_progress(force_progress, None);
+    }
+
+    fn emit_catalog_metadata(&self) {
+        let timeline = self.index.timeline_summary().unwrap_or_default();
+        let all_tags = self.index.list_all_tags().unwrap_or_default();
+        self.send(IndexUpdate::CatalogMetadata { timeline, all_tags });
     }
 
     fn finish_active_run(&mut self) {
@@ -1141,6 +1263,7 @@ impl<W: Fn()> WorkerState<W> {
                         images_only: false,
                         raw_only: false,
                         include_metadata: false,
+                        compute_fingerprints: false,
                     },
                 ) {
                     for p in all {
@@ -1163,6 +1286,7 @@ impl<W: Fn()> WorkerState<W> {
                 readiness: IndexReadinessCounts::default(),
                 camera_choices: BTreeSet::new(),
                 lens_choices: BTreeSet::new(),
+                tag_choices: Vec::new(),
                 total_indexed_count,
                 error: Some(error),
             });
@@ -1179,6 +1303,7 @@ impl<W: Fn()> WorkerState<W> {
                 readiness,
                 camera_choices,
                 lens_choices,
+                tag_choices,
                 total_indexed_count,
             }) => {
                 self.send(IndexUpdate::QueryResult {
@@ -1190,6 +1315,7 @@ impl<W: Fn()> WorkerState<W> {
                     readiness,
                     camera_choices,
                     lens_choices,
+                    tag_choices,
                     total_indexed_count,
                     error: None,
                 });
@@ -1204,6 +1330,7 @@ impl<W: Fn()> WorkerState<W> {
                     readiness: IndexReadinessCounts::default(),
                     camera_choices: BTreeSet::new(),
                     lens_choices: BTreeSet::new(),
+                    tag_choices: Vec::new(),
                     total_indexed_count: 0,
                     error: Some(error.to_string()),
                 });

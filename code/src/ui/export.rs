@@ -21,9 +21,10 @@ use eframe::egui;
 use uuid::Uuid;
 
 use crate::core::export::{
-    ExportCollisionPolicy, ExportDestination, ExportFinishedDestination, ExportSettings,
-    ExportTarget, DEFAULT_RESIZE_LONG_EDGE, MAX_EXPORT_DPI, MAX_JPEG_QUALITY, MAX_MAX_LONG_EDGE,
-    MIN_EXPORT_DPI, MIN_JPEG_QUALITY, MIN_MAX_LONG_EDGE,
+    ExportBitDepth, ExportCollisionPolicy, ExportDestination, ExportFinishedDestination,
+    ExportFormat, ExportFormats, ExportSettings, ExportTarget, TiffCompression,
+    DEFAULT_RESIZE_LONG_EDGE, MAX_EXPORT_DPI, MAX_JPEG_QUALITY, MAX_MAX_LONG_EDGE,
+    MAX_WEBP_QUALITY, MIN_EXPORT_DPI, MIN_JPEG_QUALITY, MIN_MAX_LONG_EDGE, MIN_WEBP_QUALITY,
 };
 use crate::core::export_presets::{
     is_builtin_name, ExportPresetDefinition, ExportPresetDestination, ExportPresetValues,
@@ -112,7 +113,13 @@ enum CenterView {
 pub struct ExportInitialSettings {
     pub dest_dir: Option<PathBuf>,
     pub same_as_original: bool,
+    pub formats: ExportFormats,
     pub jpeg_quality: u8,
+    pub tiff_bit_depth: ExportBitDepth,
+    pub tiff_compression: TiffCompression,
+    pub png_bit_depth: ExportBitDepth,
+    pub webp_lossless: bool,
+    pub webp_quality: u8,
     pub max_long_edge: Option<u32>,
     pub dpi: Option<u16>,
     pub remove_metadata: bool,
@@ -217,7 +224,13 @@ pub struct ExportWorkspace {
     dest_input: String,
     same_as_original: bool,
     subfolder: String,
+    formats: ExportFormats,
     jpeg_quality: u8,
+    tiff_bit_depth: ExportBitDepth,
+    tiff_compression: TiffCompression,
+    png_bit_depth: ExportBitDepth,
+    webp_lossless: bool,
+    webp_quality: u8,
     resize_enabled: bool,
     max_long_edge: u32,
     dpi_enabled: bool,
@@ -332,9 +345,17 @@ impl ExportWorkspace {
             dest_input,
             same_as_original: initial.same_as_original,
             subfolder: String::new(),
+            formats: initial.formats,
             jpeg_quality: initial
                 .jpeg_quality
                 .clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
+            tiff_bit_depth: initial.tiff_bit_depth,
+            tiff_compression: initial.tiff_compression,
+            png_bit_depth: initial.png_bit_depth,
+            webp_lossless: initial.webp_lossless,
+            webp_quality: initial
+                .webp_quality
+                .clamp(MIN_WEBP_QUALITY, MAX_WEBP_QUALITY),
             resize_enabled,
             max_long_edge,
             dpi_enabled,
@@ -394,7 +415,7 @@ impl ExportWorkspace {
         self.selected_edits.contains_key(path)
     }
 
-    fn total_output_count(&self) -> usize {
+    fn total_edit_output_count(&self) -> usize {
         self.selected_edits
             .iter()
             .map(|(path, ids)| {
@@ -409,6 +430,10 @@ impl ExportWorkspace {
                 }
             })
             .sum()
+    }
+
+    fn total_output_count(&self) -> usize {
+        self.total_edit_output_count() * self.formats.len()
     }
 
     /// Evaluates the automatic default Quick Scope:
@@ -573,7 +598,13 @@ impl ExportWorkspace {
         ExportInitialSettings {
             dest_dir,
             same_as_original: self.same_as_original,
+            formats: self.formats,
             jpeg_quality: self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
+            tiff_bit_depth: self.tiff_bit_depth,
+            tiff_compression: self.tiff_compression,
+            png_bit_depth: self.png_bit_depth,
+            webp_lossless: self.webp_lossless,
+            webp_quality: self.webp_quality.clamp(MIN_WEBP_QUALITY, MAX_WEBP_QUALITY),
             max_long_edge: self.current_max_long_edge(),
             dpi: self.current_dpi(),
             remove_metadata: self.remove_metadata,
@@ -722,6 +753,7 @@ impl ExportWorkspace {
                 generation,
                 path,
                 image,
+                ..
             } => {
                 if generation != self.extra_listing_generation
                     || self.extra_thumbs.contains_key(&path)
@@ -797,6 +829,7 @@ impl ExportWorkspace {
                     images_only: true,
                     raw_only: false,
                     include_metadata: true,
+                    compute_fingerprints: false,
                 },
             );
         } else {
@@ -850,7 +883,21 @@ impl ExportWorkspace {
 
     fn apply_preset(&mut self, preset: &ExportPresetDefinition) {
         let v = &preset.values;
-        self.jpeg_quality = v.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+        self.formats = v.formats;
+        if v.formats.contains(ExportFormat::Jpeg) {
+            self.jpeg_quality = v.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
+        }
+        if v.formats.contains(ExportFormat::Tiff) {
+            self.tiff_bit_depth = v.tiff_bit_depth;
+            self.tiff_compression = v.tiff_compression;
+        }
+        if v.formats.contains(ExportFormat::Png) {
+            self.png_bit_depth = v.png_bit_depth;
+        }
+        if v.formats.contains(ExportFormat::Webp) {
+            self.webp_lossless = v.webp_lossless;
+            self.webp_quality = v.webp_quality.clamp(MIN_WEBP_QUALITY, MAX_WEBP_QUALITY);
+        }
         match v.max_long_edge {
             Some(px) => {
                 self.resize_enabled = true;
@@ -894,7 +941,22 @@ impl ExportWorkspace {
 
     fn matches_preset(&self, preset: &ExportPresetDefinition) -> bool {
         let v = &preset.values;
-        let output_matches = self.jpeg_quality == v.jpeg_quality
+        if self.formats != v.formats {
+            return false;
+        }
+        let codec_matches = v.formats.iter().all(|format| match format {
+            ExportFormat::Jpeg => self.jpeg_quality == v.jpeg_quality,
+            ExportFormat::Tiff => {
+                self.tiff_bit_depth == v.tiff_bit_depth
+                    && self.tiff_compression == v.tiff_compression
+            }
+            ExportFormat::Png => self.png_bit_depth == v.png_bit_depth,
+            ExportFormat::Webp => {
+                self.webp_lossless == v.webp_lossless
+                    && (self.webp_lossless || self.webp_quality == v.webp_quality)
+            }
+        });
+        let output_matches = codec_matches
             && self.current_max_long_edge() == v.max_long_edge
             && self.current_dpi() == v.dpi
             && self.remove_metadata == v.remove_metadata
@@ -938,7 +1000,13 @@ impl ExportWorkspace {
             }
         };
         Ok(ExportPresetValues {
+            formats: self.formats,
             jpeg_quality: self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
+            tiff_bit_depth: self.tiff_bit_depth,
+            tiff_compression: self.tiff_compression,
+            png_bit_depth: self.png_bit_depth,
+            webp_lossless: self.webp_lossless,
+            webp_quality: self.webp_quality.clamp(MIN_WEBP_QUALITY, MAX_WEBP_QUALITY),
             max_long_edge: self.current_max_long_edge(),
             dpi: self.current_dpi(),
             remove_metadata: self.remove_metadata,
@@ -965,7 +1033,13 @@ impl ExportWorkspace {
         Some(ExportSettings {
             destination,
             subfolder,
+            formats: self.formats,
             jpeg_quality: self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
+            tiff_bit_depth: self.tiff_bit_depth,
+            tiff_compression: self.tiff_compression,
+            png_bit_depth: self.png_bit_depth,
+            webp_lossless: self.webp_lossless,
+            webp_quality: self.webp_quality.clamp(MIN_WEBP_QUALITY, MAX_WEBP_QUALITY),
             max_long_edge: self.current_max_long_edge(),
             dpi: self.current_dpi(),
             remove_metadata: self.remove_metadata,
@@ -1898,6 +1972,27 @@ fn grid_cell(
 
 fn preset_tooltip(preset: &ExportPresetDefinition) -> String {
     let v = &preset.values;
+    let format_desc = v
+        .formats
+        .iter()
+        .map(|format| match format {
+            ExportFormat::Jpeg => format!("JPEG Q{}", v.jpeg_quality),
+            ExportFormat::Tiff => format!(
+                "TIFF {} ({})",
+                v.tiff_bit_depth.label(),
+                v.tiff_compression.label()
+            ),
+            ExportFormat::Png => format!("PNG {}", v.png_bit_depth.label()),
+            ExportFormat::Webp => {
+                if v.webp_lossless {
+                    "WebP lossless".to_string()
+                } else {
+                    format!("WebP Q{}", v.webp_quality)
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
     let size = match v.max_long_edge {
         Some(px) => format!("{px} px"),
         None => "Full res".to_string(),
@@ -1913,7 +2008,7 @@ fn preset_tooltip(preset: &ExportPresetDefinition) -> String {
     } else {
         "keep EXIF"
     };
-    format!("{size}{dpi}, Q{}, {meta}", v.jpeg_quality)
+    format!("{format_desc}, {size}{dpi}, {meta}")
 }
 
 fn presets_section(
@@ -2137,22 +2232,157 @@ pub fn show_settings_panel(
                     ui.separator();
                     ui.add_space(6.0);
 
-                    section_title(ui, "Output format");
-                    ui.label(egui::RichText::new("JPEG (sRGB)").weak());
-                    ui.add_space(8.0);
-
-                    section_title(ui, "JPEG quality");
-                    ui.scope(|ui| {
-                        ui.spacing_mut().slider_width =
-                            (ui.available_width() - 68.0).clamp(80.0, 220.0);
-                        ui.add(
-                            egui::Slider::new(
-                                &mut ws.jpeg_quality,
-                                MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY,
-                            )
-                            .clamping(egui::SliderClamping::Always),
-                        );
+                    section_title(ui, "Output formats (sRGB)");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let is_single = !ws.formats.is_multi();
+                        for format in ExportFormat::ALL {
+                            let selected = ws.formats.contains(format);
+                            let base_tip = match format {
+                                ExportFormat::Jpeg => "8-bit lossy sRGB JPEG (.jpg) — universal compatibility",
+                                ExportFormat::Tiff => "8-bit or 16-bit lossless sRGB TIFF (.tif) — archival & external editing",
+                                ExportFormat::Png => "8-bit or 16-bit lossless sRGB PNG (.png)",
+                                ExportFormat::Webp => "8-bit lossy or lossless sRGB WebP (.webp) — compact web delivery",
+                            };
+                            let tip = if selected && is_single {
+                                format!("{base_tip}\nAt least one format must remain selected (click others to export multiple formats at once)")
+                            } else {
+                                format!("{base_tip}\nClick to toggle (select multiple formats to export at once)")
+                            };
+                            if ui
+                                .selectable_label(selected, format.label())
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                ws.formats.toggle(format);
+                            }
+                        }
                     });
+                    ui.add_space(6.0);
+
+                    let multi = ws.formats.is_multi();
+                    for (idx, format) in ws.formats.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(6.0);
+                        }
+                        match format {
+                            ExportFormat::Jpeg => {
+                                if multi {
+                                    ui.label(egui::RichText::new("JPEG quality").small().strong());
+                                } else {
+                                    section_title(ui, "JPEG quality");
+                                }
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().slider_width =
+                                        (ui.available_width() - 68.0).clamp(80.0, 220.0);
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut ws.jpeg_quality,
+                                            MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY,
+                                        )
+                                        .clamping(egui::SliderClamping::Always),
+                                    );
+                                });
+                            }
+                            ExportFormat::Tiff => {
+                                if multi {
+                                    ui.label(egui::RichText::new("TIFF").small().strong());
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("Bit depth");
+                                    ui.add_space(4.0);
+                                    ui.selectable_value(
+                                        &mut ws.tiff_bit_depth,
+                                        ExportBitDepth::Bit16,
+                                        ExportBitDepth::Bit16.label(),
+                                    )
+                                    .on_hover_text("16-bit per channel — maximum tonal precision");
+                                    ui.selectable_value(
+                                        &mut ws.tiff_bit_depth,
+                                        ExportBitDepth::Bit8,
+                                        ExportBitDepth::Bit8.label(),
+                                    )
+                                    .on_hover_text("8-bit per channel — smaller files");
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Compression");
+                                    ui.add_space(4.0);
+                                    ui.selectable_value(
+                                        &mut ws.tiff_compression,
+                                        TiffCompression::Deflate,
+                                        TiffCompression::Deflate.label(),
+                                    )
+                                    .on_hover_text("Lossless ZIP/Deflate with horizontal predictor (best ratio)");
+                                    ui.selectable_value(
+                                        &mut ws.tiff_compression,
+                                        TiffCompression::Lzw,
+                                        TiffCompression::Lzw.label(),
+                                    )
+                                    .on_hover_text("Lossless LZW with horizontal predictor (wide legacy support)");
+                                    ui.selectable_value(
+                                        &mut ws.tiff_compression,
+                                        TiffCompression::None,
+                                        TiffCompression::None.label(),
+                                    )
+                                    .on_hover_text("Uncompressed (fastest encode, largest files)");
+                                });
+                            }
+                            ExportFormat::Png => {
+                                if multi {
+                                    ui.label(egui::RichText::new("PNG").small().strong());
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("Bit depth");
+                                    ui.add_space(4.0);
+                                    ui.selectable_value(
+                                        &mut ws.png_bit_depth,
+                                        ExportBitDepth::Bit8,
+                                        ExportBitDepth::Bit8.label(),
+                                    )
+                                    .on_hover_text("8-bit per channel sRGB PNG");
+                                    ui.selectable_value(
+                                        &mut ws.png_bit_depth,
+                                        ExportBitDepth::Bit16,
+                                        ExportBitDepth::Bit16.label(),
+                                    )
+                                    .on_hover_text("16-bit per channel sRGB PNG");
+                                });
+                                if !multi {
+                                    ui.label(
+                                        egui::RichText::new("Lossless compression").small().weak(),
+                                    );
+                                }
+                            }
+                            ExportFormat::Webp => {
+                                if multi {
+                                    ui.label(egui::RichText::new("WebP").small().strong());
+                                }
+                                ui.checkbox(&mut ws.webp_lossless, "Lossless");
+                                if !ws.webp_lossless {
+                                    ui.add_space(4.0);
+                                    if multi {
+                                        ui.label(
+                                            egui::RichText::new("WebP quality").small().weak(),
+                                        );
+                                    } else {
+                                        section_title(ui, "WebP quality");
+                                    }
+                                    ui.scope(|ui| {
+                                        ui.spacing_mut().slider_width =
+                                            (ui.available_width() - 68.0).clamp(80.0, 220.0);
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut ws.webp_quality,
+                                                MIN_WEBP_QUALITY..=MAX_WEBP_QUALITY,
+                                            )
+                                            .clamping(egui::SliderClamping::Always),
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                    }
                     ui.add_space(8.0);
 
                     section_title(ui, "Size & resolution");
@@ -2191,6 +2421,21 @@ pub fn show_settings_panel(
                             ui.label(egui::RichText::new("Default").small().weak());
                         }
                     });
+                    if ws.formats.contains(ExportFormat::Webp)
+                        && ws.dpi_enabled
+                        && ws.remove_metadata
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "WebP stores DPI in EXIF (omitted when metadata is removed)",
+                                )
+                                .small()
+                                .weak(),
+                            )
+                            .wrap(),
+                        );
+                    }
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -2218,10 +2463,14 @@ pub fn show_settings_panel(
                     ui.add_space(6.0);
 
                     section_title(ui, "If file exists");
+                    let rename_label = match ws.formats.single_format() {
+                        Some(single) => format!("Auto-rename (photo_1.{})", single.extension()),
+                        None => "Auto-rename (photo_1.<ext>)".to_string(),
+                    };
                     ui.radio_value(
                         &mut ws.collision,
                         ExportCollisionPolicy::AutoRename,
-                        "Auto-rename (photo_1.jpg)",
+                        rename_label,
                     );
                     ui.radio_value(&mut ws.collision, ExportCollisionPolicy::Skip, "Skip");
                     ui.radio_value(
@@ -2405,7 +2654,13 @@ pub fn show_footer(
             let output_files = ws.total_output_count();
             let in_ws = ws.working_set_selected_count();
             let extra = ws.extra_selected_count();
-            let count_text = if output_files > selected_photos {
+            let count_text = if ws.formats.is_multi() && selected_photos > 0 {
+                let photo_noun = if selected_photos == 1 { "photo" } else { "photos" };
+                format!(
+                    "{output_files} files from {selected_photos} {photo_noun} ({})",
+                    ws.formats.label_list()
+                )
+            } else if output_files > selected_photos {
                 let photo_noun = if selected_photos == 1 { "photo" } else { "photos" };
                 format!("{output_files} exports from {selected_photos} {photo_noun}")
             } else if extra > 0 && in_ws > 0 {
@@ -2433,14 +2688,18 @@ pub fn show_footer(
             } else {
                 "Export".to_string()
             };
+            let format_desc = match ws.formats.single_format() {
+                Some(single) => format!("{} file(s)", single.label()),
+                None => format!("files ({})", ws.formats.label_list()),
+            };
             let tooltip = if output_count == 0 {
                 "Select one or more photos to export".to_string()
             } else if !settings_valid {
                 "Choose a valid destination folder and subfolder name".to_string()
             } else if let Some(dest) = ws.destination_preview_text() {
-                format!("Export {output_count} JPEG(s) to {dest}")
+                format!("Export {output_count} {format_desc} to {dest}")
             } else {
-                format!("Export {output_count} JPEG(s)")
+                format!("Export {output_count} {format_desc}")
             };
             let visuals = ui.visuals();
             let button = egui::Button::new(egui::RichText::new(button_label).strong()).fill(
@@ -2483,7 +2742,13 @@ mod tests {
         ExportInitialSettings {
             dest_dir,
             same_as_original: false,
+            formats: ExportFormats::single(ExportFormat::Jpeg),
             jpeg_quality: 90,
+            tiff_bit_depth: ExportBitDepth::Bit16,
+            tiff_compression: TiffCompression::Deflate,
+            png_bit_depth: ExportBitDepth::Bit8,
+            webp_lossless: false,
+            webp_quality: 85,
             max_long_edge: None,
             dpi: None,
             remove_metadata: false,
@@ -2754,7 +3019,13 @@ mod tests {
             builtin: false,
             path: Some(dir.join("preset.toml")),
             values: ExportPresetValues {
+                formats: ExportFormats::single(ExportFormat::Jpeg),
                 jpeg_quality: 84,
+                tiff_bit_depth: ExportBitDepth::Bit16,
+                tiff_compression: TiffCompression::Deflate,
+                png_bit_depth: ExportBitDepth::Bit8,
+                webp_lossless: false,
+                webp_quality: 85,
                 max_long_edge: Some(2048),
                 dpi: Some(300),
                 remove_metadata: false,
@@ -2768,78 +3039,93 @@ mod tests {
         });
 
         let right_width = 310.0f32;
-        for (same_as_original, saving_preset) in [(false, true), (true, false)] {
-            for (vw, vh) in [(1024.0f32, 700.0f32), (1280.0, 800.0), (1920.0, 1080.0)] {
-                let ctx = egui::Context::default();
-                let mut ws = ExportWorkspace::open(
-                    std::slice::from_ref(&dir),
-                    Some(dir.clone()),
-                    Vec::new(),
-                    HashSet::new(),
-                    HashMap::new(),
-                    None,
-                    ExportInitialSettings {
-                        dest_dir: Some(dir.clone()),
-                        same_as_original,
-                        jpeg_quality: 88,
-                        max_long_edge: Some(2048),
-                        dpi: Some(300),
-                        remove_metadata: false,
-                        remove_gps: true,
-                        collision: ExportCollisionPolicy::AutoRename,
-                    },
-                    ctx.clone(),
-                );
-                ws.subfolder = "client-web-exports".to_string();
-                ws.active_preset_id = Some(long_preset_id.clone());
-                ws.saving_preset = saving_preset;
-                ws.preset_name_input = "Another Long Preset Name".to_string();
-                ws.preset_error =
-                    Some("Example validation error that should wrap cleanly".into());
-                ws.confirm_delete_preset = !saving_preset;
+        let format_cases = [
+            ExportFormats::single(ExportFormat::Jpeg),
+            ExportFormats::single(ExportFormat::Tiff),
+            ExportFormats::single(ExportFormat::Png),
+            ExportFormats::single(ExportFormat::Webp),
+            ExportFormats::from_iter_or_default(ExportFormat::ALL),
+        ];
+        for formats in format_cases {
+            for (same_as_original, saving_preset) in [(false, true), (true, false)] {
+                for (vw, vh) in [(1024.0f32, 700.0f32), (1280.0, 800.0), (1920.0, 1080.0)] {
+                    let ctx = egui::Context::default();
+                    let mut ws = ExportWorkspace::open(
+                        std::slice::from_ref(&dir),
+                        Some(dir.clone()),
+                        Vec::new(),
+                        HashSet::new(),
+                        HashMap::new(),
+                        None,
+                        ExportInitialSettings {
+                            dest_dir: Some(dir.clone()),
+                            same_as_original,
+                            formats,
+                            jpeg_quality: 88,
+                            tiff_bit_depth: ExportBitDepth::Bit16,
+                            tiff_compression: TiffCompression::Deflate,
+                            png_bit_depth: ExportBitDepth::Bit16,
+                            webp_lossless: false,
+                            webp_quality: 85,
+                            max_long_edge: Some(2048),
+                            dpi: Some(300),
+                            remove_metadata: false,
+                            remove_gps: true,
+                            collision: ExportCollisionPolicy::AutoRename,
+                        },
+                        ctx.clone(),
+                    );
+                    ws.subfolder = "client-web-exports".to_string();
+                    ws.active_preset_id = Some(long_preset_id.clone());
+                    ws.saving_preset = saving_preset;
+                    ws.preset_name_input = "Another Long Preset Name".to_string();
+                    ws.preset_error =
+                        Some("Example validation error that should wrap cleanly".into());
+                    ws.confirm_delete_preset = !saving_preset;
 
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(vw, vh),
-                    )),
-                    ..Default::default()
-                };
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(vw, vh),
+                        )),
+                        ..Default::default()
+                    };
 
-                for _ in 0..3 {
-                    let mut output = ctx.run_ui(input.clone(), |ui| {
-                        egui::Panel::right("sidebar-right")
-                            .exact_size(right_width)
-                            .resizable(false)
-                            .show(ui, |ui| {
-                                let _ = show_settings_panel(ui, &mut ws, &presets);
-                            });
-                        egui::CentralPanel::default().show(ui, |_ui| {});
-                    });
-                    output.textures_delta.clear();
+                    for _ in 0..3 {
+                        let mut output = ctx.run_ui(input.clone(), |ui| {
+                            egui::Panel::right("sidebar-right")
+                                .exact_size(right_width)
+                                .resizable(false)
+                                .show(ui, |ui| {
+                                    let _ = show_settings_panel(ui, &mut ws, &presets);
+                                });
+                            egui::CentralPanel::default().show(ui, |_ui| {});
+                        });
+                        output.textures_delta.clear();
+                    }
+
+                    let right_panel = egui::containers::panel::PanelState::load(
+                        &ctx,
+                        egui::Id::new("sidebar-right"),
+                    )
+                    .expect("right export settings panel state must exist");
+                    assert!(
+                        (right_panel.outer_rect.width() - right_width).abs() <= 2.0,
+                        "formats {formats:?} viewport {vw}x{vh}: right panel width {} != expected {right_width}",
+                        right_panel.outer_rect.width()
+                    );
+                    assert!(
+                        right_panel.outer_rect.max.x <= vw + 2.0,
+                        "formats {formats:?} viewport {vw}x{vh}: right panel overflowed viewport right edge ({} > {vw})",
+                        right_panel.outer_rect.max.x
+                    );
+                    let expected_left_x = right_panel.outer_rect.max.x - right_width;
+                    assert!(
+                        (right_panel.outer_rect.min.x - expected_left_x).abs() <= 2.0,
+                        "formats {formats:?} viewport {vw}x{vh}: right panel min.x shifted ({} vs {expected_left_x})",
+                        right_panel.outer_rect.min.x
+                    );
                 }
-
-                let right_panel = egui::containers::panel::PanelState::load(
-                    &ctx,
-                    egui::Id::new("sidebar-right"),
-                )
-                .expect("right export settings panel state must exist");
-                assert!(
-                    (right_panel.outer_rect.width() - right_width).abs() <= 2.0,
-                    "viewport {vw}x{vh}: right panel width {} != expected {right_width}",
-                    right_panel.outer_rect.width()
-                );
-                assert!(
-                    right_panel.outer_rect.max.x <= vw + 2.0,
-                    "viewport {vw}x{vh}: right panel overflowed viewport right edge ({} > {vw})",
-                    right_panel.outer_rect.max.x
-                );
-                let expected_left_x = right_panel.outer_rect.max.x - right_width;
-                assert!(
-                    (right_panel.outer_rect.min.x - expected_left_x).abs() <= 2.0,
-                    "viewport {vw}x{vh}: right panel min.x shifted ({} vs {expected_left_x})",
-                    right_panel.outer_rect.min.x
-                );
             }
         }
 
@@ -2865,16 +3151,7 @@ mod tests {
             HashSet::new(),
             HashMap::new(),
             Some(a.clone()),
-            ExportInitialSettings {
-                dest_dir: Some(dir.clone()),
-                same_as_original: false,
-                jpeg_quality: 90,
-                max_long_edge: None,
-                dpi: None,
-                remove_metadata: false,
-                remove_gps: false,
-                collision: ExportCollisionPolicy::AutoRename,
-            },
+            default_initial_settings(Some(dir.clone())),
             egui::Context::default(),
         );
         ws.set_library_selection(vec![b.clone(), c.clone()]);
@@ -2953,6 +3230,126 @@ mod tests {
         assert_eq!(ws.total_output_count(), 1);
         let req = ws.build_start_request().expect("request");
         assert_eq!(req.targets[0].edit_ids, vec![e_bw]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_presets_preserves_independent_format_settings_and_matches_accurately() {
+        use crate::core::export_presets::{
+            builtin_export_presets, BUILTIN_ARCHIVE_ID, BUILTIN_WEB_ID,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("lowlab-export-presets-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let presets = builtin_export_presets();
+        let web = presets.iter().find(|p| p.id == BUILTIN_WEB_ID).unwrap();
+        let archive = presets.iter().find(|p| p.id == BUILTIN_ARCHIVE_ID).unwrap();
+
+        let mut ws = ExportWorkspace::open(
+            std::slice::from_ref(&dir),
+            Some(dir.clone()),
+            Vec::new(),
+            HashSet::new(),
+            HashMap::new(),
+            None,
+            default_initial_settings(Some(dir.clone())),
+            egui::Context::default(),
+        );
+
+        ws.apply_preset(web);
+        assert_eq!(ws.formats, ExportFormats::single(ExportFormat::Jpeg));
+        assert_eq!(ws.jpeg_quality, 82);
+        assert!(ws.matches_preset(web));
+        assert!(!ws.matches_preset(archive));
+
+        // Applying Archive switches to 16-bit TIFF Deflate without overwriting JPEG quality.
+        ws.apply_preset(archive);
+        assert_eq!(ws.formats, ExportFormats::single(ExportFormat::Tiff));
+        assert_eq!(ws.tiff_bit_depth, ExportBitDepth::Bit16);
+        assert_eq!(ws.tiff_compression, TiffCompression::Deflate);
+        assert_eq!(ws.jpeg_quality, 82);
+        assert!(ws.matches_preset(archive));
+
+        // Toggling JPEG on creates a multi-format selection (JPEG + TIFF) and marks Archive modified.
+        assert!(ws.formats.toggle(ExportFormat::Jpeg));
+        assert!(!ws.matches_preset(archive));
+        assert_eq!(
+            ws.formats,
+            ExportFormats::from_iter_or_default([ExportFormat::Jpeg, ExportFormat::Tiff])
+        );
+
+        // Capturing and matching a multi-format user preset works cleanly.
+        let multi_values = ws.capture_preset_values().unwrap();
+        let multi_preset = ExportPresetDefinition {
+            id: "user:delivery".to_string(),
+            name: "Delivery".to_string(),
+            builtin: false,
+            path: None,
+            values: multi_values,
+        };
+        assert!(ws.matches_preset(&multi_preset));
+        assert!(preset_tooltip(&multi_preset).contains("JPEG Q82 + TIFF 16-bit (Deflate)"));
+
+        // Changing TIFF compression marks multi-format preset as modified.
+        ws.tiff_compression = TiffCompression::Lzw;
+        assert!(!ws.matches_preset(&multi_preset));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_format_multiplies_output_count_across_selected_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "lowlab-export-multiformat-count-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.nef");
+        fs::write(&a, b"raw").unwrap();
+
+        let e1 = Uuid::new_v4();
+        let e2 = Uuid::new_v4();
+        let mut photo_edits = HashMap::new();
+        photo_edits.insert(
+            a.clone(),
+            vec![
+                VirtualEditSummary {
+                    id: e1,
+                    name: "Default".to_string(),
+                    is_active: true,
+                    is_edited: true,
+                },
+                VirtualEditSummary {
+                    id: e2,
+                    name: "B&W".to_string(),
+                    is_active: false,
+                    is_edited: true,
+                },
+            ],
+        );
+
+        let mut ws = ExportWorkspace::open(
+            std::slice::from_ref(&dir),
+            Some(dir.clone()),
+            vec![a.clone()],
+            [a.clone()].into_iter().collect(),
+            photo_edits,
+            Some(a),
+            default_initial_settings(Some(dir.clone())),
+            egui::Context::default(),
+        );
+        // 2 edited Virtual Edits × 1 format = 2 outputs.
+        assert_eq!(ws.total_output_count(), 2);
+
+        // Enable TIFF + WebP -> 2 edits × 3 formats = 6 outputs.
+        assert!(ws.formats.toggle(ExportFormat::Tiff));
+        assert!(ws.formats.toggle(ExportFormat::Webp));
+        assert_eq!(ws.total_output_count(), 6);
 
         let _ = fs::remove_dir_all(&dir);
     }

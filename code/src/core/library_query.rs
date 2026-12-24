@@ -155,6 +155,203 @@ impl GpsFilter {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagMatchMode {
+    #[default]
+    All,
+    Any,
+}
+
+impl TagMatchMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Any => "Any",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TagFilter {
+    #[default]
+    Any,
+    Untagged,
+    Tags {
+        #[serde(default)]
+        mode: TagMatchMode,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+}
+
+impl TagFilter {
+    pub fn is_any(&self) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Untagged => false,
+            Self::Tags { tags, .. } => tags.is_empty(),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Any => "Any".to_string(),
+            Self::Untagged => "Untagged".to_string(),
+            Self::Tags { tags, .. } if tags.is_empty() => "Any".to_string(),
+            Self::Tags { tags, .. } if tags.len() == 1 => tags[0].clone(),
+            Self::Tags { mode, tags } => format!("{} tags ({})", tags.len(), mode.label()),
+        }
+    }
+
+    pub fn matches(&self, image_tags: &[String]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Untagged => image_tags.is_empty(),
+            Self::Tags { tags, .. } if tags.is_empty() => true,
+            Self::Tags {
+                mode: TagMatchMode::All,
+                tags,
+            } => tags.iter().all(|wanted| {
+                let wanted_lower = wanted.to_lowercase();
+                image_tags.iter().any(|t| t.to_lowercase() == wanted_lower)
+            }),
+            Self::Tags {
+                mode: TagMatchMode::Any,
+                tags,
+            } => tags.iter().any(|wanted| {
+                let wanted_lower = wanted.to_lowercase();
+                image_tags.iter().any(|t| t.to_lowercase() == wanted_lower)
+            }),
+        }
+    }
+
+    /// Returns normalized lowercase tag list when filtering by explicit tags.
+    pub fn normalized_tags_lower(&self) -> Vec<String> {
+        match self {
+            Self::Tags { tags, .. } => {
+                let mut seen = Vec::with_capacity(tags.len());
+                for t in tags {
+                    let lower = t.trim().to_lowercase();
+                    if !lower.is_empty() && !seen.contains(&lower) {
+                        seen.push(lower);
+                    }
+                }
+                seen
+            }
+            Self::Any | Self::Untagged => Vec::new(),
+        }
+    }
+}
+
+/// One distinct tag with its photo count (used for toolbar filter & autocomplete).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagChoice {
+    pub tag: String,
+    pub tag_lower: String,
+    pub count: usize,
+}
+
+/// Timeline navigation bucket derived from indexed local capture timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimelineScope {
+    Year(i32),
+    Month { year: i32, month: u32 },
+    Undated,
+}
+
+impl TimelineScope {
+    pub fn label(self) -> String {
+        match self {
+            Self::Year(year) => year.to_string(),
+            Self::Month { year, month } => format!("{} {year}", month_name(month)),
+            Self::Undated => "Undated".to_string(),
+        }
+    }
+
+    /// Inclusive `(min_secs, max_secs)` bounds in local-offset-adjusted Unix
+    /// seconds for `Year` and `Month`; `None` for `Undated`.
+    pub fn resolve_bounds(self) -> Option<(i64, i64)> {
+        match self {
+            Self::Year(year) => {
+                let start = ymd_to_unix_secs(year, 1, 1)?;
+                let end = ymd_to_unix_secs(year + 1, 1, 1)? - 1;
+                Some((start, end))
+            }
+            Self::Month { year, month } => {
+                let start = ymd_to_unix_secs(year, month, 1)?;
+                let last_day = days_in_month(year, month);
+                let end = ymd_to_unix_secs(year, month, last_day)?.saturating_add(SECS_PER_DAY - 1);
+                Some((start, end))
+            }
+            Self::Undated => None,
+        }
+    }
+
+    /// Converts a Year/Month bucket into an equivalent `DateRangeFilter::Custom`
+    /// so saving a Timeline view as a Smart Collection preserves the date scope.
+    pub fn to_date_range_filter(self) -> DateRangeFilter {
+        match self {
+            Self::Year(year) => DateRangeFilter::Custom {
+                from: Some(format!("{year:04}-01-01")),
+                to: Some(format!("{year:04}-12-31")),
+            },
+            Self::Month { year, month } => {
+                let last_day = days_in_month(year, month).max(1);
+                DateRangeFilter::Custom {
+                    from: Some(format!("{year:04}-{month:02}-01")),
+                    to: Some(format!("{year:04}-{month:02}-{last_day:02}")),
+                }
+            }
+            Self::Undated => DateRangeFilter::Any,
+        }
+    }
+}
+
+pub const fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "Unknown",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineMonth {
+    pub month: u32,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineYear {
+    pub year: i32,
+    pub count: usize,
+    pub months: Vec<TimelineMonth>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimelineSummary {
+    pub years: Vec<TimelineYear>,
+    pub undated_count: usize,
+}
+
+impl TimelineSummary {
+    pub fn is_empty(&self) -> bool {
+        self.years.is_empty() && self.undated_count == 0
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DateRangeFilter {
@@ -269,8 +466,12 @@ pub struct LibraryFilter {
     pub lens: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_rating: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_rating: Option<u8>,
     #[serde(default)]
     pub date_range: DateRangeFilter,
+    #[serde(default)]
+    pub tag_filter: TagFilter,
 }
 
 impl LibraryFilter {
@@ -283,7 +484,9 @@ impl LibraryFilter {
             && self.camera.is_none()
             && self.lens.is_none()
             && self.minimum_rating.is_none()
+            && self.maximum_rating.is_none()
             && self.date_range.is_any()
+            && self.tag_filter.is_any()
     }
 
     pub fn normalized_filename_query(&self) -> Option<String> {
@@ -343,6 +546,7 @@ pub enum IndexScope {
         include_subfolders: bool,
     },
     ExplicitFiles(Vec<PathBuf>),
+    Timeline(TimelineScope),
 }
 
 /// Parses an ISO-8601 calendar date (`YYYY-MM-DD`).
@@ -471,9 +675,14 @@ mod tests {
             camera: Some("Nikon Z 8".to_string()),
             lens: Some("NIKKOR Z 35mm f/1.8 S".to_string()),
             minimum_rating: Some(4),
+            maximum_rating: Some(5),
             date_range: DateRangeFilter::Custom {
                 from: Some("2026-01-01".to_string()),
                 to: None,
+            },
+            tag_filter: TagFilter::Tags {
+                mode: TagMatchMode::All,
+                tags: vec!["Infrared".to_string(), "720nm".to_string()],
             },
         };
         let query = SmartCollectionQuery::new(filter.clone());
@@ -482,8 +691,67 @@ mod tests {
         assert_eq!(parsed, query);
         assert!(!parsed.filter.is_empty());
 
+        // Older Smart Collection TOMLs without `tag_filter` or `maximum_rating` still parse cleanly.
+        let legacy = "schema_version = 1\n[filter]\nminimum_rating = 4\n";
+        let legacy_parsed = SmartCollectionQuery::from_toml(legacy).expect("legacy parse");
+        assert_eq!(legacy_parsed.filter.minimum_rating, Some(4));
+        assert_eq!(legacy_parsed.filter.maximum_rating, None);
+        assert!(legacy_parsed.filter.tag_filter.is_any());
+
         let future = "schema_version = 99\n";
         assert!(SmartCollectionQuery::from_toml(future).is_err());
+    }
+
+    #[test]
+    fn tag_filter_matches_all_any_and_untagged_case_insensitively() {
+        let photo_tags = vec!["Infrared".to_string(), "720nm".to_string()];
+        assert!(TagFilter::Any.matches(&photo_tags));
+        assert!(TagFilter::Any.matches(&[]));
+        assert!(TagFilter::Untagged.matches(&[]));
+        assert!(!TagFilter::Untagged.matches(&photo_tags));
+
+        let all_match = TagFilter::Tags {
+            mode: TagMatchMode::All,
+            tags: vec!["infrared".to_string(), "720NM".to_string()],
+        };
+        assert!(all_match.matches(&photo_tags));
+
+        let all_miss = TagFilter::Tags {
+            mode: TagMatchMode::All,
+            tags: vec!["infrared".to_string(), "portrait".to_string()],
+        };
+        assert!(!all_miss.matches(&photo_tags));
+
+        let any_match = TagFilter::Tags {
+            mode: TagMatchMode::Any,
+            tags: vec!["portrait".to_string(), "720nm".to_string()],
+        };
+        assert!(any_match.matches(&photo_tags));
+        assert!(!any_match.matches(&[]));
+    }
+
+    #[test]
+    fn timeline_scope_resolves_bounds_including_leap_years() {
+        let feb_leap = TimelineScope::Month {
+            year: 2024,
+            month: 2,
+        };
+        assert_eq!(
+            feb_leap.resolve_bounds(),
+            Some((
+                ymd_to_unix_secs(2024, 2, 1).unwrap(),
+                ymd_to_unix_secs(2024, 2, 29).unwrap() + SECS_PER_DAY - 1,
+            ))
+        );
+        assert_eq!(
+            feb_leap.to_date_range_filter(),
+            DateRangeFilter::Custom {
+                from: Some("2024-02-01".to_string()),
+                to: Some("2024-02-29".to_string()),
+            }
+        );
+        assert_eq!(TimelineScope::Undated.resolve_bounds(), None);
+        assert_eq!(TimelineScope::Month { year: 2026, month: 12 }.label(), "December 2026");
     }
 
     #[test]

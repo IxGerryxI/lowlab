@@ -275,7 +275,7 @@ fn has_coordinates(gps: &rsraw::GpsInfo) -> bool {
         .any(|v| *v != 0.0)
 }
 
-/// "48° 12′ 34.5″ N (48.2096°)" — signed degrees/minutes/seconds plus the
+/// "48° 12' 34.5\" N (48.2096°)" — signed degrees/minutes/seconds plus the
 /// decimal form. `[deg, min, sec]`; a negative component means the
 /// southern/western hemisphere.
 #[cfg(test)]
@@ -284,7 +284,7 @@ fn format_coordinate(parts: [f32; 3], positive: char, negative: char) -> String 
     let hemisphere = if south_or_west { negative } else { positive };
     let (deg, min, sec) = (parts[0].abs(), parts[1].abs(), parts[2].abs());
     format!(
-        "{}° {:.0}′ {:.1}″ {} ({:.4}°)",
+        "{}° {:.0}' {:.1}\" {} ({:.4}°)",
         deg,
         min,
         sec,
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(decimal_degrees(north), 47.0 + 36.0 / 60.0 + 22.0 / 3600.0);
         let formatted = format_coordinate(north, 'N', 'S');
         assert!(
-            formatted.starts_with("47° 36′ 22.0″ N ("),
+            formatted.starts_with("47° 36' 22.0\" N ("),
             "got: {formatted}"
         );
 
@@ -428,7 +428,7 @@ mod tests {
             -(122.0 + 19.0 / 60.0 + 55.0 / 3600.0)
         );
         let formatted = format_coordinate(west, 'E', 'W');
-        assert!(formatted.contains("122° 19′ 55.0″ W"), "got: {formatted}");
+        assert!(formatted.contains("122° 19' 55.0\" W"), "got: {formatted}");
         assert!(
             formatted.contains("(-122."),
             "decimal negative, got: {formatted}"

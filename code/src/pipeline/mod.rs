@@ -49,9 +49,10 @@ pub use negative::{
     analyze_negative_from_linear, apply_negative_inversion, sample_film_base_from_linear,
 };
 pub use preview::{
-    apply_color_grading_into, apply_normalization_into, render_full_export_srgb,
+    apply_color_grading_into, apply_normalization_into, encode_srgb_preview, encode_srgb_u16,
+    quantize_srgb_u16_to_u8, render_full_export_linear, render_full_export_srgb,
     render_post_step2_into, render_post_step3_into, render_preset_thumb_into, render_preview_into,
-    PRESET_THUMB_MAX_EDGE,
+    ExportPixels, PRESET_THUMB_MAX_EDGE,
 };
 pub use stack_align::{
     align_focus_sequence, align_hdr_sequence, common_valid_crop_rect, crop_linear_subrect,

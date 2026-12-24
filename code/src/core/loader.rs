@@ -39,7 +39,7 @@ use rsraw::{RawImage, BIT_DEPTH_16};
 
 use crate::core::dng;
 use crate::core::gps::{self, GpsCoordinates};
-use crate::pipeline::{ColorMatrix, Histogram, LinearRgbImage};
+use crate::pipeline::{ColorMatrix, ExportPixels, Histogram, LinearRgbImage};
 
 /// Camera/image metadata needed by the pipeline and the UI.
 #[derive(Debug, Clone)]
@@ -288,6 +288,64 @@ pub fn load_display_image_with_metadata(
         rgb8,
         histogram,
     })
+}
+
+/// Decoded non-RAW display image prepared for export (preserving 16-bit
+/// precision when exporting to 16-bit TIFF or PNG).
+pub struct ExportDisplayImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: ExportPixels,
+}
+
+/// Decodes a non-RAW image file for export, applying EXIF orientation and
+/// converting to 16-bit RGB when `prefer_16bit` is true or 8-bit RGB otherwise.
+pub fn load_display_image_for_export(
+    path: &Path,
+    prefer_16bit: bool,
+) -> Result<ExportDisplayImage, LoadError> {
+    let reader = image::ImageReader::open(path).map_err(|source| LoadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let reader = reader
+        .with_guessed_format()
+        .map_err(|source| LoadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut decoder = reader.into_decoder().map_err(|error| LoadError::Decode {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder)
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut dynamic =
+        image::DynamicImage::from_decoder(decoder).map_err(|error| LoadError::Decode {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    dynamic.apply_orientation(orientation);
+
+    if prefer_16bit {
+        let rgb = dynamic.to_rgb16();
+        let width = rgb.width();
+        let height = rgb.height();
+        Ok(ExportDisplayImage {
+            width,
+            height,
+            pixels: ExportPixels::Rgb16(rgb.into_raw()),
+        })
+    } else {
+        let rgb = dynamic.to_rgb8();
+        let width = rgb.width();
+        let height = rgb.height();
+        Ok(ExportDisplayImage {
+            width,
+            height,
+            pixels: ExportPixels::Rgb8(rgb.into_raw()),
+        })
+    }
 }
 
 /// UI-facing name for a decoded format.

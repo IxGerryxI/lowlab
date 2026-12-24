@@ -48,6 +48,14 @@ enum Request {
         group_id: Option<Uuid>,
         group_cover: bool,
     },
+    AddTag {
+        image: PathBuf,
+        tag: String,
+    },
+    RemoveTag {
+        image: PathBuf,
+        tag: String,
+    },
     PasteAdjustments {
         image: PathBuf,
         source: Box<AdjustmentState>,
@@ -185,6 +193,14 @@ impl SidecarWorker {
             group_id,
             group_cover,
         });
+    }
+
+    pub fn add_tag(&self, image: PathBuf, tag: String) {
+        let _ = self.requests.send(Request::AddTag { image, tag });
+    }
+
+    pub fn remove_tag(&self, image: PathBuf, tag: String) {
+        let _ = self.requests.send(Request::RemoveTag { image, tag });
     }
 
     pub fn paste_adjustments(
@@ -387,6 +403,18 @@ where
             } => {
                 self.mutate_sidecar(image, |sidecar| {
                     sidecar.set_group(group_id, group_cover);
+                    Ok(())
+                });
+            }
+            Request::AddTag { image, tag } => {
+                self.mutate_sidecar(image, |sidecar| {
+                    sidecar.add_tag(&tag)?;
+                    Ok(())
+                });
+            }
+            Request::RemoveTag { image, tag } => {
+                self.mutate_sidecar(image, |sidecar| {
+                    sidecar.remove_tag(&tag);
                     Ok(())
                 });
             }
@@ -972,6 +1000,24 @@ mod tests {
         assert_eq!(reloaded.edits.len(), 2);
         assert_eq!(reloaded.active_edit_id, bw_id);
         assert_eq!(reloaded.active_edit().unwrap().name, "Monochrome");
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn tag_worker_ops_coalesce_deduplicate_and_emit_summary() {
+        let folder = make_temp_folder("tag-ops");
+        let image = folder.join("vienna.nef");
+        let worker = SidecarWorker::spawn().unwrap_or_else(|e| panic!("spawn failed: {e}"));
+
+        worker.add_tag(image.clone(), "  Infrared  ".to_string());
+        worker.add_tag(image.clone(), "infrared".to_string());
+        worker.add_tag(image.clone(), "720nm".to_string());
+        worker.remove_tag(image.clone(), "INFRARED".to_string());
+        drop(worker);
+
+        let (saved, exists) = sidecar::read_for_image(&image).unwrap();
+        assert!(exists);
+        assert_eq!(saved.metadata.tags, vec!["720nm"]);
         let _ = fs::remove_dir_all(folder);
     }
 }

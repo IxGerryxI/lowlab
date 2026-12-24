@@ -27,6 +27,7 @@ mod sidebar;
 mod sidecar_controls;
 mod spot_overlay;
 mod stack_dialog;
+mod tag_editor;
 mod viewport;
 mod virtual_edits;
 mod wb_overlay;

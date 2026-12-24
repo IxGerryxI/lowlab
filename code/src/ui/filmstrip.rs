@@ -153,6 +153,101 @@ impl FilmstripState {
         clicked
     }
 
+    /// Renders a read-only horizontal thumbnail strip for Library's Map view.
+    /// Returns `(clicked_path, double_clicked_path)`.
+    pub fn show_map_browser(
+        &mut self,
+        ui: &mut egui::Ui,
+        files: &[PathBuf],
+        thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
+        selected: &HashSet<PathBuf>,
+        primary: Option<&Path>,
+        rating: impl Fn(&Path) -> Option<u8>,
+    ) -> (Option<PathBuf>, Option<PathBuf>) {
+        let mut clicked = None;
+        let mut double_clicked = None;
+
+        let primary_changed = self.last_active.as_deref() != primary;
+        if primary_changed {
+            self.last_active = primary.map(Path::to_path_buf);
+        }
+
+        if files.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new("No geotagged photos in the current map view.")
+                        .weak()
+                        .small(),
+                );
+            });
+            return (None, None);
+        }
+
+        ui.scope(|ui| {
+            ui.style_mut().always_scroll_the_only_direction = true;
+            egui::ScrollArea::horizontal()
+                .id_salt("library-map-filmstrip")
+                .max_width(ui.available_width())
+                .max_height(THUMB_EDGE + SCROLL_BAR_PADDING)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for path in files {
+                            let is_primary = primary == Some(path.as_path());
+                            let is_selected = selected.contains(path);
+                            let stars = rating(path).filter(|r| (1..=5).contains(r));
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(THUMB_EDGE, THUMB_EDGE),
+                                egui::Sense::click(),
+                            );
+                            let tooltip = format!(
+                                "{}\nClick to select · Double-click to Develop",
+                                file_tooltip(path)
+                            );
+                            let response = response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tooltip);
+
+                            paint_thumb_tile(ui, rect, thumbs.get(path), 1.0);
+                            if let Some(stars) = stars {
+                                icons::paint_rating_badge(ui, rect, stars);
+                            }
+
+                            let stroke = if is_primary {
+                                egui::Stroke::new(2.2, ui.visuals().selection.stroke.color)
+                            } else if is_selected {
+                                egui::Stroke::new(
+                                    1.6,
+                                    ui.visuals().selection.stroke.color.gamma_multiply(0.75),
+                                )
+                            } else if response.hovered() {
+                                egui::Stroke::new(1.5, ui.visuals().widgets.hovered.fg_stroke.color)
+                            } else {
+                                egui::Stroke::new(
+                                    1.0,
+                                    ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                )
+                            };
+                            ui.painter()
+                                .rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
+
+                            if is_primary && primary_changed {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if response.double_clicked() {
+                                double_clicked = Some(path.clone());
+                            } else if response.clicked() {
+                                clicked = Some(path.clone());
+                            }
+                        }
+                    });
+                });
+        });
+
+        (clicked, double_clicked)
+    }
+
     /// Renders the GPS Space horizontal filmstrip with multi-select and
     /// drag-and-drop onto the map.
     #[allow(clippy::too_many_arguments)]

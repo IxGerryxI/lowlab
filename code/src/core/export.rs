@@ -1,37 +1,43 @@
 //! Export execution: pure planning plus a background thread that decodes full-
 //! resolution images, applies the complete non-destructive 5-step pipeline,
 //! optionally resizes, embeds filtered EXIF/DPI metadata, and atomically
-//! encodes sRGB JPEGs.
+//! encodes sRGB outputs (JPEG, TIFF, PNG, or WebP).
 //!
 //! Business logic stays independent of `egui` (AGENTS.md): the UI passes an
 //! optional wake callback (`on_update`) to trigger repaints whenever progress
 //! or completion arrives, while polling updates non-blockingly per frame.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::imageops::FilterType;
-use image::{ExtendedColorType, ImageEncoder, RgbImage};
+use image::{ImageBuffer, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::core::export_encode::{self, ExportEncodeOptions};
 use crate::core::export_metadata;
 use crate::core::import::is_safe_subfolder;
 use crate::core::lens_db::LensDatabase;
 use crate::core::loader;
 use crate::core::settings::{find_camera_default, CameraDefaultRecord};
 use crate::core::sidecar::{self, AdjustmentState, GpsOverride, ImageSidecar, VirtualEdit};
-use crate::pipeline;
+use crate::pipeline::{self, ExportPixels};
 
 pub const MIN_JPEG_QUALITY: u8 = 1;
 pub const MAX_JPEG_QUALITY: u8 = 100;
 pub const DEFAULT_JPEG_QUALITY: u8 = 90;
+
+pub const MIN_WEBP_QUALITY: u8 = 1;
+pub const MAX_WEBP_QUALITY: u8 = 100;
+pub const DEFAULT_WEBP_QUALITY: u8 = 85;
+
+pub const DEFAULT_TIFF_BIT_DEPTH: ExportBitDepth = ExportBitDepth::Bit16;
+pub const DEFAULT_PNG_BIT_DEPTH: ExportBitDepth = ExportBitDepth::Bit8;
 
 pub const MIN_MAX_LONG_EDGE: u32 = 100;
 pub const MAX_MAX_LONG_EDGE: u32 = 20_000;
@@ -41,9 +47,252 @@ pub const MIN_EXPORT_DPI: u16 = 1;
 pub const MAX_EXPORT_DPI: u16 = 9999;
 
 const MAX_AUTO_RENAME_ATTEMPTS: u32 = 100_000;
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// How export handles an existing `.jpg` file with the same name at the
+/// Supported sRGB output formats for the Export stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    #[default]
+    Jpeg,
+    Tiff,
+    Png,
+    Webp,
+}
+
+impl ExportFormat {
+    pub const ALL: [Self; 4] = [Self::Jpeg, Self::Tiff, Self::Png, Self::Webp];
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Jpeg => 1 << 0,
+            Self::Tiff => 1 << 1,
+            Self::Png => 1 << 2,
+            Self::Webp => 1 << 3,
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Tiff => "tif",
+            Self::Png => "png",
+            Self::Webp => "webp",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPEG",
+            Self::Tiff => "TIFF",
+            Self::Png => "PNG",
+            Self::Webp => "WebP",
+        }
+    }
+
+    pub const fn as_db_value(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Tiff => "tiff",
+            Self::Png => "png",
+            Self::Webp => "webp",
+        }
+    }
+
+    pub fn parse_db_value(value: &str) -> Option<Self> {
+        match value {
+            "jpeg" => Some(Self::Jpeg),
+            "tiff" => Some(Self::Tiff),
+            "png" => Some(Self::Png),
+            "webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+}
+
+/// Non-empty set of selected sRGB output formats, always iterated in canonical
+/// order (`JPEG -> TIFF -> PNG -> WebP`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportFormats {
+    bits: u8,
+}
+
+impl Default for ExportFormats {
+    fn default() -> Self {
+        Self::single(ExportFormat::Jpeg)
+    }
+}
+
+impl ExportFormats {
+    pub const fn single(format: ExportFormat) -> Self {
+        Self { bits: format.bit() }
+    }
+
+    pub fn try_from_slice(formats: &[ExportFormat]) -> Option<Self> {
+        let mut bits = 0u8;
+        for &format in formats {
+            bits |= format.bit();
+        }
+        (bits != 0).then_some(Self { bits })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn from_iter_or_default(iter: impl IntoIterator<Item = ExportFormat>) -> Self {
+        let mut bits = 0u8;
+        for format in iter {
+            bits |= format.bit();
+        }
+        if bits == 0 {
+            Self::default()
+        } else {
+            Self { bits }
+        }
+    }
+
+    pub const fn contains(self, format: ExportFormat) -> bool {
+        (self.bits & format.bit()) != 0
+    }
+
+    pub const fn len(self) -> usize {
+        self.bits.count_ones() as usize
+    }
+
+    pub const fn is_multi(self) -> bool {
+        self.len() > 1
+    }
+
+    /// Returns the sole selected format when `len() == 1`.
+    pub fn single_format(self) -> Option<ExportFormat> {
+        if self.len() != 1 {
+            return None;
+        }
+        self.iter().next()
+    }
+
+    /// Toggles `format` on or off. Refuses to remove the last remaining format
+    /// (returning `false`) so an export batch can never become empty.
+    pub fn toggle(&mut self, format: ExportFormat) -> bool {
+        let mask = format.bit();
+        if (self.bits & mask) != 0 {
+            let next = self.bits & !mask;
+            if next == 0 {
+                return false;
+            }
+            self.bits = next;
+        } else {
+            self.bits |= mask;
+        }
+        true
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = ExportFormat> {
+        ExportFormat::ALL
+            .into_iter()
+            .filter(move |&f| self.contains(f))
+    }
+
+    pub fn to_vec(self) -> Vec<ExportFormat> {
+        self.iter().collect()
+    }
+
+    pub fn label_list(self) -> String {
+        self.iter()
+            .map(ExportFormat::label)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn as_db_value(self) -> String {
+        self.iter()
+            .map(ExportFormat::as_db_value)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    pub fn parse_db_value(raw: &str) -> Option<Self> {
+        let mut bits = 0u8;
+        for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            bits |= ExportFormat::parse_db_value(token)?.bit();
+        }
+        (bits != 0).then_some(Self { bits })
+    }
+}
+
+/// Output sample precision for formats that support both 8-bit and 16-bit sRGB
+/// (TIFF and PNG).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportBitDepth {
+    #[serde(rename = "8_bit")]
+    Bit8,
+    #[serde(rename = "16_bit")]
+    Bit16,
+}
+
+impl ExportBitDepth {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bit8 => "8-bit",
+            Self::Bit16 => "16-bit",
+        }
+    }
+
+    pub const fn as_db_value(self) -> &'static str {
+        match self {
+            Self::Bit8 => "8_bit",
+            Self::Bit16 => "16_bit",
+        }
+    }
+
+    pub fn parse_db_value(value: &str) -> Option<Self> {
+        match value {
+            "8_bit" => Some(Self::Bit8),
+            "16_bit" => Some(Self::Bit16),
+            _ => None,
+        }
+    }
+}
+
+/// Lossless compression method for exported TIFF files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TiffCompression {
+    /// Zlib/Deflate with horizontal differencing predictor (best ratio).
+    #[default]
+    Deflate,
+    /// LZW with horizontal differencing predictor (broad legacy compatibility).
+    Lzw,
+    /// Uncompressed TIFF (fastest encode, largest files).
+    None,
+}
+
+impl TiffCompression {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Deflate => "Deflate",
+            Self::Lzw => "LZW",
+            Self::None => "None",
+        }
+    }
+
+    pub const fn as_db_value(self) -> &'static str {
+        match self {
+            Self::Deflate => "deflate",
+            Self::Lzw => "lzw",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse_db_value(value: &str) -> Option<Self> {
+        match value {
+            "deflate" => Some(Self::Deflate),
+            "lzw" => Some(Self::Lzw),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// How export handles an existing output file with the same name at the
 /// destination.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,7 +332,7 @@ pub enum ExportDestination {
     SameAsOriginal,
 }
 
-/// Output destination, sizing, metadata, and JPEG encoding settings for an
+/// Output destination, format, sizing, metadata, and codec settings for an
 /// export batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportSettings {
@@ -92,13 +341,25 @@ pub struct ExportSettings {
     /// Applies beneath `Folder { path }` or beneath each file's parent folder
     /// when `SameAsOriginal` is active.
     pub subfolder: Option<String>,
+    /// One or more sRGB output formats written for every exported photo/edit.
+    pub formats: ExportFormats,
     /// JPEG quality in `1..=100`.
     pub jpeg_quality: u8,
+    /// TIFF bit depth (`16-bit` default or `8-bit`).
+    pub tiff_bit_depth: ExportBitDepth,
+    /// TIFF lossless compression (`Deflate`, `Lzw`, or `None`).
+    pub tiff_compression: TiffCompression,
+    /// PNG bit depth (`8-bit` default or `16-bit`).
+    pub png_bit_depth: ExportBitDepth,
+    /// Whether WebP uses lossless VP8L instead of lossy VP8.
+    pub webp_lossless: bool,
+    /// Lossy WebP quality in `1..=100`.
+    pub webp_quality: u8,
     /// Optional maximum long edge in pixels (never upscales). `None` = full res.
     pub max_long_edge: Option<u32>,
-    /// Optional JFIF/EXIF pixel density in DPI (`1..=9999`).
+    /// Optional pixel density in DPI (`1..=9999`).
     pub dpi: Option<u16>,
-    /// When true, omits all EXIF metadata from exported JPEGs.
+    /// When true, omits all EXIF metadata from exported files.
     pub remove_metadata: bool,
     /// When true, strips GPS EXIF tags while keeping camera/lens/exposure EXIF.
     /// Implied when `remove_metadata` is true.
@@ -170,6 +431,18 @@ impl ExportSettings {
         self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY)
     }
 
+    pub fn clamped_webp_quality(&self) -> u8 {
+        self.webp_quality.clamp(MIN_WEBP_QUALITY, MAX_WEBP_QUALITY)
+    }
+
+    pub fn bit_depth_for(&self, format: ExportFormat) -> ExportBitDepth {
+        match format {
+            ExportFormat::Jpeg | ExportFormat::Webp => ExportBitDepth::Bit8,
+            ExportFormat::Tiff => self.tiff_bit_depth,
+            ExportFormat::Png => self.png_bit_depth,
+        }
+    }
+
     pub fn clamped_max_long_edge(&self) -> Option<u32> {
         self.max_long_edge
             .map(|px| px.clamp(MIN_MAX_LONG_EDGE, MAX_MAX_LONG_EDGE))
@@ -214,16 +487,19 @@ pub struct ExportJob {
 pub struct ExportPlan {
     pub jobs: Vec<ExportJob>,
     pub skipped: Vec<(PathBuf, &'static str)>,
+    pub format_count: usize,
 }
 
 impl ExportPlan {
     /// Total output files expected across all planned jobs (counting each
-    /// selected Virtual Edit separately).
+    /// selected Virtual Edit and each selected output format separately).
     pub fn total_outputs(&self) -> usize {
-        self.jobs
+        let edit_outputs: usize = self
+            .jobs
             .iter()
             .map(|job| job.edit_ids.len().max(1))
-            .sum()
+            .sum();
+        edit_outputs * self.format_count.max(1)
     }
 }
 
@@ -338,6 +614,7 @@ pub fn plan_export(selected: &[PathBuf], settings: &ExportSettings) -> ExportPla
 /// Validates selected per-photo edit targets and builds a deterministic export
 /// plan sorted by source path.
 pub fn plan_export_targets(targets: &[ExportTarget], settings: &ExportSettings) -> ExportPlan {
+    let format_count = settings.formats.len();
     if let Err(reason) = settings.validate() {
         return ExportPlan {
             jobs: Vec::new(),
@@ -345,6 +622,7 @@ pub fn plan_export_targets(targets: &[ExportTarget], settings: &ExportSettings) 
                 .iter()
                 .map(|target| (target.source.clone(), reason))
                 .collect(),
+            format_count,
         };
     }
 
@@ -386,7 +664,11 @@ pub fn plan_export_targets(targets: &[ExportTarget], settings: &ExportSettings) 
         });
     }
 
-    ExportPlan { jobs, skipped }
+    ExportPlan {
+        jobs,
+        skipped,
+        format_count,
+    }
 }
 
 /// Spawns the background export thread. `on_update` is invoked after every
@@ -495,8 +777,9 @@ fn execute_export(
     let mut done = 0usize;
     let mut used_destinations: HashSet<PathBuf> = HashSet::new();
 
+    let format_count = settings.formats.len();
     for job in plan.jobs {
-        let job_outputs = job.edit_ids.len().max(1);
+        let job_outputs = job.edit_ids.len().max(1) * format_count;
         let base_file_name = display_file_name(&job.source);
 
         let job_dest = match settings.destination_for_source(&job.source) {
@@ -537,8 +820,8 @@ fn execute_export(
             created_dirs.insert(job_dest.clone());
         }
 
-        if loader::is_raw_path(&job.source) {
-            let batch_outcome = export_raw_job(
+        let batch_outcome = if loader::is_raw_path(&job.source) {
+            export_raw_job(
                 &job,
                 &job_dest,
                 &settings,
@@ -551,50 +834,25 @@ fn execute_export(
                 total,
                 &updates,
                 &on_update,
-            );
-            exported += batch_outcome.exported;
-            skipped += batch_outcome.skipped;
-            failed += batch_outcome.failed;
-            if batch_outcome.exported > 0 || batch_outcome.skipped > 0 {
-                used_destinations.insert(job_dest);
-            }
+            )
         } else {
-            let _ = updates.send(ExportUpdate::Progress {
-                done,
-                total,
-                current_file: base_file_name.clone(),
-            });
-            on_update();
-            match export_display_job(
+            export_display_job(
                 &job,
                 &job_dest,
                 &settings,
                 &context.in_memory_sidecars,
                 &context.in_memory_gps,
-            ) {
-                Ok(SingleExportOutcome::Exported) => {
-                    exported += 1;
-                    used_destinations.insert(job_dest);
-                }
-                Ok(SingleExportOutcome::Skipped) => {
-                    skipped += 1;
-                    used_destinations.insert(job_dest);
-                }
-                Err(error) => {
-                    failed += 1;
-                    eprintln!(
-                        "[lowlab] failed to export {}: {error}",
-                        job.source.display()
-                    );
-                }
-            }
-            done += 1;
-            let _ = updates.send(ExportUpdate::Progress {
-                done,
+                &mut done,
                 total,
-                current_file: base_file_name,
-            });
-            on_update();
+                &updates,
+                &on_update,
+            )
+        };
+        exported += batch_outcome.exported;
+        skipped += batch_outcome.skipped;
+        failed += batch_outcome.failed;
+        if batch_outcome.exported > 0 || batch_outcome.skipped > 0 {
+            used_destinations.insert(job_dest);
         }
     }
 
@@ -618,10 +876,82 @@ fn execute_export(
 }
 
 #[derive(Default)]
-struct RawJobBatchOutcome {
+struct JobBatchOutcome {
     exported: usize,
     skipped: usize,
     failed: usize,
+}
+
+fn format_progress_label(
+    base_name: &str,
+    edit_name: Option<&str>,
+    format: ExportFormat,
+    multi_format: bool,
+) -> String {
+    match (edit_name, multi_format) {
+        (Some(edit), true) => format!("{base_name} ({edit} · {})", format.label()),
+        (Some(edit), false) => format!("{base_name} ({edit})"),
+        (None, true) => format!("{base_name} ({})", format.label()),
+        (None, false) => base_name.to_string(),
+    }
+}
+
+/// Pre-checks `Skip` and same-file `Overwrite` across every selected format
+/// before spending time decoding or rendering. Returns the subset of formats
+/// that still need to be written.
+#[allow(clippy::too_many_arguments)]
+fn precheck_formats(
+    source: &Path,
+    destination_folder: &Path,
+    output_stem: &str,
+    base_name: &str,
+    edit_name: Option<&str>,
+    settings: &ExportSettings,
+    outcome: &mut JobBatchOutcome,
+    done: &mut usize,
+    total: usize,
+    updates: &mpsc::Sender<ExportUpdate>,
+    on_update: &impl Fn(),
+) -> Vec<ExportFormat> {
+    let multi_format = settings.formats.is_multi();
+    let mut pending = Vec::new();
+    for format in settings.formats.iter() {
+        let label = format_progress_label(base_name, edit_name, format, multi_format);
+        let base_target = destination_folder.join(format!("{output_stem}.{}", format.extension()));
+        match settings.collision {
+            ExportCollisionPolicy::Skip if base_target.exists() => {
+                outcome.skipped += 1;
+                *done += 1;
+                let _ = updates.send(ExportUpdate::Progress {
+                    done: *done,
+                    total,
+                    current_file: label,
+                });
+                on_update();
+            }
+            ExportCollisionPolicy::Overwrite
+                if paths_refer_to_same_file(source, &base_target) =>
+            {
+                eprintln!(
+                    "[lowlab] failed to export {label}: refusing to overwrite source image"
+                );
+                outcome.failed += 1;
+                *done += 1;
+                let _ = updates.send(ExportUpdate::Progress {
+                    done: *done,
+                    total,
+                    current_file: label,
+                });
+                on_update();
+            }
+            ExportCollisionPolicy::AutoRename
+            | ExportCollisionPolicy::Skip
+            | ExportCollisionPolicy::Overwrite => {
+                pending.push(format);
+            }
+        }
+    }
+    pending
 }
 
 fn resolve_job_edits(sidecar: &ImageSidecar, requested_ids: &[Uuid]) -> Vec<VirtualEdit> {
@@ -660,10 +990,10 @@ fn export_raw_job(
     total: usize,
     updates: &mpsc::Sender<ExportUpdate>,
     on_update: &impl Fn(),
-) -> RawJobBatchOutcome {
-    let mut outcome = RawJobBatchOutcome::default();
+) -> JobBatchOutcome {
+    let mut outcome = JobBatchOutcome::default();
     let base_name = display_file_name(&job.source);
-    let expected_count = job.edit_ids.len().max(1);
+    let expected_count = job.edit_ids.len().max(1) * settings.formats.len();
 
     let sidecar = match resolve_sidecar(&job.source, in_memory_sidecars) {
         Ok(sc) => sc,
@@ -688,52 +1018,39 @@ fn export_raw_job(
         .cloned()
         .unwrap_or_else(|| sidecar.metadata.gps_override.clone());
 
-    // Pre-check Skip / same-file Overwrite per edit before spending seconds
-    // decoding the full-resolution RAW.
-    let mut pending_render: Vec<(VirtualEdit, String, String)> = Vec::new();
+    // Pre-check Skip / same-file Overwrite per (edit, format) before spending
+    // seconds decoding the full-resolution RAW.
+    struct PendingRawEdit {
+        edit: VirtualEdit,
+        output_stem: String,
+        edit_label: Option<String>,
+        formats: Vec<ExportFormat>,
+    }
+
+    let mut pending_render: Vec<PendingRawEdit> = Vec::new();
     for edit in edits_to_export {
         let output_stem = format_export_stem(&job.target_stem, &edit.name, is_multi_edit);
-        let label = if is_multi_edit {
-            format!("{base_name} ({})", edit.name)
-        } else {
-            base_name.clone()
-        };
-        let base_target = destination_folder.join(format!("{output_stem}.jpg"));
-        match settings.collision {
-            ExportCollisionPolicy::Skip if base_target.exists() => {
-                outcome.skipped += 1;
-                *done += 1;
-                let _ = updates.send(ExportUpdate::Progress {
-                    done: *done,
-                    total,
-                    current_file: label,
-                });
-                on_update();
-                continue;
-            }
-            ExportCollisionPolicy::Overwrite
-                if paths_refer_to_same_file(&job.source, &base_target) =>
-            {
-                eprintln!(
-                    "[lowlab] failed to export {} ({}): refusing to overwrite source image",
-                    job.source.display(),
-                    edit.name
-                );
-                outcome.failed += 1;
-                *done += 1;
-                let _ = updates.send(ExportUpdate::Progress {
-                    done: *done,
-                    total,
-                    current_file: label,
-                });
-                on_update();
-                continue;
-            }
-            ExportCollisionPolicy::AutoRename
-            | ExportCollisionPolicy::Skip
-            | ExportCollisionPolicy::Overwrite => {
-                pending_render.push((edit, output_stem, label));
-            }
+        let edit_label = is_multi_edit.then(|| edit.name.clone());
+        let formats = precheck_formats(
+            &job.source,
+            destination_folder,
+            &output_stem,
+            &base_name,
+            edit_label.as_deref(),
+            settings,
+            &mut outcome,
+            done,
+            total,
+            updates,
+            on_update,
+        );
+        if !formats.is_empty() {
+            pending_render.push(PendingRawEdit {
+                edit,
+                output_stem,
+                edit_label,
+                formats,
+            });
         }
     }
 
@@ -741,11 +1058,17 @@ fn export_raw_job(
         return outcome;
     }
 
-    // Report start of full-resolution RAW decode for the first pending edit.
+    let multi_format = settings.formats.is_multi();
+    let first_label = format_progress_label(
+        &base_name,
+        pending_render[0].edit_label.as_deref(),
+        pending_render[0].formats[0],
+        multi_format,
+    );
     let _ = updates.send(ExportUpdate::Progress {
         done: *done,
         total,
-        current_file: pending_render[0].2.clone(),
+        current_file: first_label,
     });
     on_update();
 
@@ -756,7 +1079,7 @@ fn export_raw_job(
                 "[lowlab] failed to decode {}: {error}",
                 job.source.display()
             );
-            let n = pending_render.len();
+            let n: usize = pending_render.iter().map(|item| item.formats.len()).sum();
             outcome.failed += n;
             *done += n;
             let _ = updates.send(ExportUpdate::Progress {
@@ -775,17 +1098,8 @@ fn export_raw_job(
     let dpi = settings.clamped_dpi();
     let pending_len = pending_render.len();
 
-    for (idx, (edit, output_stem, label)) in pending_render.into_iter().enumerate() {
-        if idx > 0 {
-            let _ = updates.send(ExportUpdate::Progress {
-                done: *done,
-                total,
-                current_file: label.clone(),
-            });
-            on_update();
-        }
-
-        let mut adjustments = edit.adjustments;
+    for (idx, pending) in pending_render.into_iter().enumerate() {
+        let mut adjustments = pending.edit.adjustments;
         let edit_has_edits = !adjustments.is_neutral();
         apply_export_camera_default(
             &mut adjustments,
@@ -811,12 +1125,16 @@ fn export_raw_job(
             raw_image.as_ref().cloned()
         };
         let Some(image_for_edit) = image_for_edit else {
-            outcome.failed += 1;
-            *done += 1;
+            let n = pending.formats.len();
+            outcome.failed += n;
+            *done += n;
             continue;
         };
 
-        let (rgb8, size) = pipeline::render_full_export_srgb(
+        // Run the 5-step f32 pipeline ONCE per edit, then encode 16-bit before
+        // dropping the linear buffer so peak RAM never exceeds a single-format
+        // 16-bit export.
+        let linear = pipeline::render_full_export_linear(
             image_for_edit,
             metadata.camera_wb,
             &metadata.camera_to_srgb,
@@ -825,59 +1143,297 @@ fn export_raw_job(
             max_long_edge,
             (!metadata.is_hdr_float).then_some(metadata.sensor_clip),
         );
-
-        let write_result = (|| -> Result<SingleExportOutcome, String> {
-            let width =
-                u32::try_from(size[0]).map_err(|_| "image width exceeds u32".to_string())?;
-            let height =
-                u32::try_from(size[1]).map_err(|_| "image height exceeds u32".to_string())?;
-            if width == 0 || height == 0 {
-                return Err("decoded image has zero dimensions".to_string());
+        let width_usize = linear.width;
+        let height_usize = linear.height;
+        let dims = (u32::try_from(width_usize), u32::try_from(height_usize));
+        let (width, height) = match dims {
+            (Ok(w), Ok(h)) if w > 0 && h > 0 => (w, h),
+            _ => {
+                drop(linear);
+                let n = pending.formats.len();
+                outcome.failed += n;
+                *done += n;
+                eprintln!(
+                    "[lowlab] failed to export {}: invalid output dimensions",
+                    job.source.display()
+                );
+                continue;
             }
-            let exif_bytes = export_metadata::build_export_exif(
-                &job.source,
-                Some(&metadata),
-                gps_override.as_ref(),
-                width,
-                height,
-                dpi,
-                settings.remove_metadata,
-                settings.effective_remove_gps(),
+        };
+
+        let needs_16bit = pending
+            .formats
+            .iter()
+            .any(|&f| settings.bit_depth_for(f) == ExportBitDepth::Bit16);
+        let pixels = if needs_16bit {
+            ExportPixels::Rgb16(pipeline::encode_srgb_u16(&linear))
+        } else {
+            ExportPixels::Rgb8(pipeline::encode_srgb_preview(&linear))
+        };
+        drop(linear);
+
+        write_formats_for_pixels(
+            pixels,
+            width,
+            height,
+            &job.source,
+            Some(&metadata),
+            gps_override.as_ref(),
+            destination_folder,
+            &pending.output_stem,
+            &base_name,
+            pending.edit_label.as_deref(),
+            &pending.formats,
+            settings,
+            dpi,
+            &mut outcome,
+            done,
+            total,
+            updates,
+            on_update,
+        );
+    }
+
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_display_job(
+    job: &ExportJob,
+    destination_folder: &Path,
+    settings: &ExportSettings,
+    in_memory_sidecars: &HashMap<PathBuf, ImageSidecar>,
+    in_memory_gps: &HashMap<PathBuf, Option<GpsOverride>>,
+    done: &mut usize,
+    total: usize,
+    updates: &mpsc::Sender<ExportUpdate>,
+    on_update: &impl Fn(),
+) -> JobBatchOutcome {
+    let mut outcome = JobBatchOutcome::default();
+    let base_name = display_file_name(&job.source);
+    let pending_formats = precheck_formats(
+        &job.source,
+        destination_folder,
+        &job.target_stem,
+        &base_name,
+        None,
+        settings,
+        &mut outcome,
+        done,
+        total,
+        updates,
+        on_update,
+    );
+    if pending_formats.is_empty() {
+        return outcome;
+    }
+
+    let first_label = format_progress_label(
+        &base_name,
+        None,
+        pending_formats[0],
+        settings.formats.is_multi(),
+    );
+    let _ = updates.send(ExportUpdate::Progress {
+        done: *done,
+        total,
+        current_file: first_label,
+    });
+    on_update();
+
+    let max_long_edge = settings.clamped_max_long_edge();
+    let prefer_16bit = pending_formats
+        .iter()
+        .any(|&f| settings.bit_depth_for(f) == ExportBitDepth::Bit16);
+    let decoded = match loader::load_display_image_for_export(&job.source, prefer_16bit) {
+        Ok(d) => d,
+        Err(error) => {
+            eprintln!("[lowlab] failed to export {}: {error}", job.source.display());
+            let n = pending_formats.len();
+            outcome.failed += n;
+            *done += n;
+            let _ = updates.send(ExportUpdate::Progress {
+                done: *done,
+                total,
+                current_file: base_name,
+            });
+            on_update();
+            return outcome;
+        }
+    };
+    let (pixels, width, height) = match resize_export_pixels_if_needed(
+        decoded.pixels,
+        decoded.width,
+        decoded.height,
+        max_long_edge,
+    ) {
+        Ok((p, w, h)) if w > 0 && h > 0 => (p, w, h),
+        Ok(_) => {
+            eprintln!(
+                "[lowlab] failed to export {}: decoded image has zero dimensions",
+                job.source.display()
             );
-            let tmp_path = write_jpeg_temp_file(
+            let n = pending_formats.len();
+            outcome.failed += n;
+            *done += n;
+            return outcome;
+        }
+        Err(error) => {
+            eprintln!("[lowlab] failed to export {}: {error}", job.source.display());
+            let n = pending_formats.len();
+            outcome.failed += n;
+            *done += n;
+            return outcome;
+        }
+    };
+
+    let gps_override = match resolve_gps_override(&job.source, in_memory_sidecars, in_memory_gps) {
+        Ok(g) => g,
+        Err(error) => {
+            eprintln!("[lowlab] failed to export {}: {error}", job.source.display());
+            let n = pending_formats.len();
+            outcome.failed += n;
+            *done += n;
+            return outcome;
+        }
+    };
+    let dpi = settings.clamped_dpi();
+
+    write_formats_for_pixels(
+        pixels,
+        width,
+        height,
+        &job.source,
+        None,
+        gps_override.as_ref(),
+        destination_folder,
+        &job.target_stem,
+        &base_name,
+        None,
+        &pending_formats,
+        settings,
+        dpi,
+        &mut outcome,
+        done,
+        total,
+        updates,
+        on_update,
+    );
+    outcome
+}
+
+/// Writes all pending output formats for one already-rendered image.
+///
+/// Memory & I/O discipline:
+/// - Collects EXIF fields from disk once and serializes `exif_bytes` once.
+/// - Writes all 16-bit formats first, then quantizes `Rgb16 -> Rgb8` and drops
+///   `Rgb16` before writing any 8-bit formats so both buffers never coexist
+///   longer than the quantization pass.
+#[allow(clippy::too_many_arguments)]
+fn write_formats_for_pixels(
+    pixels: ExportPixels,
+    width: u32,
+    height: u32,
+    source: &Path,
+    raw_metadata: Option<&loader::RawMetadata>,
+    gps_override: Option<&GpsOverride>,
+    destination_folder: &Path,
+    output_stem: &str,
+    base_name: &str,
+    edit_label: Option<&str>,
+    pending_formats: &[ExportFormat],
+    settings: &ExportSettings,
+    dpi: Option<u16>,
+    outcome: &mut JobBatchOutcome,
+    done: &mut usize,
+    total: usize,
+    updates: &mpsc::Sender<ExportUpdate>,
+    on_update: &impl Fn(),
+) {
+    let remove_metadata = settings.remove_metadata;
+    let remove_gps = settings.effective_remove_gps();
+    let shared_fields = export_metadata::collect_export_fields_for_source(
+        source,
+        raw_metadata,
+        gps_override,
+        width,
+        height,
+        dpi,
+        remove_metadata,
+        remove_gps,
+    );
+    let needs_serialized_exif = !remove_metadata
+        && pending_formats
+            .iter()
+            .any(|&f| f != ExportFormat::Tiff);
+    let shared_exif_bytes = if needs_serialized_exif {
+        export_metadata::serialize_export_exif_fields(shared_fields.clone())
+    } else {
+        None
+    };
+
+    let multi_format = settings.formats.is_multi();
+    let formats_16: Vec<ExportFormat> = pending_formats
+        .iter()
+        .copied()
+        .filter(|&f| settings.bit_depth_for(f) == ExportBitDepth::Bit16)
+        .collect();
+    let formats_8: Vec<ExportFormat> = pending_formats
+        .iter()
+        .copied()
+        .filter(|&f| settings.bit_depth_for(f) == ExportBitDepth::Bit8)
+        .collect();
+
+    let mut write_one = |format: ExportFormat, buf: &ExportPixels| {
+        let label = format_progress_label(base_name, edit_label, format, multi_format);
+        let encode_opts = ExportEncodeOptions {
+            format,
+            jpeg_quality: settings.clamped_quality(),
+            tiff_compression: settings.tiff_compression,
+            webp_lossless: settings.webp_lossless,
+            webp_quality: settings.clamped_webp_quality(),
+            dpi,
+            remove_metadata,
+            exif_fields: if format == ExportFormat::Tiff {
+                shared_fields.clone()
+            } else {
+                Vec::new()
+            },
+            exif_bytes: if format == ExportFormat::Tiff {
+                None
+            } else {
+                shared_exif_bytes.clone()
+            },
+        };
+        let res = (|| -> Result<SingleExportOutcome, String> {
+            let tmp_path = export_encode::write_export_temp_file(
                 destination_folder,
-                &rgb8,
+                buf,
                 width,
                 height,
-                settings.clamped_quality(),
-                dpi,
-                exif_bytes,
+                &encode_opts,
             )?;
-            drop(rgb8);
-            match commit_temp_jpeg(
+            match commit_temp_file(
                 &tmp_path,
-                &job.source,
+                source,
                 destination_folder,
-                &output_stem,
+                output_stem,
+                format.extension(),
                 settings.collision,
             ) {
-                Ok(res) => Ok(res),
+                Ok(r) => Ok(r),
                 Err(error) => {
                     remove_if_present(&tmp_path);
                     Err(error)
                 }
             }
         })();
-
-        match write_result {
+        match res {
             Ok(SingleExportOutcome::Exported) => outcome.exported += 1,
             Ok(SingleExportOutcome::Skipped) => outcome.skipped += 1,
             Err(error) => {
                 outcome.failed += 1;
-                eprintln!(
-                    "[lowlab] failed to export {}: {error}",
-                    label
-                );
+                eprintln!("[lowlab] failed to export {label}: {error}");
             }
         }
         *done += 1;
@@ -887,94 +1443,53 @@ fn export_raw_job(
             current_file: label,
         });
         on_update();
-    }
+    };
 
-    outcome
-}
-
-fn export_display_job(
-    job: &ExportJob,
-    destination_folder: &Path,
-    settings: &ExportSettings,
-    in_memory_sidecars: &HashMap<PathBuf, ImageSidecar>,
-    in_memory_gps: &HashMap<PathBuf, Option<GpsOverride>>,
-) -> Result<SingleExportOutcome, String> {
-    let base_target = destination_folder.join(format!("{}.jpg", job.target_stem));
-
-    match settings.collision {
-        ExportCollisionPolicy::Skip if base_target.exists() => {
-            return Ok(SingleExportOutcome::Skipped);
+    match pixels {
+        ExportPixels::Rgb16(rgb16) => {
+            let buf16 = ExportPixels::Rgb16(rgb16);
+            for format in formats_16 {
+                write_one(format, &buf16);
+            }
+            if !formats_8.is_empty() {
+                let rgb8 = match buf16 {
+                    ExportPixels::Rgb16(raw16) => {
+                        let q = pipeline::quantize_srgb_u16_to_u8(
+                            &raw16,
+                            width as usize,
+                            height as usize,
+                        );
+                        drop(raw16);
+                        ExportPixels::Rgb8(q)
+                    }
+                    ExportPixels::Rgb8(raw8) => ExportPixels::Rgb8(raw8),
+                };
+                for format in formats_8 {
+                    write_one(format, &rgb8);
+                }
+            }
         }
-        ExportCollisionPolicy::Overwrite
-            if paths_refer_to_same_file(&job.source, &base_target) =>
-        {
-            return Err("refusing to overwrite source image".to_string());
-        }
-        ExportCollisionPolicy::AutoRename
-        | ExportCollisionPolicy::Skip
-        | ExportCollisionPolicy::Overwrite => {}
-    }
-
-    let max_long_edge = settings.clamped_max_long_edge();
-    let decoded = loader::load_display_image_with_metadata(&job.source, false)
-        .map_err(|error| error.to_string())?;
-    let (rgb8, width, height) =
-        resize_rgb8_if_needed(decoded.rgb8, decoded.width, decoded.height, max_long_edge)?;
-    if width == 0 || height == 0 {
-        return Err("decoded image has zero dimensions".to_string());
-    }
-
-    let gps_override = resolve_gps_override(&job.source, in_memory_sidecars, in_memory_gps)?;
-    let dpi = settings.clamped_dpi();
-    let exif_bytes = export_metadata::build_export_exif(
-        &job.source,
-        None,
-        gps_override.as_ref(),
-        width,
-        height,
-        dpi,
-        settings.remove_metadata,
-        settings.effective_remove_gps(),
-    );
-
-    let tmp_path = write_jpeg_temp_file(
-        destination_folder,
-        &rgb8,
-        width,
-        height,
-        settings.clamped_quality(),
-        dpi,
-        exif_bytes,
-    )?;
-    drop(rgb8);
-
-    match commit_temp_jpeg(
-        &tmp_path,
-        &job.source,
-        destination_folder,
-        &job.target_stem,
-        settings.collision,
-    ) {
-        Ok(outcome) => Ok(outcome),
-        Err(error) => {
-            remove_if_present(&tmp_path);
-            Err(error)
+        ExportPixels::Rgb8(rgb8) => {
+            let buf8 = ExportPixels::Rgb8(rgb8);
+            for format in formats_8 {
+                write_one(format, &buf8);
+            }
         }
     }
 }
 
-fn resize_rgb8_if_needed(
-    rgb8: Vec<u8>,
+fn resize_export_pixels_if_needed(
+    pixels: ExportPixels,
     width: u32,
     height: u32,
     max_long_edge: Option<u32>,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(ExportPixels, u32, u32), String> {
     let Some(cap) = max_long_edge else {
-        return Ok((rgb8, width, height));
+        return Ok((pixels, width, height));
     };
     let cap = cap.max(1);
     if width.max(height) <= cap {
-        return Ok((rgb8, width, height));
+        return Ok((pixels, width, height));
     }
     let (target_w, target_h) = if width >= height {
         let h = ((u64::from(height) * u64::from(cap)) / u64::from(width.max(1))).max(1) as u32;
@@ -983,10 +1498,20 @@ fn resize_rgb8_if_needed(
         let w = ((u64::from(width) * u64::from(cap)) / u64::from(height.max(1))).max(1) as u32;
         (w, cap)
     };
-    let img = RgbImage::from_raw(width, height, rgb8)
-        .ok_or_else(|| "decoded display buffer size mismatch".to_string())?;
-    let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Lanczos3);
-    Ok((resized.into_raw(), target_w, target_h))
+    match pixels {
+        ExportPixels::Rgb8(rgb8) => {
+            let img = RgbImage::from_raw(width, height, rgb8)
+                .ok_or_else(|| "decoded display buffer size mismatch".to_string())?;
+            let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Lanczos3);
+            Ok((ExportPixels::Rgb8(resized.into_raw()), target_w, target_h))
+        }
+        ExportPixels::Rgb16(rgb16) => {
+            let img = ImageBuffer::<Rgb<u16>, Vec<u16>>::from_raw(width, height, rgb16)
+                .ok_or_else(|| "decoded 16-bit display buffer size mismatch".to_string())?;
+            let resized = image::imageops::resize(&img, target_w, target_h, FilterType::Lanczos3);
+            Ok((ExportPixels::Rgb16(resized.into_raw()), target_w, target_h))
+        }
+    }
 }
 
 fn resolve_sidecar(
@@ -1033,79 +1558,15 @@ fn apply_export_camera_default(
     }
 }
 
-fn write_jpeg_temp_file(
-    destination_folder: &Path,
-    rgb8: &[u8],
-    width: u32,
-    height: u32,
-    quality: u8,
-    dpi: Option<u16>,
-    exif_bytes: Option<Vec<u8>>,
-) -> Result<PathBuf, String> {
-    let pid = std::process::id();
-    let mut tmp_path = None;
-    let mut file = None;
-    for _ in 0..64 {
-        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = destination_folder.join(format!(".lowlab-export-{pid}-{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(opened) => {
-                tmp_path = Some(candidate);
-                file = Some(opened);
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!(
-                    "could not create temporary file in {}: {error}",
-                    destination_folder.display()
-                ));
-            }
-        }
-    }
-    let (Some(tmp_path), Some(file)) = (tmp_path, file) else {
-        return Err("could not allocate temporary export file".to_string());
-    };
-
-    let encode_result = (|| -> Result<(), String> {
-        let mut writer = BufWriter::new(file);
-        let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
-        if let Some(dpi) = dpi {
-            encoder.set_pixel_density(PixelDensity::dpi(dpi));
-        }
-        if let Some(exif) = exif_bytes {
-            let _ = encoder.set_exif_metadata(exif);
-        }
-        encoder
-            .encode(rgb8, width, height, ExtendedColorType::Rgb8)
-            .map_err(|error| format!("JPEG encoding failed: {error}"))?;
-        let file = writer
-            .into_inner()
-            .map_err(|error| format!("flush failed: {}", error.error()))?;
-        file.sync_all()
-            .map_err(|error| format!("sync failed: {error}"))?;
-        Ok(())
-    })();
-
-    if let Err(error) = encode_result {
-        remove_if_present(&tmp_path);
-        return Err(error);
-    }
-    Ok(tmp_path)
-}
-
-fn commit_temp_jpeg(
+fn commit_temp_file(
     tmp_path: &Path,
     source: &Path,
     destination_folder: &Path,
     target_stem: &str,
+    extension: &str,
     collision: ExportCollisionPolicy,
 ) -> Result<SingleExportOutcome, String> {
-    let base_target = destination_folder.join(format!("{target_stem}.jpg"));
+    let base_target = destination_folder.join(format!("{target_stem}.{extension}"));
     match collision {
         ExportCollisionPolicy::Overwrite => {
             if paths_refer_to_same_file(source, &base_target) {
@@ -1131,7 +1592,7 @@ fn commit_temp_jpeg(
                 let candidate = if suffix == 0 {
                     base_target.clone()
                 } else {
-                    destination_folder.join(format!("{target_stem}_{suffix}.jpg"))
+                    destination_folder.join(format!("{target_stem}_{suffix}.{extension}"))
                 };
                 match link_or_rename_no_clobber(tmp_path, &candidate) {
                     Ok(true) => return Ok(SingleExportOutcome::Exported),
@@ -1145,7 +1606,7 @@ fn commit_temp_jpeg(
                 }
             }
             Err(format!(
-                "too many colliding filenames for {target_stem}.jpg"
+                "too many colliding filenames for {target_stem}.{extension}"
             ))
         }
     }
@@ -1205,12 +1666,17 @@ fn remove_if_present(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufReader, Cursor};
-    use std::sync::atomic::AtomicUsize;
+    use std::io::{BufReader, BufWriter, Cursor};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ExtendedColorType, ImageEncoder};
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     fn temp_dir(tag: &str) -> PathBuf {
-        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "lowlab-export-{tag}-{}-{seq}",
             std::process::id()
@@ -1224,7 +1690,13 @@ mod tests {
         ExportSettings {
             destination: ExportDestination::Folder { path: dest },
             subfolder: None,
+            formats: ExportFormats::single(ExportFormat::Jpeg),
             jpeg_quality: DEFAULT_JPEG_QUALITY,
+            tiff_bit_depth: DEFAULT_TIFF_BIT_DEPTH,
+            tiff_compression: TiffCompression::default(),
+            png_bit_depth: DEFAULT_PNG_BIT_DEPTH,
+            webp_lossless: false,
+            webp_quality: DEFAULT_WEBP_QUALITY,
             max_long_edge: None,
             dpi: None,
             remove_metadata: false,
@@ -1535,7 +2007,13 @@ mod tests {
         let settings = ExportSettings {
             destination: ExportDestination::SameAsOriginal,
             subfolder: None,
+            formats: ExportFormats::single(ExportFormat::Jpeg),
             jpeg_quality: 90,
+            tiff_bit_depth: DEFAULT_TIFF_BIT_DEPTH,
+            tiff_compression: TiffCompression::default(),
+            png_bit_depth: DEFAULT_PNG_BIT_DEPTH,
+            webp_lossless: false,
+            webp_quality: DEFAULT_WEBP_QUALITY,
             max_long_edge: None,
             dpi: None,
             remove_metadata: false,
@@ -1802,7 +2280,13 @@ mod tests {
         let settings = ExportSettings {
             destination: ExportDestination::Folder { path: dst.clone() },
             subfolder: None,
+            formats: ExportFormats::single(ExportFormat::Jpeg),
             jpeg_quality: 90,
+            tiff_bit_depth: DEFAULT_TIFF_BIT_DEPTH,
+            tiff_compression: TiffCompression::default(),
+            png_bit_depth: DEFAULT_PNG_BIT_DEPTH,
+            webp_lossless: false,
+            webp_quality: DEFAULT_WEBP_QUALITY,
             max_long_edge: None,
             dpi: Some(300),
             remove_metadata: false,
@@ -1947,5 +2431,300 @@ mod tests {
         assert_eq!(subset.len(), 2);
         assert_eq!(subset[0].id, id1);
         assert_eq!(subset[1].id, id3);
+    }
+
+    #[test]
+    fn exports_16bit_png_to_16bit_tiff_and_webp_with_collision_and_metadata() {
+        use exif::{In, Reader as ExifReader, Tag};
+
+        let src = temp_dir("multiformat-src");
+        let dst = temp_dir("multiformat-dst");
+        let src_png16 = src.join("grad16.png");
+        // Write a genuine 16-bit PNG with distinct 16-bit values.
+        let mut img16 = ImageBuffer::<Rgb<u16>, Vec<u16>>::new(24, 16);
+        for (x, y, px) in img16.enumerate_pixels_mut() {
+            *px = Rgb([(x * 2048) as u16, (y * 3072) as u16, (x * 17 + y * 31) as u16]);
+        }
+        img16.save(&src_png16).unwrap();
+
+        let mut in_memory_gps = HashMap::new();
+        in_memory_gps.insert(
+            src_png16.clone(),
+            Some(GpsOverride::Set {
+                latitude: 47.0,
+                longitude: 11.5,
+                altitude: None,
+            }),
+        );
+
+        // 1. Export to 16-bit TIFF (Deflate) -> keeps exact 16-bit values & GPS.
+        let tiff_settings = ExportSettings {
+            formats: ExportFormats::single(ExportFormat::Tiff),
+            tiff_bit_depth: ExportBitDepth::Bit16,
+            tiff_compression: TiffCompression::Deflate,
+            dpi: Some(300),
+            ..folder_settings(dst.clone())
+        };
+        let handle = run_export(
+            plan_export(std::slice::from_ref(&src_png16), &tiff_settings),
+            tiff_settings.clone(),
+            ExportContext {
+                in_memory_gps: in_memory_gps.clone(),
+                ..ExportContext::default()
+            },
+            || {},
+        )
+        .unwrap();
+        let (_, finished) = wait_for_finish(&handle);
+        assert!(matches!(
+            finished,
+            ExportUpdate::Finished {
+                exported: 1,
+                skipped: 0,
+                failed: 0,
+                ..
+            }
+        ));
+        let out_tif = dst.join("grad16.tif");
+        let decoded_tif = image::open(&out_tif).unwrap();
+        assert_eq!(decoded_tif.color(), image::ColorType::Rgb16);
+        assert_eq!(decoded_tif.into_rgb16().into_raw(), img16.into_raw());
+        let tif_exif = ExifReader::new()
+            .read_from_container(&mut BufReader::new(fs::File::open(&out_tif).unwrap()))
+            .unwrap();
+        assert!(tif_exif.get_field(Tag::GPSLatitude, In::PRIMARY).is_some());
+
+        // Second export with AutoRename creates grad16_1.tif.
+        let handle2 = run_export(
+            plan_export(std::slice::from_ref(&src_png16), &tiff_settings),
+            tiff_settings,
+            ExportContext::default(),
+            || {},
+        )
+        .unwrap();
+        wait_for_finish(&handle2);
+        assert!(dst.join("grad16_1.tif").is_file());
+
+        // 2. Export to Lossy WebP with Remove GPS -> .webp output, EXIF kept, GPS absent.
+        let webp_settings = ExportSettings {
+            formats: ExportFormats::single(ExportFormat::Webp),
+            webp_lossless: false,
+            webp_quality: 85,
+            remove_gps: true,
+            ..folder_settings(dst.clone())
+        };
+        let handle_webp = run_export(
+            plan_export(std::slice::from_ref(&src_png16), &webp_settings),
+            webp_settings,
+            ExportContext {
+                in_memory_gps,
+                ..ExportContext::default()
+            },
+            || {},
+        )
+        .unwrap();
+        wait_for_finish(&handle_webp);
+        let out_webp = dst.join("grad16.webp");
+        let decoded_webp = image::open(&out_webp).unwrap();
+        assert_eq!((decoded_webp.width(), decoded_webp.height()), (24, 16));
+        let webp_exif = ExifReader::new()
+            .read_from_container(&mut BufReader::new(fs::File::open(&out_webp).unwrap()))
+            .unwrap();
+        assert!(webp_exif.get_field(Tag::Software, In::PRIMARY).is_some());
+        assert!(webp_exif.get_field(Tag::GPSLatitude, In::PRIMARY).is_none());
+
+        // 3. Export PNG self-overwrite into SameAsOriginal refuses cleanly.
+        let self_png = ExportSettings {
+            destination: ExportDestination::SameAsOriginal,
+            formats: ExportFormats::single(ExportFormat::Png),
+            collision: ExportCollisionPolicy::Overwrite,
+            ..folder_settings(dst.clone())
+        };
+        let handle_self = run_export(
+            plan_export(std::slice::from_ref(&src_png16), &self_png),
+            self_png,
+            ExportContext::default(),
+            || {},
+        )
+        .unwrap();
+        let (_, finished_self) = wait_for_finish(&handle_self);
+        assert!(matches!(
+            finished_self,
+            ExportUpdate::Finished {
+                exported: 0,
+                failed: 1,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn export_formats_enforces_non_empty_canonical_order_and_db_roundtrip() {
+        let mut formats = ExportFormats::single(ExportFormat::Tiff);
+        // Cannot uncheck the last remaining format.
+        assert!(!formats.toggle(ExportFormat::Tiff));
+        assert_eq!(formats.to_vec(), vec![ExportFormat::Tiff]);
+        assert!(!formats.is_multi());
+
+        // Adding JPEG places it canonically before TIFF.
+        assert!(formats.toggle(ExportFormat::Jpeg));
+        assert!(formats.is_multi());
+        assert_eq!(formats.to_vec(), vec![ExportFormat::Jpeg, ExportFormat::Tiff]);
+        assert_eq!(formats.label_list(), "JPEG, TIFF");
+        assert_eq!(formats.as_db_value(), "jpeg,tiff");
+        assert_eq!(ExportFormats::parse_db_value("tiff,jpeg"), Some(formats));
+        assert_eq!(
+            ExportFormats::parse_db_value("jpeg"),
+            Some(ExportFormats::single(ExportFormat::Jpeg))
+        );
+        assert_eq!(ExportFormats::parse_db_value(""), None);
+        assert_eq!(ExportFormats::parse_db_value("jpeg,bogus"), None);
+
+        // Removing TIFF leaves JPEG intact.
+        assert!(formats.toggle(ExportFormat::Tiff));
+        assert_eq!(formats.single_format(), Some(ExportFormat::Jpeg));
+    }
+
+    #[test]
+    fn simultaneous_multi_format_export_writes_all_formats_and_handles_partial_skip_and_overwrite() {
+        use exif::{In, Reader as ExifReader, Tag};
+
+        let src = temp_dir("batch-multi-src");
+        let dst = temp_dir("batch-multi-dst");
+        let src_png16 = src.join("scene.png");
+        let mut img16 = ImageBuffer::<Rgb<u16>, Vec<u16>>::new(32, 20);
+        for (x, y, px) in img16.enumerate_pixels_mut() {
+            *px = Rgb([(x * 2000) as u16, (y * 3000) as u16, (x * 19 + y * 37) as u16]);
+        }
+        img16.save(&src_png16).unwrap();
+
+        let all_four = ExportFormats::from_iter_or_default(ExportFormat::ALL);
+        let settings = ExportSettings {
+            formats: all_four,
+            tiff_bit_depth: ExportBitDepth::Bit16,
+            tiff_compression: TiffCompression::Deflate,
+            png_bit_depth: ExportBitDepth::Bit16,
+            webp_lossless: false,
+            webp_quality: 85,
+            dpi: Some(300),
+            ..folder_settings(dst.clone())
+        };
+        let plan = plan_export(std::slice::from_ref(&src_png16), &settings);
+        assert_eq!(plan.total_outputs(), 4);
+
+        let mut in_memory_gps = HashMap::new();
+        in_memory_gps.insert(
+            src_png16.clone(),
+            Some(GpsOverride::Set {
+                latitude: 48.2,
+                longitude: 16.3,
+                altitude: None,
+            }),
+        );
+        let handle = run_export(
+            plan,
+            settings,
+            ExportContext {
+                in_memory_gps,
+                ..ExportContext::default()
+            },
+            || {},
+        )
+        .unwrap();
+        let (_, finished) = wait_for_finish(&handle);
+        assert_eq!(
+            finished,
+            ExportUpdate::Finished {
+                exported: 4,
+                skipped: 0,
+                failed: 0,
+                destination: Some(ExportFinishedDestination::Single(dst.clone())),
+            }
+        );
+
+        // Verify all 4 files exist side by side with exact 16-bit preservation on TIFF & PNG.
+        let expected_raw16 = img16.into_raw();
+        for ext in ["tif", "png"] {
+            let p = dst.join(format!("scene.{ext}"));
+            let dec = image::open(&p).unwrap();
+            assert_eq!(dec.color(), image::ColorType::Rgb16);
+            assert_eq!(dec.into_rgb16().into_raw(), expected_raw16);
+            let exif = ExifReader::new()
+                .read_from_container(&mut BufReader::new(fs::File::open(&p).unwrap()))
+                .unwrap();
+            assert!(exif.get_field(Tag::GPSLatitude, In::PRIMARY).is_some());
+        }
+        for ext in ["jpg", "webp"] {
+            let p = dst.join(format!("scene.{ext}"));
+            let dec = image::open(&p).unwrap();
+            assert_eq!((dec.width(), dec.height()), (32, 20));
+            let exif = ExifReader::new()
+                .read_from_container(&mut BufReader::new(fs::File::open(&p).unwrap()))
+                .unwrap();
+            assert!(exif.get_field(Tag::GPSLatitude, In::PRIMARY).is_some());
+        }
+
+        // Partial Skip: remove scene.tif, keep scene.jpg, export JPEG+TIFF with Skip.
+        fs::remove_file(dst.join("scene.tif")).unwrap();
+        let jpeg_and_tiff =
+            ExportFormats::from_iter_or_default([ExportFormat::Jpeg, ExportFormat::Tiff]);
+        let skip_settings = ExportSettings {
+            formats: jpeg_and_tiff,
+            collision: ExportCollisionPolicy::Skip,
+            ..folder_settings(dst.clone())
+        };
+        let handle_skip = run_export(
+            plan_export(std::slice::from_ref(&src_png16), &skip_settings),
+            skip_settings,
+            ExportContext::default(),
+            || {},
+        )
+        .unwrap();
+        let (_, finished_skip) = wait_for_finish(&handle_skip);
+        assert_eq!(
+            finished_skip,
+            ExportUpdate::Finished {
+                exported: 1,
+                skipped: 1,
+                failed: 0,
+                destination: Some(ExportFinishedDestination::Single(dst.clone())),
+            }
+        );
+        assert!(dst.join("scene.tif").is_file());
+
+        // Partial self-overwrite refusal: JPEG + PNG into SameAsOriginal + Overwrite
+        // writes scene.jpg cleanly while refusing to overwrite source scene.png.
+        let jpeg_and_png =
+            ExportFormats::from_iter_or_default([ExportFormat::Jpeg, ExportFormat::Png]);
+        let partial_ow = ExportSettings {
+            destination: ExportDestination::SameAsOriginal,
+            formats: jpeg_and_png,
+            collision: ExportCollisionPolicy::Overwrite,
+            ..folder_settings(dst.clone())
+        };
+        let handle_ow = run_export(
+            plan_export(std::slice::from_ref(&src_png16), &partial_ow),
+            partial_ow,
+            ExportContext::default(),
+            || {},
+        )
+        .unwrap();
+        let (_, finished_ow) = wait_for_finish(&handle_ow);
+        assert!(matches!(
+            finished_ow,
+            ExportUpdate::Finished {
+                exported: 1,
+                skipped: 0,
+                failed: 1,
+                ..
+            }
+        ));
+        assert!(src.join("scene.jpg").is_file());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 }

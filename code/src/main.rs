@@ -27,8 +27,9 @@ fn main() -> ExitCode {
                 )
             }
         };
-    let state = crate::core::AppState::with_lensfun_dir(
+    let state = crate::core::AppState::with_config(
         loaded_settings.preferences.lensfun_dir.clone(),
+        loaded_settings.preferences.preview_max_long_edge as usize,
     );
     if let Some(error) = state.startup_error() {
         eprintln!("[lowlab] worker failed: {error}");

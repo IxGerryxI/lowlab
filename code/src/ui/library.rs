@@ -12,7 +12,7 @@ use eframe::egui;
 use uuid::Uuid;
 
 use crate::core::collections::{self, CollectionRecord, SmartCollectionRecord};
-use crate::core::gps::GpsCoordinates;
+use crate::core::gps::{GeoBounds, GpsCoordinates};
 use crate::core::index_worker::IndexHandle;
 use crate::core::library_groups::{
     self, DisplaySlot, GroupMembership, LibrarySelection,
@@ -22,13 +22,16 @@ use crate::core::library_index::{
 };
 pub use crate::core::library_query::{
     CullFlagFilter, DateRangeFilter, EditedFilter, FileTypeFilter, GpsFilter, IndexScope,
-    LibraryFilter, SmartCollectionQuery,
+    LibraryFilter, SmartCollectionQuery, TagChoice, TagFilter, TagMatchMode, TimelineScope,
 };
 use crate::core::loader::{self, ImageMetadata};
+use crate::core::map_tiles::{MapTilePolicy, TileProvider};
 use crate::core::settings::LibrarySort;
 use crate::core::sidecar::{self, CullFlag, GpsOverride, VirtualEditSummary};
 use crate::core::stack_worker::StackMode;
 use crate::core::thumb_worker::{ListingOptions, ThumbImage, ThumbResponse, ThumbWorker};
+use crate::ui::filmstrip::{FilmstripState, FILMSTRIP_HEIGHT};
+use crate::ui::gps_map::{GpsMapState, MapMarker};
 use crate::ui::icons;
 use crate::ui::library_dialogs::CollapsedTrashGroup;
 use crate::ui::working_set_chip::WorkingSetSummary;
@@ -149,6 +152,7 @@ enum LibrarySource {
     AllPhotos,
     Folder(PathBuf),
     RecentImports(Vec<PathBuf>),
+    Timeline(TimelineScope),
     Collection {
         id: i64,
         name: String,
@@ -159,6 +163,14 @@ enum LibrarySource {
         name: String,
         query: SmartCollectionQuery,
     },
+}
+
+/// Active Library center view mode (`[ Grid | Map ]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibraryViewMode {
+    #[default]
+    Grid,
+    Map,
 }
 
 struct SaveSmartDialog {
@@ -232,6 +244,7 @@ pub enum LibraryAction {
         query: SmartCollectionQuery,
     },
     ShowInFileManager(PathBuf),
+    FocusTagEditor,
     RequestTrash {
         paths: Vec<PathBuf>,
         collapsed_groups: Vec<CollapsedTrashGroup>,
@@ -250,6 +263,7 @@ pub struct SelectionStats {
     pub shared_rating: Option<u8>,
     pub shared_cull: Option<CullFlag>,
     pub any_in_group: bool,
+    pub tag_counts: Vec<(String, usize)>,
 }
 
 /// Borrowed snapshot returned by [`LibraryState::filmstrip_items`].
@@ -303,6 +317,7 @@ pub struct LibraryState {
     sidecar_edits: HashMap<PathBuf, Vec<VirtualEditSummary>>,
     sidecar_gps_overrides: HashMap<PathBuf, Option<GpsOverride>>,
     sidecar_groups: HashMap<PathBuf, GroupMembership>,
+    sidecar_tags: HashMap<PathBuf, Vec<String>>,
     expanded_groups: HashSet<Uuid>,
     has_gps: HashMap<PathBuf, bool>,
     sidecar_errors: HashMap<PathBuf, String>,
@@ -323,6 +338,8 @@ pub struct LibraryState {
     scroll_to_primary: bool,
     camera_choices: BTreeSet<String>,
     lens_choices: BTreeSet<String>,
+    tag_choices: Vec<TagChoice>,
+    tag_filter_search: String,
     include_subfolders: bool,
     separate_by_folder: bool,
     show_only_images: bool,
@@ -332,6 +349,7 @@ pub struct LibraryState {
     date_range_filter: DateRangeFilter,
     custom_date_from: String,
     custom_date_to: String,
+    tag_filter: TagFilter,
     file_type_filter: FileTypeFilter,
     cull_filter: CullFlagFilter,
     edited_filter: EditedFilter,
@@ -339,9 +357,18 @@ pub struct LibraryState {
     camera_filter: Option<String>,
     lens_filter: Option<String>,
     minimum_rating: Option<u8>,
+    maximum_rating: Option<u8>,
     debounced_requery_at: Option<Instant>,
     save_smart_dialog: Option<SaveSmartDialog>,
     index_scanning: bool,
+    view_mode: LibraryViewMode,
+    map_state: Option<GpsMapState>,
+    map_provider: TileProvider,
+    map_policy: MapTilePolicy,
+    map_filmstrip: FilmstripState,
+    map_cluster_paths: Option<Vec<PathBuf>>,
+    map_bounds_filter: Option<GeoBounds>,
+    map_needs_fit: bool,
 }
 
 impl LibraryState {
@@ -377,6 +404,7 @@ impl LibraryState {
             sidecar_edits: HashMap::new(),
             sidecar_gps_overrides: HashMap::new(),
             sidecar_groups: HashMap::new(),
+            sidecar_tags: HashMap::new(),
             expanded_groups: HashSet::new(),
             has_gps: HashMap::new(),
             sidecar_errors: HashMap::new(),
@@ -393,6 +421,8 @@ impl LibraryState {
             scroll_to_primary: false,
             camera_choices: BTreeSet::new(),
             lens_choices: BTreeSet::new(),
+            tag_choices: Vec::new(),
+            tag_filter_search: String::new(),
             include_subfolders,
             separate_by_folder,
             show_only_images,
@@ -402,6 +432,7 @@ impl LibraryState {
             date_range_filter: DateRangeFilter::Any,
             custom_date_from: String::new(),
             custom_date_to: String::new(),
+            tag_filter: TagFilter::Any,
             file_type_filter: FileTypeFilter::Any,
             cull_filter: CullFlagFilter::Any,
             edited_filter: EditedFilter::Any,
@@ -409,9 +440,18 @@ impl LibraryState {
             camera_filter: None,
             lens_filter: None,
             minimum_rating: None,
+            maximum_rating: None,
             debounced_requery_at: None,
             save_smart_dialog: None,
             index_scanning: false,
+            view_mode: LibraryViewMode::Grid,
+            map_state: None,
+            map_provider: TileProvider::default(),
+            map_policy: MapTilePolicy::default(),
+            map_filmstrip: FilmstripState::new(),
+            map_cluster_paths: None,
+            map_bounds_filter: None,
+            map_needs_fit: false,
         }
     }
 
@@ -438,6 +478,15 @@ impl LibraryState {
         self.source = LibrarySource::AllPhotos;
         self.selection.clear();
         self.expanded_groups.clear();
+        self.reset_transient_map_state();
+        self.request_listing();
+    }
+
+    pub fn request_timeline(&mut self, scope: TimelineScope) {
+        self.source = LibrarySource::Timeline(scope);
+        self.selection.clear();
+        self.expanded_groups.clear();
+        self.reset_transient_map_state();
         self.request_listing();
     }
 
@@ -450,7 +499,31 @@ impl LibraryState {
         };
         self.selection.clear();
         self.expanded_groups.clear();
+        self.reset_transient_map_state();
         self.request_listing();
+    }
+
+    fn reset_transient_map_state(&mut self) {
+        self.map_cluster_paths = None;
+        self.map_bounds_filter = None;
+        if self.view_mode == LibraryViewMode::Map {
+            self.map_needs_fit = true;
+        }
+    }
+
+    /// Drops `GpsMapState` (shutting down `MapTileWorker` and releasing cached
+    /// map tile GPU textures) when leaving `Workspace::Library` or switching
+    /// back to `Grid` (AGENTS.md).
+    pub fn teardown_map(&mut self) {
+        self.map_state = None;
+        self.map_cluster_paths = None;
+    }
+
+    /// Drains pending background map tile responses while Library's Map view is active.
+    pub fn poll_map(&mut self, ctx: &egui::Context) {
+        if let Some(map) = self.map_state.as_mut() {
+            map.poll(ctx);
+        }
     }
 
     pub fn sync_smart_collections(&mut self, smart_collections: &[SmartCollectionRecord]) {
@@ -501,7 +574,9 @@ impl LibraryState {
             camera: self.camera_filter.clone(),
             lens: self.lens_filter.clone(),
             minimum_rating: self.minimum_rating,
+            maximum_rating: self.maximum_rating,
             date_range: self.date_range_filter.clone(),
+            tag_filter: self.tag_filter.clone(),
         }
     }
 
@@ -514,7 +589,9 @@ impl LibraryState {
         self.camera_filter = filter.camera.clone();
         self.lens_filter = filter.lens.clone();
         self.minimum_rating = filter.minimum_rating;
+        self.maximum_rating = filter.maximum_rating;
         self.date_range_filter = filter.date_range.clone();
+        self.tag_filter = filter.tag_filter.clone();
         match &filter.date_range {
             DateRangeFilter::Custom { from, to } => {
                 self.custom_date_from = from.clone().unwrap_or_default();
@@ -531,7 +608,9 @@ impl LibraryState {
     fn is_server_filtered_source(&self) -> bool {
         matches!(
             self.source,
-            LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. }
+            LibrarySource::AllPhotos
+                | LibrarySource::Timeline(_)
+                | LibrarySource::SmartCollection { .. }
         )
     }
 
@@ -539,6 +618,7 @@ impl LibraryState {
         self.source = LibrarySource::Folder(folder);
         self.selection.clear();
         self.expanded_groups.clear();
+        self.reset_transient_map_state();
         self.request_listing();
     }
 
@@ -546,6 +626,7 @@ impl LibraryState {
         self.source = LibrarySource::RecentImports(files);
         self.selection.clear();
         self.expanded_groups.clear();
+        self.reset_transient_map_state();
         self.request_listing();
     }
 
@@ -553,6 +634,7 @@ impl LibraryState {
         self.source = LibrarySource::Collection { id, name, files };
         self.selection.clear();
         self.expanded_groups.clear();
+        self.reset_transient_map_state();
         self.request_listing();
     }
 
@@ -712,12 +794,35 @@ impl LibraryState {
             .all(|p| self.cull_flag(p) == first_cull)
             .then_some(first_cull);
 
+        // Aggregate per-tag presence counts across the selection (case-insensitive).
+        let mut tag_map: HashMap<String, (String, usize)> = HashMap::new();
+        for p in &paths {
+            if let Some(tags) = self.sidecar_tags.get(p) {
+                let mut seen_in_photo = HashSet::new();
+                for tag in tags {
+                    let lower = tag.to_lowercase();
+                    if seen_in_photo.insert(lower.clone()) {
+                        tag_map
+                            .entry(lower)
+                            .and_modify(|(_, c)| *c += 1)
+                            .or_insert_with(|| (tag.clone(), 1));
+                    }
+                }
+            }
+        }
+        let mut tag_counts: Vec<(String, usize)> = tag_map.into_values().collect();
+        tag_counts.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
+
         SelectionStats {
             count,
             raw_count,
             shared_rating,
             shared_cull,
             any_in_group,
+            tag_counts,
         }
     }
 
@@ -751,7 +856,42 @@ impl LibraryState {
     }
 
     pub fn has_active_filters(&self) -> bool {
-        !self.current_filter().is_empty()
+        !self.current_filter().is_empty() || self.map_bounds_filter.is_some()
+    }
+
+    fn active_menu_filter_count(&self) -> usize {
+        let mut count = 0;
+        if self.file_type_filter != FileTypeFilter::Any {
+            count += 1;
+        }
+        if self.cull_filter != CullFlagFilter::Any {
+            count += 1;
+        }
+        if self.edited_filter != EditedFilter::Any {
+            count += 1;
+        }
+        if self.gps_filter != GpsFilter::Any {
+            count += 1;
+        }
+        if self.camera_filter.is_some() {
+            count += 1;
+        }
+        if self.lens_filter.is_some() {
+            count += 1;
+        }
+        if self.minimum_rating.is_some() {
+            count += 1;
+        }
+        if self.maximum_rating.is_some() {
+            count += 1;
+        }
+        if !self.date_range_filter.is_any() {
+            count += 1;
+        }
+        if !self.tag_filter.is_any() {
+            count += 1;
+        }
+        count
     }
 
     pub fn clear_filters(&mut self) {
@@ -760,6 +900,7 @@ impl LibraryState {
             self.date_range_filter = DateRangeFilter::Any;
             self.custom_date_from.clear();
             self.custom_date_to.clear();
+            self.tag_filter = TagFilter::Any;
             self.file_type_filter = FileTypeFilter::Any;
             self.cull_filter = CullFlagFilter::Any;
             self.edited_filter = EditedFilter::Any;
@@ -767,6 +908,8 @@ impl LibraryState {
             self.camera_filter = None;
             self.lens_filter = None;
             self.minimum_rating = None;
+            self.maximum_rating = None;
+            self.map_bounds_filter = None;
             self.files_dirty = true;
             if self.is_server_filtered_source() {
                 self.request_index_requery_silent();
@@ -781,6 +924,7 @@ impl LibraryState {
         self.date_range_filter = DateRangeFilter::Any;
         self.custom_date_from.clear();
         self.custom_date_to.clear();
+        self.tag_filter = TagFilter::Any;
         self.file_type_filter = FileTypeFilter::Any;
         self.cull_filter = CullFlagFilter::Unflagged;
         self.edited_filter = EditedFilter::Any;
@@ -788,6 +932,8 @@ impl LibraryState {
         self.camera_filter = None;
         self.lens_filter = None;
         self.minimum_rating = None;
+        self.maximum_rating = None;
+        self.map_bounds_filter = None;
         self.files_dirty = true;
         if self.is_server_filtered_source() {
             self.request_index_requery_silent();
@@ -802,6 +948,9 @@ impl LibraryState {
         }
         if !self.date_range_filter.is_any() {
             parts.push(self.date_range_filter.label());
+        }
+        if !self.tag_filter.is_any() {
+            parts.push(format!("Tags: {}", self.tag_filter.label()));
         }
         if self.file_type_filter != FileTypeFilter::Any {
             parts.push(self.file_type_filter.label().to_string());
@@ -821,8 +970,16 @@ impl LibraryState {
         if let Some(lens) = self.lens_filter.as_deref() {
             parts.push(lens.to_string());
         }
-        if let Some(min_rating) = self.minimum_rating {
-            parts.push(format!("{min_rating}+★"));
+        match (self.minimum_rating, self.maximum_rating) {
+            (Some(min), Some(max)) if min == max => parts.push(format!("{min}★")),
+            (Some(min), Some(max)) => parts.push(format!("{min}-{max}★")),
+            (Some(min), None) => parts.push(format!("{min}+★")),
+            (None, Some(0)) => parts.push("Unrated".to_string()),
+            (None, Some(max)) => parts.push(format!("0-{max}★")),
+            (None, None) => {}
+        }
+        if self.map_bounds_filter.is_some() {
+            parts.push("Map area".to_string());
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
@@ -868,6 +1025,7 @@ impl LibraryState {
                 }
             }
             LibrarySource::AllPhotos
+            | LibrarySource::Timeline(_)
             | LibrarySource::RecentImports(_)
             | LibrarySource::Collection { .. }
             | LibrarySource::SmartCollection { .. } => {
@@ -944,6 +1102,12 @@ impl LibraryState {
                 Some("Recently Imported".to_string()),
                 Some("Files imported in the last 24 hours".to_string()),
                 true,
+                false,
+            ),
+            LibrarySource::Timeline(scope) => (
+                Some(scope.label()),
+                Some(format!("Timeline: {}", scope.label())),
+                false,
                 false,
             ),
             LibrarySource::Collection { name, .. } => (
@@ -1023,6 +1187,7 @@ impl LibraryState {
             LibrarySource::Folder(folder) => Some(folder.as_path()),
             LibrarySource::None
             | LibrarySource::AllPhotos
+            | LibrarySource::Timeline(_)
             | LibrarySource::RecentImports(_)
             | LibrarySource::Collection { .. }
             | LibrarySource::SmartCollection { .. } => None,
@@ -1038,7 +1203,9 @@ impl LibraryState {
         };
         let covered = match &self.source {
             LibrarySource::None => false,
-            LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. } => {
+            LibrarySource::AllPhotos
+            | LibrarySource::Timeline(_)
+            | LibrarySource::SmartCollection { .. } => {
                 self.files.iter().any(|path| path == file)
             }
             LibrarySource::Folder(folder) => {
@@ -1137,6 +1304,61 @@ impl LibraryState {
         )
     }
 
+    /// Applies browsing preference toggles edited in Settings and refreshes
+    /// the current Library view when any toggle changed.
+    pub fn apply_browsing_preferences(
+        &mut self,
+        include_subfolders: bool,
+        separate_by_folder: bool,
+        show_only_images: bool,
+    ) {
+        let query_changed = self.include_subfolders != include_subfolders
+            || self.show_only_images != show_only_images;
+        let layout_changed = self.separate_by_folder != separate_by_folder;
+        self.include_subfolders = include_subfolders;
+        self.separate_by_folder = separate_by_folder;
+        self.show_only_images = show_only_images;
+        if query_changed {
+            self.request_listing();
+        } else if layout_changed {
+            self.files_dirty = true;
+        }
+    }
+
+    /// Drops in-memory Library thumbnail textures (and loaded-key tracking)
+    /// after the user clears the Library Index thumbnail cache.
+    pub fn clear_thumbnail_textures(&mut self) {
+        self.thumbs.clear();
+        self.loaded_thumb_keys.clear();
+    }
+
+    pub fn map_provider(&self) -> TileProvider {
+        self.map_state
+            .as_ref()
+            .map(GpsMapState::provider)
+            .unwrap_or(self.map_provider)
+    }
+
+    pub fn set_map_provider(&mut self, provider: TileProvider) {
+        self.map_provider = provider;
+        if let Some(map) = self.map_state.as_mut() {
+            map.set_provider(provider);
+        }
+    }
+
+    pub fn set_map_policy(&mut self, policy: MapTilePolicy) {
+        self.map_policy = policy;
+        if let Some(map) = self.map_state.as_mut() {
+            map.set_policy(policy);
+        }
+    }
+
+    pub fn clear_map_tile_textures(&mut self) {
+        if let Some(map) = self.map_state.as_mut() {
+            map.clear_tile_textures();
+        }
+    }
+
     pub fn image_metadata(&self, path: &Path) -> Option<&ImageMetadata> {
         self.metadata.get(path)
     }
@@ -1221,6 +1443,24 @@ impl LibraryState {
             }
         }
         self.files_dirty = true;
+    }
+
+    pub fn apply_sidecar_tags(&mut self, path: &Path, tags: Vec<String>) {
+        if tags.is_empty() {
+            self.sidecar_tags.remove(path);
+        } else {
+            self.sidecar_tags.insert(path.to_path_buf(), tags);
+        }
+        if !self.tag_filter.is_any() || !self.filename_query.trim().is_empty() {
+            self.files_dirty = true;
+        }
+    }
+
+    pub fn sidecar_tags(&self, path: &Path) -> &[String] {
+        self.sidecar_tags
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn cull_flag(&self, path: &Path) -> CullFlag {
@@ -1315,6 +1555,7 @@ impl LibraryState {
         readiness: IndexReadinessCounts,
         camera_choices: BTreeSet<String>,
         lens_choices: BTreeSet<String>,
+        tag_choices: Vec<TagChoice>,
         error: Option<String>,
     ) -> LibraryPollOutcome {
         if generation != self.generation {
@@ -1337,6 +1578,7 @@ impl LibraryState {
         self.sidecar_edits.clear();
         self.sidecar_gps_overrides.clear();
         self.sidecar_groups.clear();
+        self.sidecar_tags.clear();
         self.has_gps.clear();
         self.sidecar_errors.clear();
         self.active_edit_keys.clear();
@@ -1349,6 +1591,7 @@ impl LibraryState {
             };
         self.camera_choices = camera_choices;
         self.lens_choices = lens_choices;
+        self.tag_choices = tag_choices;
         self.index_readiness = if self.is_server_filtered_source() {
             Some(ReadinessCounts::from(readiness))
         } else {
@@ -1392,6 +1635,9 @@ impl LibraryState {
                         is_cover: row.group_cover,
                     },
                 );
+            }
+            if !row.tags.is_empty() {
+                self.sidecar_tags.insert(path.clone(), row.tags);
             }
             self.has_gps.insert(path, row.has_gps);
         }
@@ -1458,7 +1704,9 @@ impl LibraryState {
     pub fn on_index_mutated(&mut self, affected_dirs: &[PathBuf]) {
         let relevant = match &self.source {
             LibrarySource::None => false,
-            LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. } => true,
+            LibrarySource::AllPhotos
+            | LibrarySource::Timeline(_)
+            | LibrarySource::SmartCollection { .. } => true,
             LibrarySource::Folder(folder) => affected_dirs.iter().any(|dir| {
                 if self.include_subfolders {
                     dir.starts_with(folder) || folder.starts_with(dir)
@@ -1529,6 +1777,7 @@ impl LibraryState {
                     generation,
                     path,
                     image,
+                    ..
                 } if generation == self.generation => {
                     self.thumbs.entry(path.clone()).or_insert_with(|| {
                         image.map(|image| {
@@ -1551,6 +1800,7 @@ impl LibraryState {
                     sidecar_gps_override,
                     sidecar_group_id,
                     sidecar_group_cover,
+                    sidecar_tags,
                     has_gps,
                     sidecar_error,
                 } if generation == self.generation => {
@@ -1610,6 +1860,13 @@ impl LibraryState {
                             }
                         }
                     }
+                    if let Some(tags) = sidecar_tags {
+                        if tags.is_empty() {
+                            self.sidecar_tags.remove(&path);
+                        } else {
+                            self.sidecar_tags.insert(path.clone(), tags);
+                        }
+                    }
                     let effective_gps = sidecar::resolve_effective_gps(
                         self.metadata.get(&path).and_then(|m| m.gps),
                         self.sidecar_gps_overrides
@@ -1660,21 +1917,24 @@ impl LibraryState {
         export_running: bool,
     ) -> Option<LibraryAction> {
         let mut action = None;
-        match &self.source {
-            LibrarySource::AllPhotos => {
-                ui.heading("All Photos");
-            }
-            LibrarySource::Folder(folder) => {
-                ui.heading(folder.display().to_string());
-            }
-            LibrarySource::RecentImports(_) => {
-                ui.heading("Recently Imported");
-            }
-            LibrarySource::Collection { name, .. } => {
-                ui.heading(name);
-            }
-            LibrarySource::SmartCollection { name, .. } => {
-                ui.horizontal(|ui| {
+        ui.horizontal(|ui| {
+            match &self.source {
+                LibrarySource::AllPhotos => {
+                    ui.heading("All Photos");
+                }
+                LibrarySource::Folder(folder) => {
+                    ui.heading(folder.display().to_string());
+                }
+                LibrarySource::RecentImports(_) => {
+                    ui.heading("Recently Imported");
+                }
+                LibrarySource::Timeline(scope) => {
+                    ui.heading(format!("Timeline — {}", scope.label()));
+                }
+                LibrarySource::Collection { name, .. } => {
+                    ui.heading(name);
+                }
+                LibrarySource::SmartCollection { name, .. } => {
                     ui.heading(name);
                     ui.label(
                         egui::RichText::new("Smart Collection")
@@ -1682,10 +1942,43 @@ impl LibraryState {
                             .weak()
                             .italics(),
                     );
+                }
+                LibrarySource::None => {}
+            }
+
+            if !matches!(self.source, LibrarySource::None) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let prev_mode = self.view_mode;
+                    if ui
+                        .selectable_label(self.view_mode == LibraryViewMode::Map, "Map")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Browse geotagged photos on an interactive map")
+                        .clicked()
+                    {
+                        self.view_mode = LibraryViewMode::Map;
+                    }
+                    if ui
+                        .selectable_label(self.view_mode == LibraryViewMode::Grid, "Grid")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Browse photos as a thumbnail grid")
+                        .clicked()
+                    {
+                        self.view_mode = LibraryViewMode::Grid;
+                    }
+                    if prev_mode != self.view_mode {
+                        match self.view_mode {
+                            LibraryViewMode::Map => {
+                                self.map_cluster_paths = None;
+                                self.map_needs_fit = true;
+                            }
+                            LibraryViewMode::Grid => {
+                                self.teardown_map();
+                            }
+                        }
+                    }
                 });
             }
-            LibrarySource::None => {}
-        }
+        });
 
         if self.index_scanning && self.is_server_filtered_source() {
             ui.horizontal(|ui| {
@@ -1697,6 +1990,10 @@ impl LibraryState {
                 );
             });
         }
+
+        let old_include_subfolders = self.include_subfolders;
+        let old_separate_by_folder = self.separate_by_folder;
+        let old_show_only_images = self.show_only_images;
 
         if matches!(self.status, ListingState::Ready) {
             self.ensure_visible_fresh();
@@ -1747,9 +2044,6 @@ impl LibraryState {
             }
         }
 
-        let old_include_subfolders = self.include_subfolders;
-        let old_separate_by_folder = self.separate_by_folder;
-        let old_show_only_images = self.show_only_images;
         let old_filename = self.filename_query.clone();
         let old_date_range = self.date_range_filter.clone();
         let old_filters = (
@@ -1762,6 +2056,9 @@ impl LibraryState {
             self.camera_filter.clone(),
             self.lens_filter.clone(),
             self.minimum_rating,
+            self.maximum_rating,
+            self.tag_filter.clone(),
+            self.map_bounds_filter,
         );
         if let Some(toolbar_action) = self.toolbar(ui) {
             action = Some(toolbar_action);
@@ -1779,6 +2076,9 @@ impl LibraryState {
                 self.camera_filter.clone(),
                 self.lens_filter.clone(),
                 self.minimum_rating,
+                self.maximum_rating,
+                self.tag_filter.clone(),
+                self.map_bounds_filter,
             );
         if old_separate_by_folder != self.separate_by_folder
             || text_filter_changed
@@ -1804,6 +2104,7 @@ impl LibraryState {
                 old_show_only_images != self.show_only_images
             }
             LibrarySource::AllPhotos
+            | LibrarySource::Timeline(_)
             | LibrarySource::SmartCollection { .. }
             | LibrarySource::None => false,
         };
@@ -1828,6 +2129,7 @@ impl LibraryState {
                     ui.spinner();
                     let message = match &self.source {
                         LibrarySource::AllPhotos => "Loading indexed photos…",
+                        LibrarySource::Timeline(_) => "Loading timeline…",
                         LibrarySource::RecentImports(_) => "Loading recently imported files…",
                         LibrarySource::Collection { .. } => "Loading Collection…",
                         LibrarySource::SmartCollection { .. } => "Evaluating Smart Collection…",
@@ -1852,6 +2154,13 @@ impl LibraryState {
             });
             return action;
         }
+        if self.view_mode == LibraryViewMode::Map {
+            if let Some(map_action) = self.show_map_view(ui) {
+                action = Some(map_action);
+            }
+            return action;
+        }
+
         if self.visible_files.is_empty() {
             let hint = match &self.source {
                 LibrarySource::AllPhotos if !self.has_active_filters() => {
@@ -1929,6 +2238,7 @@ impl LibraryState {
                             }
                         }
                         LibrarySource::AllPhotos
+                        | LibrarySource::Timeline(_)
                         | LibrarySource::RecentImports(_)
                         | LibrarySource::Collection { .. }
                         | LibrarySource::SmartCollection { .. } => {
@@ -2183,17 +2493,13 @@ impl LibraryState {
         export_running: bool,
     ) -> Option<LibraryAction> {
         let counts = self.readiness_counts();
-        if counts.total_images == 0 {
-            return None;
-        }
         let visible_images = self
             .visible_files
             .iter()
             .filter(|path| loader::is_importable_image(path))
             .count();
         let filtered = self.has_active_filters();
-        let next_action = self
-            .metadata_complete
+        let next_action = (counts.total_images > 0 && self.metadata_complete)
             .then(|| suggested_next_action(&counts))
             .flatten();
 
@@ -2211,144 +2517,155 @@ impl LibraryState {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    if filtered {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Showing {visible_images} of {}",
-                                counts.total_images
-                            ))
-                            .strong()
-                            .color(visuals.selection.stroke.color),
-                        );
-                        if readiness_segment_button(
-                            ui,
-                            "× Clear",
-                            false,
-                            None,
-                            "Clear all active filters",
-                        ) {
-                            self.clear_filters();
-                        }
+                    if counts.total_images == 0 {
+                        ui.label(egui::RichText::new("0 photos").strong().weak());
                     } else {
-                        let noun = if counts.total_images == 1 {
-                            "photo"
-                        } else {
-                            "photos"
-                        };
-                        ui.label(
-                            egui::RichText::new(format!("{} {noun}", counts.total_images)).strong(),
-                        );
-                    }
-
-                    ui.label(egui::RichText::new("·").weak());
-
-                    if counts.unflagged > 0
-                        || self.cull_filter == CullFlagFilter::Unflagged
-                        || (counts.green + counts.yellow + counts.red == 0)
-                    {
-                        let active = self.cull_filter == CullFlagFilter::Unflagged;
-                        if readiness_segment_button(
-                            ui,
-                            &format!("{} unflagged", counts.unflagged),
-                            active,
-                            None,
-                            "Filter Working Set to unflagged photos",
-                        ) {
-                            self.toggle_readiness_cull_filter(CullFlagFilter::Unflagged);
-                        }
-                    }
-
-                    for (count, filter, flag, tip) in [
-                        (
-                            counts.green,
-                            CullFlagFilter::Green,
-                            CullFlag::Green,
-                            "Filter Working Set to Green-flagged photos",
-                        ),
-                        (
-                            counts.yellow,
-                            CullFlagFilter::Yellow,
-                            CullFlag::Yellow,
-                            "Filter Working Set to Yellow-flagged photos",
-                        ),
-                        (
-                            counts.red,
-                            CullFlagFilter::Red,
-                            CullFlag::Red,
-                            "Filter Working Set to Red-flagged photos",
-                        ),
-                    ] {
-                        if count > 0 {
-                            let active = self.cull_filter == filter;
+                        if filtered {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Showing {visible_images} of {}",
+                                    counts.total_images
+                                ))
+                                .strong()
+                                .color(visuals.selection.stroke.color),
+                            );
                             if readiness_segment_button(
                                 ui,
-                                &count.to_string(),
-                                active,
-                                Some(flag_dot_color(flag)),
-                                tip,
+                                "× Clear",
+                                false,
+                                None,
+                                "Clear all active filters",
                             ) {
-                                self.toggle_readiness_cull_filter(filter);
+                                self.clear_filters();
                             }
+                        } else {
+                            let noun = if counts.total_images == 1 {
+                                "photo"
+                            } else {
+                                "photos"
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("{} {noun}", counts.total_images))
+                                    .strong(),
+                            );
+                        }
+
+                        ui.label(egui::RichText::new("·").weak());
+
+                        if counts.unflagged > 0
+                            || self.cull_filter == CullFlagFilter::Unflagged
+                            || (counts.green + counts.yellow + counts.red == 0)
+                        {
+                            let active = self.cull_filter == CullFlagFilter::Unflagged;
+                            if readiness_segment_button(
+                                ui,
+                                &format!("{} unflagged", counts.unflagged),
+                                active,
+                                None,
+                                "Filter Working Set to unflagged photos",
+                            ) {
+                                self.toggle_readiness_cull_filter(CullFlagFilter::Unflagged);
+                            }
+                        }
+
+                        for (count, filter, flag, tip) in [
+                            (
+                                counts.green,
+                                CullFlagFilter::Green,
+                                CullFlag::Green,
+                                "Filter Working Set to Green-flagged photos",
+                            ),
+                            (
+                                counts.yellow,
+                                CullFlagFilter::Yellow,
+                                CullFlag::Yellow,
+                                "Filter Working Set to Yellow-flagged photos",
+                            ),
+                            (
+                                counts.red,
+                                CullFlagFilter::Red,
+                                CullFlag::Red,
+                                "Filter Working Set to Red-flagged photos",
+                            ),
+                        ] {
+                            if count > 0 {
+                                let active = self.cull_filter == filter;
+                                if readiness_segment_button(
+                                    ui,
+                                    &count.to_string(),
+                                    active,
+                                    Some(flag_dot_color(flag)),
+                                    tip,
+                                ) {
+                                    self.toggle_readiness_cull_filter(filter);
+                                }
+                            }
+                        }
+
+                        ui.label(egui::RichText::new("·").weak());
+
+                        let gps_active = self.gps_filter == GpsFilter::Tagged;
+                        if readiness_segment_button(
+                            ui,
+                            &format!("{} geotagged", counts.with_gps),
+                            gps_active,
+                            None,
+                            "Filter Working Set to geotagged photos",
+                        ) {
+                            self.toggle_readiness_gps_filter(GpsFilter::Tagged);
+                        }
+
+                        ui.label(egui::RichText::new("·").weak());
+
+                        let edited_active = self.edited_filter == EditedFilter::Edited;
+                        if readiness_segment_button(
+                            ui,
+                            &format!("{} edited", counts.edited),
+                            edited_active,
+                            None,
+                            "Filter Working Set to edited photos",
+                        ) {
+                            self.toggle_readiness_edited_filter(EditedFilter::Edited);
+                        }
+
+                        if !self.metadata_complete {
+                            ui.add_space(4.0);
+                            ui.add(egui::Spinner::new().size(14.0));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Scanning {}/{}…",
+                                    counts.scanned, counts.total_images
+                                ))
+                                .weak(),
+                            );
                         }
                     }
 
-                    ui.label(egui::RichText::new("·").weak());
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            icons::vertical_dots_menu(ui, |ui| {
+                                ui.checkbox(&mut self.include_subfolders, "Include subfolders");
+                                ui.checkbox(&mut self.separate_by_folder, "Separate by folder");
+                                ui.checkbox(&mut self.show_only_images, "Show only images");
+                            });
 
-                    let gps_active = self.gps_filter == GpsFilter::Tagged;
-                    if readiness_segment_button(
-                        ui,
-                        &format!("{} geotagged", counts.with_gps),
-                        gps_active,
-                        None,
-                        "Filter Working Set to geotagged photos",
-                    ) {
-                        self.toggle_readiness_gps_filter(GpsFilter::Tagged);
-                    }
-
-                    ui.label(egui::RichText::new("·").weak());
-
-                    let edited_active = self.edited_filter == EditedFilter::Edited;
-                    if readiness_segment_button(
-                        ui,
-                        &format!("{} edited", counts.edited),
-                        edited_active,
-                        None,
-                        "Filter Working Set to edited photos",
-                    ) {
-                        self.toggle_readiness_edited_filter(EditedFilter::Edited);
-                    }
-
-                    if !self.metadata_complete {
-                        ui.add_space(4.0);
-                        ui.add(egui::Spinner::new().size(14.0));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Scanning {}/{}…",
-                                counts.scanned, counts.total_images
-                            ))
-                            .weak(),
-                        );
-                    }
-
-                    if let Some(suggested) = next_action {
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
+                            if let Some(suggested) = next_action {
                                 let (label, enabled, tooltip, target) = match suggested {
                                     ReadinessNextAction::CullUnflagged { count } => (
-                                        format!("Cull {count} unflagged →"),
+                                        format!("Cull {count} unflagged"),
                                         true,
                                         "Filter to unflagged photos and open Cull",
                                         LibraryAction::EnterCullUnflagged,
                                     ),
                                     ReadinessNextAction::Develop => (
-                                        "Develop →".to_string(),
+                                        "Develop".to_string(),
                                         true,
                                         "Open Working Set in Develop",
                                         LibraryAction::EnterDevelop,
                                     ),
                                     ReadinessNextAction::ExportEdited { count } => (
-                                        format!("Export {count} edited →"),
+                                        format!("Export {count} edited"),
                                         !export_running,
                                         if export_running {
                                             "Export already in progress"
@@ -2358,27 +2675,12 @@ impl LibraryState {
                                         LibraryAction::EnterExport,
                                     ),
                                 };
-                                let prev_pad = ui.spacing().button_padding;
-                                ui.spacing_mut().button_padding = egui::vec2(12.0, 5.0);
-                                let button = egui::Button::new(
-                                    egui::RichText::new(label).strong(),
-                                )
-                                .fill(if enabled {
-                                    visuals.selection.bg_fill
-                                } else {
-                                    visuals.widgets.noninteractive.bg_fill
-                                });
-                                let resp = ui
-                                    .add_enabled(enabled, button)
-                                    .on_hover_text(tooltip)
-                                    .on_disabled_hover_text(tooltip);
-                                ui.spacing_mut().button_padding = prev_pad;
-                                if resp.clicked() {
+                                if icons::readiness_handoff_button(ui, &label, enabled, tooltip) {
                                     action = Some(target);
                                 }
-                            },
-                        );
-                    }
+                            }
+                        },
+                    );
                 });
             });
         ui.add_space(4.0);
@@ -2421,39 +2723,29 @@ impl LibraryState {
     fn toolbar(&mut self, ui: &mut egui::Ui) -> Option<LibraryAction> {
         let mut action = None;
         let prev_spacing = ui.spacing().item_spacing;
+        let prev_pad = ui.spacing().button_padding;
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
         ui.with_layout(
             egui::Layout::left_to_right(egui::Align::TOP).with_main_wrap(true),
             |ui| {
-                toolbar_field(ui, 24.0, |ui| {
-                    ui.add_space(16.0);
-                    icons::vertical_dots_menu(ui, |ui| {
-                        ui.checkbox(&mut self.include_subfolders, "Include subfolders");
-                        ui.checkbox(&mut self.separate_by_folder, "Separate by folder");
-                        ui.checkbox(&mut self.show_only_images, "Show only images");
-                    });
-                });
-
-                // Filename search input.
-                toolbar_field(ui, 168.0, |ui| {
+                // Unified filename / tag search input.
+                toolbar_field(ui, 196.0, |ui| {
                     ui.label("Search");
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let width = if self.filename_query.is_empty() {
-                            164.0
+                            188.0
                         } else {
-                            140.0
+                            162.0
                         };
                         ui.add(
                             egui::TextEdit::singleline(&mut self.filename_query)
-                                .hint_text("Filename…")
+                                .hint_text("Filename or tag…")
                                 .desired_width(width),
                         );
                         if !self.filename_query.is_empty()
-                            && ui
-                                .small_button("×")
-                                .on_hover_text("Clear search")
-                                .clicked()
+                            && icons::inline_close_button(ui, "Clear search").clicked()
                         {
                             self.filename_query.clear();
                         }
@@ -2486,177 +2778,36 @@ impl LibraryState {
                     });
                 });
 
-                // File type filter.
-                toolbar_field(ui, 92.0, |ui| {
-                    ui.label("Type");
-                    egui::ComboBox::from_id_salt("library-file-type")
-                        .width(88.0)
-                        .selected_text(self.file_type_filter.label())
-                        .show_ui(ui, |ui| {
-                            for option in FileTypeFilter::ALL {
-                                ui.selectable_value(
-                                    &mut self.file_type_filter,
-                                    option,
-                                    option.label(),
-                                );
-                            }
-                        })
-                        .response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                });
-
-                toolbar_field(ui, 124.0, |ui| {
-                    ui.label("Cull Flag");
-                    egui::ComboBox::from_id_salt("library-cull-flag")
-                        .width(120.0)
-                        .selected_text(self.cull_filter.label())
-                        .show_ui(ui, |ui| {
-                            for option in CullFlagFilter::ALL {
-                                ui.selectable_value(
-                                    &mut self.cull_filter,
-                                    option,
-                                    option.label(),
-                                );
-                            }
-                        })
-                        .response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                });
-
-                toolbar_field(ui, 94.0, |ui| {
-                    ui.label("Edited");
-                    egui::ComboBox::from_id_salt("library-edited")
-                        .width(90.0)
-                        .selected_text(self.edited_filter.label())
-                        .show_ui(ui, |ui| {
-                            for option in EditedFilter::ALL {
-                                ui.selectable_value(
-                                    &mut self.edited_filter,
-                                    option,
-                                    option.label(),
-                                );
-                            }
-                        })
-                        .response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                });
-
-                toolbar_field(ui, 94.0, |ui| {
-                    ui.label("GPS");
-                    egui::ComboBox::from_id_salt("library-gps")
-                        .width(90.0)
-                        .selected_text(self.gps_filter.label())
-                        .show_ui(ui, |ui| {
-                            for option in GpsFilter::ALL {
-                                ui.selectable_value(
-                                    &mut self.gps_filter,
-                                    option,
-                                    option.label(),
-                                );
-                            }
-                        })
-                        .response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                });
-
-                choice_filter(ui, "Camera", 136.0, &self.camera_choices, &mut self.camera_filter);
-                choice_filter(ui, "Lens", 156.0, &self.lens_choices, &mut self.lens_filter);
-
-                toolbar_field(ui, 100.0, |ui| {
-                    ui.label("Min rating");
-                    egui::ComboBox::from_id_salt("library-min-rating")
-                        .width(96.0)
-                        .selected_text(self.minimum_rating.map_or_else(
-                            || "Any".to_string(),
-                            |rating| format!("{rating}+ stars"),
-                        ))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.minimum_rating, None, "Any");
-                            for rating in 1..=5 {
-                                ui.selectable_value(
-                                    &mut self.minimum_rating,
-                                    Some(rating),
-                                    format!("{rating}+ stars"),
-                                );
-                            }
-                        })
-                        .response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                });
-
-                // Date range filter.
-                toolbar_field(ui, 114.0, |ui| {
-                    ui.label("Date");
-                    egui::ComboBox::from_id_salt("library-date-range")
-                        .width(110.0)
-                        .selected_text(self.date_range_filter.label())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.date_range_filter,
-                                DateRangeFilter::Any,
-                                "Any",
-                            );
-                            ui.selectable_value(
-                                &mut self.date_range_filter,
-                                DateRangeFilter::LastDays { days: 7 },
-                                "Last 7 days",
-                            );
-                            ui.selectable_value(
-                                &mut self.date_range_filter,
-                                DateRangeFilter::LastDays { days: 30 },
-                                "Last 30 days",
-                            );
-                            ui.selectable_value(
-                                &mut self.date_range_filter,
-                                DateRangeFilter::CurrentYear,
-                                "This year",
-                            );
-                            let is_custom =
-                                matches!(self.date_range_filter, DateRangeFilter::Custom { .. });
-                            if ui.selectable_label(is_custom, "Custom…").clicked() && !is_custom {
-                                self.date_range_filter = DateRangeFilter::Custom {
-                                    from: (!self.custom_date_from.trim().is_empty())
-                                        .then(|| self.custom_date_from.clone()),
-                                    to: (!self.custom_date_to.trim().is_empty())
-                                        .then(|| self.custom_date_to.clone()),
-                                };
-                            }
-                        })
-                        .response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                });
-
-                if matches!(self.date_range_filter, DateRangeFilter::Custom { .. }) {
-                    toolbar_field(ui, 198.0, |ui| {
-                        ui.label("From / To (YYYY-MM-DD)");
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let r1 = ui.add(
-                                egui::TextEdit::singleline(&mut self.custom_date_from)
-                                    .hint_text("2026-01-01")
-                                    .desired_width(92.0),
-                            );
-                            let r2 = ui.add(
-                                egui::TextEdit::singleline(&mut self.custom_date_to)
-                                    .hint_text("2026-12-31")
-                                    .desired_width(92.0),
-                            );
-                            if r1.changed() || r2.changed() {
-                                self.date_range_filter = DateRangeFilter::Custom {
-                                    from: (!self.custom_date_from.trim().is_empty())
-                                        .then(|| self.custom_date_from.trim().to_string()),
-                                    to: (!self.custom_date_to.trim().is_empty())
-                                        .then(|| self.custom_date_to.trim().to_string()),
-                                };
-                            }
+                // Structured multi-facet Filters popover menu.
+                let active_menu_count = self.active_menu_filter_count();
+                let filters_btn_width = if active_menu_count > 0 { 112.0 } else { 94.0 };
+                toolbar_field(ui, filters_btn_width + 4.0, |ui| {
+                    ui.label("Filters");
+                    let btn_resp = filters_menu_trigger(ui, active_menu_count, filters_btn_width);
+                    egui::Popup::from_toggle_button_response(&btn_resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            self.show_filters_popover(ui);
                         });
+                });
+
+                if self.map_bounds_filter.is_some() {
+                    toolbar_field(ui, 98.0, |ui| {
+                        ui.label(" ");
+                        if ui
+                            .button("Map area ×")
+                            .on_hover_text("Clear geographic map-area filter")
+                            .clicked()
+                        {
+                            self.map_bounds_filter = None;
+                        }
                     });
                 }
 
                 if let LibrarySource::SmartCollection { id, query, .. } = &self.source {
                     if self.current_filter() != query.filter {
                         let smart_id = *id;
-                        toolbar_field(ui, 108.0, |ui| {
+                        toolbar_field(ui, 110.0, |ui| {
                             ui.label(" ");
                             if ui
                                 .button("Update Smart")
@@ -2673,7 +2824,7 @@ impl LibraryState {
                 }
 
                 if self.has_active_filters() {
-                    toolbar_field(ui, 102.0, |ui| {
+                    toolbar_field(ui, 104.0, |ui| {
                         ui.label(" ");
                         if ui
                             .button("Save Smart…")
@@ -2700,8 +2851,291 @@ impl LibraryState {
                 }
             },
         );
+        ui.spacing_mut().button_padding = prev_pad;
         ui.spacing_mut().item_spacing = prev_spacing;
         action
+    }
+
+    fn show_filters_popover(&mut self, ui: &mut egui::Ui) {
+        const COL_WIDTH: f32 = 212.0;
+
+        let prev_pad = ui.spacing().button_padding;
+        let prev_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_min_width(452.0);
+
+                // Header row with title + Clear all action.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Filters").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let any_active = self.has_active_filters();
+                        if ui
+                            .add_enabled(any_active, egui::Button::new("Clear all"))
+                            .on_hover_text("Reset all active Library filters")
+                            .clicked()
+                        {
+                            self.clear_filters();
+                        }
+                    });
+                });
+                ui.separator();
+
+                let prev_min = self.minimum_rating;
+                let prev_max = self.maximum_rating;
+
+                egui::Grid::new("library-filters-grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(16.0, 10.0))
+                    .show(ui, |ui| {
+                        // Row 1: Type | Cull Flag
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Type").small().weak());
+                            egui::ComboBox::from_id_salt("library-file-type")
+                                .width(COL_WIDTH)
+                                .selected_text(self.file_type_filter.label())
+                                .show_ui(ui, |ui| {
+                                    for option in FileTypeFilter::ALL {
+                                        ui.selectable_value(
+                                            &mut self.file_type_filter,
+                                            option,
+                                            option.label(),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Cull Flag").small().weak());
+                            egui::ComboBox::from_id_salt("library-cull-flag")
+                                .width(COL_WIDTH)
+                                .selected_text(self.cull_filter.label())
+                                .show_ui(ui, |ui| {
+                                    for option in CullFlagFilter::ALL {
+                                        ui.selectable_value(
+                                            &mut self.cull_filter,
+                                            option,
+                                            option.label(),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        });
+                        ui.end_row();
+
+                        // Row 2: Edited | GPS
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Edited").small().weak());
+                            egui::ComboBox::from_id_salt("library-edited")
+                                .width(COL_WIDTH)
+                                .selected_text(self.edited_filter.label())
+                                .show_ui(ui, |ui| {
+                                    for option in EditedFilter::ALL {
+                                        ui.selectable_value(
+                                            &mut self.edited_filter,
+                                            option,
+                                            option.label(),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("GPS").small().weak());
+                            egui::ComboBox::from_id_salt("library-gps")
+                                .width(COL_WIDTH)
+                                .selected_text(self.gps_filter.label())
+                                .show_ui(ui, |ui| {
+                                    for option in GpsFilter::ALL {
+                                        ui.selectable_value(
+                                            &mut self.gps_filter,
+                                            option,
+                                            option.label(),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        });
+                        ui.end_row();
+
+                        // Row 3: Min rating | Max rating
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Min rating").small().weak());
+                            egui::ComboBox::from_id_salt("library-min-rating")
+                                .width(COL_WIDTH)
+                                .selected_text(self.minimum_rating.map_or_else(
+                                    || "Any".to_string(),
+                                    |rating| format!("{rating}+★"),
+                                ))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.minimum_rating, None, "Any");
+                                    for rating in 1..=5 {
+                                        ui.selectable_value(
+                                            &mut self.minimum_rating,
+                                            Some(rating),
+                                            format!("{rating}+★"),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Max rating").small().weak());
+                            let max_text = match self.maximum_rating {
+                                None => "Any".to_string(),
+                                Some(0) => "0★ (Unrated)".to_string(),
+                                Some(rating) => format!("Up to {rating}★"),
+                            };
+                            egui::ComboBox::from_id_salt("library-max-rating")
+                                .width(COL_WIDTH)
+                                .selected_text(max_text)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.maximum_rating, None, "Any");
+                                    ui.selectable_value(
+                                        &mut self.maximum_rating,
+                                        Some(0),
+                                        "0★ (Unrated)",
+                                    );
+                                    for rating in 1..=5 {
+                                        ui.selectable_value(
+                                            &mut self.maximum_rating,
+                                            Some(rating),
+                                            format!("Up to {rating}★"),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        });
+                        ui.end_row();
+
+                        // Row 4: Camera | Lens
+                        popover_choice_filter(
+                            ui,
+                            "Camera",
+                            COL_WIDTH,
+                            &self.camera_choices,
+                            &mut self.camera_filter,
+                        );
+                        popover_choice_filter(
+                            ui,
+                            "Lens",
+                            COL_WIDTH,
+                            &self.lens_choices,
+                            &mut self.lens_filter,
+                        );
+                        ui.end_row();
+
+                        // Row 5: Date | Custom From/To
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Date").small().weak());
+                            egui::ComboBox::from_id_salt("library-date-range")
+                                .width(COL_WIDTH)
+                                .selected_text(self.date_range_filter.label())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.date_range_filter,
+                                        DateRangeFilter::Any,
+                                        "Any",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.date_range_filter,
+                                        DateRangeFilter::LastDays { days: 7 },
+                                        "Last 7 days",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.date_range_filter,
+                                        DateRangeFilter::LastDays { days: 30 },
+                                        "Last 30 days",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.date_range_filter,
+                                        DateRangeFilter::CurrentYear,
+                                        "This year",
+                                    );
+                                    let is_custom = matches!(
+                                        self.date_range_filter,
+                                        DateRangeFilter::Custom { .. }
+                                    );
+                                    if ui.selectable_label(is_custom, "Custom…").clicked()
+                                        && !is_custom
+                                    {
+                                        self.date_range_filter = DateRangeFilter::Custom {
+                                            from: (!self.custom_date_from.trim().is_empty())
+                                                .then(|| self.custom_date_from.clone()),
+                                            to: (!self.custom_date_to.trim().is_empty())
+                                                .then(|| self.custom_date_to.clone()),
+                                        };
+                                    }
+                                })
+                                .response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        });
+                        ui.vertical(|ui| {
+                            if matches!(self.date_range_filter, DateRangeFilter::Custom { .. }) {
+                                ui.label(
+                                    egui::RichText::new("From / To (YYYY-MM-DD)")
+                                        .small()
+                                        .weak(),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let r1 = ui.add(
+                                        egui::TextEdit::singleline(&mut self.custom_date_from)
+                                            .hint_text("2026-01-01")
+                                            .desired_width(100.0),
+                                    );
+                                    let r2 = ui.add(
+                                        egui::TextEdit::singleline(&mut self.custom_date_to)
+                                            .hint_text("2026-12-31")
+                                            .desired_width(100.0),
+                                    );
+                                    if r1.changed() || r2.changed() {
+                                        self.date_range_filter = DateRangeFilter::Custom {
+                                            from: (!self.custom_date_from.trim().is_empty())
+                                                .then(|| self.custom_date_from.trim().to_string()),
+                                            to: (!self.custom_date_to.trim().is_empty())
+                                                .then(|| self.custom_date_to.trim().to_string()),
+                                        };
+                                    }
+                                });
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                // Keep Min/Max rating bounds consistent whenever one crosses the other.
+                if prev_min != self.minimum_rating {
+                    if let (Some(min), Some(max)) = (self.minimum_rating, self.maximum_rating) {
+                        if max < min {
+                            self.maximum_rating = Some(min);
+                        }
+                    }
+                } else if prev_max != self.maximum_rating {
+                    if let (Some(min), Some(max)) = (self.minimum_rating, self.maximum_rating) {
+                        if min > max {
+                            self.minimum_rating = (max > 0).then_some(max);
+                        }
+                    }
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Tags").small().weak());
+                self.show_tag_filter_popover(ui);
+            });
+
+        ui.spacing_mut().button_padding = prev_pad;
+        ui.spacing_mut().item_spacing = prev_spacing;
     }
 
     fn show_save_smart_dialog(
@@ -2710,7 +3144,12 @@ impl LibraryState {
         collections: &[CollectionRecord],
         smart_collections: &[SmartCollectionRecord],
     ) -> Option<LibraryAction> {
-        let current_filter = self.current_filter();
+        let mut current_filter = self.current_filter();
+        if let LibrarySource::Timeline(scope) = self.source {
+            if current_filter.date_range.is_any() {
+                current_filter.date_range = scope.to_date_range_filter();
+            }
+        }
         let dialog = self.save_smart_dialog.as_mut()?;
         let mut emitted = None;
         let mut close = false;
@@ -2800,6 +3239,7 @@ impl LibraryState {
         self.sidecar_edits.remove(path);
         self.sidecar_gps_overrides.remove(path);
         self.sidecar_groups.remove(path);
+        self.sidecar_tags.remove(path);
         self.has_gps.remove(path);
         self.sidecar_errors.remove(path);
         self.files_dirty = true;
@@ -2821,9 +3261,18 @@ impl LibraryState {
             .files
             .iter()
             .filter(|path| {
-                name_query
-                    .as_deref()
-                    .is_none_or(|q| file_name_lower(path).contains(q))
+                let tags = self.sidecar_tags(path);
+                let matches_search = name_query.as_deref().is_none_or(|q| {
+                    file_name_lower(path).contains(q)
+                        || tags.iter().any(|t| t.to_lowercase().contains(q))
+                });
+                let matches_bounds = self.map_bounds_filter.is_none_or(|bounds| {
+                    self.effective_gps(path)
+                        .is_some_and(|(c, _)| bounds_contains(bounds, c))
+                });
+                matches_search
+                    && matches_bounds
+                    && self.tag_filter.matches(tags)
                     && self.date_range_filter.matches_timestamp(
                         self.metadata.get(*path).and_then(|m| m.sort_timestamp),
                         now_secs,
@@ -2842,6 +3291,7 @@ impl LibraryState {
                         self.camera_filter.as_deref(),
                         self.lens_filter.as_deref(),
                         self.minimum_rating,
+                        self.maximum_rating,
                         self.effective_rating(path),
                     )
             })
@@ -3166,14 +3616,16 @@ impl LibraryState {
                         );
                     }
 
-                    // Bottom-left: icon-only Edited SVG badge + clickable Virtual Edit count pill.
+                    // Bottom-left: icon-only Edited SVG badge + clickable Virtual Edit count pill + Tag SVG badge.
                     // Bottom-right: compact star pill.
                     let edited = self.is_edited(&path);
                     let display_rating = self
                         .effective_rating(&path)
                         .filter(|r| (1..=5).contains(r));
+                    let mut bottom_left_x = rect.left() + 4.0;
                     if edited {
                         icons::paint_edited_badge(ui, rect);
+                        bottom_left_x += 18.0 + 3.0;
                     }
                     if let Some(edits) = self.virtual_edits(&path).map(|e| e.to_vec()) {
                         let count = edits.len();
@@ -3190,17 +3642,13 @@ impl LibraryState {
                             egui::Color32::WHITE,
                         );
                         let inset = 4.0;
-                        let left_x = if edited {
-                            rect.left() + inset + 18.0 + 3.0
-                        } else {
-                            rect.left() + inset
-                        };
                         let tri_space = 9.0;
                         let pill_size = egui::vec2(galley.size().x + tri_space + 10.0, 18.0);
                         let pill_rect = egui::Rect::from_min_size(
-                            egui::pos2(left_x, rect.bottom() - pill_size.y - inset),
+                            egui::pos2(bottom_left_x, rect.bottom() - pill_size.y - inset),
                             pill_size,
                         );
+                        bottom_left_x += pill_size.x + 3.0;
                         let edit_pill_resp = ui
                             .interact(
                                 pill_rect,
@@ -3286,6 +3734,17 @@ impl LibraryState {
                                     ui.close();
                                 }
                             });
+                    }
+                    let tile_tags = self.sidecar_tags(&path);
+                    if !tile_tags.is_empty() {
+                        let tag_rect = icons::paint_tag_badge(ui, rect, bottom_left_x);
+                        let tooltip = format!("Tags: {}", tile_tags.join(", "));
+                        ui.interact(
+                            tag_rect,
+                            ui.make_persistent_id(("tag-badge", &path)),
+                            egui::Sense::hover(),
+                        )
+                        .on_hover_text(tooltip);
                     }
                     if let Some(stars) = display_rating {
                         let star_text = "★".repeat(usize::from(stars));
@@ -3457,6 +3916,11 @@ impl LibraryState {
                 }
             }
         });
+
+        if ui.button("Tags…").clicked() {
+            *ops.action = Some(LibraryAction::FocusTagEditor);
+            ui.close();
+        }
 
         ui.separator();
 
@@ -3725,6 +4189,7 @@ impl LibraryState {
             LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. } => {
                 Some(IndexScope::AllPhotos)
             }
+            LibrarySource::Timeline(scope) => Some(IndexScope::Timeline(*scope)),
             LibrarySource::Folder(folder) => Some(IndexScope::Folder {
                 path: folder.clone(),
                 include_subfolders: self.include_subfolders,
@@ -3773,6 +4238,7 @@ impl LibraryState {
         self.sidecar_edits.clear();
         self.sidecar_gps_overrides.clear();
         self.sidecar_groups.clear();
+        self.sidecar_tags.clear();
         self.has_gps.clear();
         self.sidecar_errors.clear();
         self.active_edit_keys.clear();
@@ -3782,6 +4248,7 @@ impl LibraryState {
         self.files_dirty = false;
         self.camera_choices.clear();
         self.lens_choices.clear();
+        self.tag_choices.clear();
         self.debounced_requery_at = None;
 
         if matches!(self.source, LibrarySource::None) {
@@ -3834,6 +4301,7 @@ impl LibraryState {
             images_only: self.show_only_images,
             raw_only: false,
             include_metadata: true,
+            compute_fingerprints: false,
         };
         match &self.source {
             LibrarySource::Folder(folder) => {
@@ -3854,7 +4322,9 @@ impl LibraryState {
                     self.status = ListingState::Failed("Library worker unavailable".to_string());
                 }
             }
-            LibrarySource::AllPhotos | LibrarySource::SmartCollection { .. } => {
+            LibrarySource::AllPhotos
+            | LibrarySource::Timeline(_)
+            | LibrarySource::SmartCollection { .. } => {
                 self.status = ListingState::Failed("Library index unavailable".to_string());
                 self.metadata_complete = true;
             }
@@ -3868,6 +4338,312 @@ impl LibraryState {
             Some(None) | None => self.metadata.get(path).and_then(|metadata| metadata.rating),
         }
     }
+
+    fn show_tag_filter_popover(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let is_any = matches!(self.tag_filter, TagFilter::Any);
+            let is_untagged = matches!(self.tag_filter, TagFilter::Untagged);
+            if ui.selectable_label(is_any, "Any").clicked() {
+                self.tag_filter = TagFilter::Any;
+            }
+            if ui.selectable_label(is_untagged, "Untagged").clicked() {
+                self.tag_filter = TagFilter::Untagged;
+            }
+            if let TagFilter::Tags { ref mut mode, .. } = self.tag_filter {
+                ui.separator();
+                ui.selectable_value(mode, TagMatchMode::All, "Match All");
+                ui.selectable_value(mode, TagMatchMode::Any, "Match Any");
+            }
+        });
+        ui.separator();
+
+        if self.tag_choices.is_empty() {
+            ui.label(egui::RichText::new("No tags in this view.").weak().small());
+            return;
+        }
+
+        if self.tag_choices.len() > 8 {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.tag_filter_search)
+                    .hint_text("Filter tags…")
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(4.0);
+        } else if !self.tag_filter_search.is_empty() {
+            self.tag_filter_search.clear();
+        }
+
+        let needle = self.tag_filter_search.trim().to_lowercase();
+        let choices = self.tag_choices.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("library-tag-filter-scroll")
+            .max_height(160.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for choice in &choices {
+                    if !needle.is_empty() && !choice.tag_lower.contains(&needle) {
+                        continue;
+                    }
+                    let mut checked = match &self.tag_filter {
+                        TagFilter::Tags { tags, .. } => {
+                            tags.iter().any(|t| t.to_lowercase() == choice.tag_lower)
+                        }
+                        TagFilter::Any | TagFilter::Untagged => false,
+                    };
+                    let label = format!("{} ({})", choice.tag, choice.count);
+                    if ui.checkbox(&mut checked, label).changed() {
+                        let (mode, mut tags) = match std::mem::take(&mut self.tag_filter) {
+                            TagFilter::Tags { mode, tags } => (mode, tags),
+                            TagFilter::Any | TagFilter::Untagged => (TagMatchMode::All, Vec::new()),
+                        };
+                        if checked {
+                            if !tags.iter().any(|t| t.to_lowercase() == choice.tag_lower) {
+                                tags.push(choice.tag.clone());
+                            }
+                        } else {
+                            tags.retain(|t| t.to_lowercase() != choice.tag_lower);
+                        }
+                        self.tag_filter = if tags.is_empty() {
+                            TagFilter::Any
+                        } else {
+                            TagFilter::Tags { mode, tags }
+                        };
+                    }
+                }
+            });
+    }
+
+    fn show_map_view(&mut self, ui: &mut egui::Ui) -> Option<LibraryAction> {
+        let mut action = None;
+        let ctx = ui.ctx().clone();
+        if self.map_state.is_none() {
+            self.map_state = Some(GpsMapState::new_with_config(
+                ctx.clone(),
+                self.map_provider,
+                self.map_policy,
+            ));
+            self.map_needs_fit = true;
+        }
+
+        // Collect all geotagged photos in the current filtered Working Set.
+        let mut markers = Vec::new();
+        let mut all_coords = Vec::new();
+        let primary = self.selection.primary().map(Path::to_path_buf);
+        for path in &self.visible_files {
+            if let Some((coords, _)) = self.effective_gps(path) {
+                all_coords.push(coords);
+                markers.push(MapMarker {
+                    path: path.clone(),
+                    coords,
+                    is_selected: self.selection.contains(path),
+                    is_primary: primary.as_deref() == Some(path.as_path()),
+                    is_preview: false,
+                });
+            }
+        }
+
+        if self.map_needs_fit {
+            if let Some(bounds) = GeoBounds::from_iter(all_coords.iter().map(|c| (c.latitude, c.longitude))) {
+                if let Some(map) = self.map_state.as_mut() {
+                    map.fit_bounds(bounds);
+                }
+            }
+            self.map_needs_fit = false;
+        }
+
+        // Determine visible-in-viewport photos for the "Show visible in Grid" button
+        // and default bottom thumbnail strip.
+        let visible_bounds = self
+            .map_state
+            .as_ref()
+            .and_then(GpsMapState::visible_bounds);
+        let in_viewport: Vec<PathBuf> = match visible_bounds {
+            Some(bounds) => markers
+                .iter()
+                .filter(|m| bounds_contains(bounds, m.coords))
+                .map(|m| m.path.clone())
+                .collect(),
+            None => markers.iter().map(|m| m.path.clone()).collect(),
+        };
+
+        // Top map utility bar.
+        ui.horizontal(|ui| {
+            let total_visible = self.visible_files.len();
+            let geo_count = markers.len();
+            ui.label(
+                egui::RichText::new(format!("{geo_count} of {total_visible} geotagged"))
+                    .small()
+                    .weak(),
+            );
+            if let Some(map) = self.map_state.as_mut() {
+                ui.separator();
+                let current_provider = map.provider();
+                for provider in TileProvider::ALL {
+                    if ui
+                        .selectable_label(current_provider == provider, provider.label())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        map.set_provider(provider);
+                        self.map_provider = provider;
+                    }
+                }
+                if !all_coords.is_empty()
+                    && ui
+                        .small_button("Fit all")
+                        .on_hover_text("Zoom map to fit all geotagged photos in this view")
+                        .clicked()
+                {
+                    if let Some(bounds) = GeoBounds::from_iter(all_coords.iter().map(|c| (c.latitude, c.longitude))) {
+                        map.fit_bounds(bounds);
+                    }
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_filter_area = visible_bounds.is_some() && !in_viewport.is_empty();
+                if ui
+                    .add_enabled(
+                        can_filter_area,
+                        egui::Button::new(format!("Show visible in Grid ({})", in_viewport.len()))
+                            .small(),
+                    )
+                    .on_hover_text("Switch to Grid filtered to photos inside the current map area")
+                    .clicked()
+                {
+                    self.map_bounds_filter = visible_bounds;
+                    self.view_mode = LibraryViewMode::Grid;
+                    self.teardown_map();
+                    self.files_dirty = true;
+                }
+            });
+        });
+
+        if self.view_mode != LibraryViewMode::Map {
+            return action;
+        }
+        ui.add_space(4.0);
+
+        // Allocate map area leaving space for the compact bottom thumbnail strip.
+        let strip_total_h = FILMSTRIP_HEIGHT + 28.0;
+        let map_h = (ui.available_height() - strip_total_h).max(160.0);
+        let map_outcome = ui
+            .allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), map_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    if let Some(map) = self.map_state.as_mut() {
+                        map.show_with_options(ui, &markers, None, true)
+                    } else {
+                        Default::default()
+                    }
+                },
+            )
+            .inner;
+
+        if let Some(clicked_paths) = map_outcome.clicked_paths {
+            let first = clicked_paths.first().cloned();
+            self.selection.select_exact(&clicked_paths, first.clone());
+            self.map_cluster_paths = Some(clicked_paths);
+            action = Some(LibraryAction::SelectionChanged(first));
+        }
+        if let Some(double_paths) = map_outcome.double_clicked_paths {
+            if double_paths.len() == 1 {
+                action = Some(LibraryAction::OpenFile(double_paths[0].clone()));
+            } else {
+                let cluster_coords: Vec<GpsCoordinates> = double_paths
+                    .iter()
+                    .filter_map(|p| self.effective_gps(p).map(|(c, _)| c))
+                    .collect();
+                if let Some(bounds) = GeoBounds::from_iter(cluster_coords.into_iter().map(|c| (c.latitude, c.longitude))) {
+                    if let Some(map) = self.map_state.as_mut() {
+                        map.fit_bounds(bounds);
+                    }
+                }
+            }
+        }
+
+        ui.add_space(4.0);
+        ui.separator();
+
+        // Compact bottom thumbnail strip: clicked cluster (if any) or visible-in-viewport photos.
+        let showing_cluster = self.map_cluster_paths.is_some();
+        let strip_paths: Vec<PathBuf> = match self.map_cluster_paths.as_ref() {
+            Some(cluster) => cluster
+                .iter()
+                .filter(|p| self.visible_files.contains(p))
+                .cloned()
+                .collect(),
+            None => in_viewport,
+        };
+
+        // Ensure thumbnails for the strip are requested if missing.
+        let missing_thumbs: Vec<PathBuf> = strip_paths
+            .iter()
+            .filter(|p| !self.thumbs.contains_key(*p))
+            .cloned()
+            .collect();
+        if !missing_thumbs.is_empty() {
+            if let Some(handle) = self.index_handle.as_ref() {
+                handle.request_thumbnails(self.generation, missing_thumbs);
+            }
+        }
+
+        ui.horizontal(|ui| {
+            let label = if showing_cluster {
+                format!("Cluster ({})", strip_paths.len())
+            } else {
+                format!("In map area ({})", strip_paths.len())
+            };
+            ui.label(egui::RichText::new(label).small().strong());
+            if showing_cluster
+                && ui
+                    .small_button("Show all in area")
+                    .on_hover_text("Show all photos visible in the current map viewport")
+                    .clicked()
+            {
+                self.map_cluster_paths = None;
+            }
+        });
+
+        let selected_set: HashSet<PathBuf> = self
+            .visible_files
+            .iter()
+            .filter(|p| self.selection.contains(p))
+            .cloned()
+            .collect();
+        let primary_path = self.selection.primary().map(Path::to_path_buf);
+        let thumbs = &self.thumbs;
+        let metadata = &self.metadata;
+        let rating_overrides = &self.sidecar_rating_overrides;
+        let (strip_click, strip_double) = self.map_filmstrip.show_map_browser(
+            ui,
+            &strip_paths,
+            thumbs,
+            &selected_set,
+            primary_path.as_deref(),
+            |p| match rating_overrides.get(p) {
+                Some(Some(r)) => Some(*r),
+                Some(None) | None => metadata.get(p).and_then(|m| m.rating),
+            },
+        );
+        if let Some(path) = strip_double {
+            self.selection.select_single(path.clone());
+            action = Some(LibraryAction::OpenFile(path));
+        } else if let Some(path) = strip_click {
+            self.selection.select_single(path.clone());
+            action = Some(LibraryAction::SelectionChanged(Some(path)));
+        }
+
+        action
+    }
+}
+
+fn bounds_contains(bounds: GeoBounds, coords: GpsCoordinates) -> bool {
+    coords.latitude >= bounds.min_lat
+        && coords.latitude <= bounds.max_lat
+        && coords.longitude >= bounds.min_lon
+        && coords.longitude <= bounds.max_lon
 }
 
 struct GridFrameOps<'a> {
@@ -3981,17 +4757,72 @@ fn readiness_segment_button(
     response.clicked()
 }
 
-fn choice_filter(
+fn filters_menu_trigger(
+    ui: &mut egui::Ui,
+    active_count: usize,
+    width: f32,
+) -> egui::Response {
+    let label = if active_count > 0 {
+        format!("Filters ({active_count})")
+    } else {
+        "Filters".to_string()
+    };
+    let size = egui::vec2(width, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Open filter options (type, flag, rating range, camera, lens, date, tags)");
+
+    let visuals = ui.visuals();
+    let active = active_count > 0;
+    let (fill, stroke, text_color) = if active {
+        (
+            visuals.selection.bg_fill.gamma_multiply(0.75),
+            egui::Stroke::new(1.0, visuals.selection.stroke.color),
+            visuals.strong_text_color(),
+        )
+    } else if response.hovered() {
+        (
+            visuals.widgets.hovered.bg_fill,
+            visuals.widgets.hovered.bg_stroke,
+            visuals.strong_text_color(),
+        )
+    } else {
+        (
+            visuals.widgets.inactive.bg_fill,
+            visuals.widgets.inactive.bg_stroke,
+            visuals.text_color(),
+        )
+    };
+    let radius = visuals.widgets.inactive.corner_radius;
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let galley = painter.layout_no_wrap(label, font_id, text_color);
+    let text_pos = egui::pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, text_color);
+    icons::paint_disclosure_triangle(
+        painter,
+        egui::pos2(rect.right() - 10.0, rect.center().y),
+        true,
+        text_color,
+    );
+    response
+}
+
+fn popover_choice_filter(
     ui: &mut egui::Ui,
     label: &str,
     width: f32,
     choices: &BTreeSet<String>,
     selected: &mut Option<String>,
 ) {
-    toolbar_field(ui, width, |ui| {
-        ui.label(label);
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(label).small().weak());
         egui::ComboBox::from_id_salt(("library-filter", label))
-            .width((width - 4.0).max(60.0))
+            .width(width)
             .selected_text(selected.as_deref().unwrap_or("Any"))
             .show_ui(ui, |ui| {
                 ui.selectable_value(selected, None, "Any");
@@ -4020,6 +4851,7 @@ fn matches_metadata_filters(
     camera: Option<&str>,
     lens: Option<&str>,
     minimum_rating: Option<u8>,
+    maximum_rating: Option<u8>,
     rating: Option<u8>,
 ) -> bool {
     if let Some(camera) = camera {
@@ -4040,7 +4872,9 @@ fn matches_metadata_filters(
             return false;
         }
     }
-    minimum_rating.is_none_or(|minimum| rating.is_some_and(|rating| rating >= minimum))
+    let min_ok = minimum_rating.is_none_or(|minimum| rating.is_some_and(|r| r >= minimum));
+    let max_ok = maximum_rating.is_none_or(|maximum| rating.unwrap_or(0) <= maximum);
+    min_ok && max_ok
 }
 
 fn full_uv() -> egui::Rect {
@@ -4109,6 +4943,7 @@ mod tests {
             Some("Nikon D7500"),
             Some("Nikon Lens ID 0x82"),
             None,
+            None,
             None
         ));
         assert!(!matches_metadata_filters(
@@ -4116,8 +4951,44 @@ mod tests {
             Some("Nikon D7500"),
             None,
             None,
+            None,
             None
         ));
+    }
+
+    #[test]
+    fn maximum_rating_and_rating_range_filter_and_summarize_cleanly() {
+        // Max 0 (Unrated) matches None and Some(0), rejects 1..=5.
+        assert!(matches_metadata_filters(None, None, None, None, Some(0), None));
+        assert!(matches_metadata_filters(None, None, None, None, Some(0), Some(0)));
+        assert!(!matches_metadata_filters(None, None, None, None, Some(0), Some(1)));
+
+        // Max 2 includes unrated, 1★, 2★ and rejects 3★.
+        assert!(matches_metadata_filters(None, None, None, None, Some(2), None));
+        assert!(matches_metadata_filters(None, None, None, None, Some(2), Some(2)));
+        assert!(!matches_metadata_filters(None, None, None, None, Some(2), Some(3)));
+
+        // Min 2 + Max 4 excludes unrated, 1★, and 5★.
+        assert!(!matches_metadata_filters(None, None, None, Some(2), Some(4), None));
+        assert!(!matches_metadata_filters(None, None, None, Some(2), Some(4), Some(1)));
+        assert!(matches_metadata_filters(None, None, None, Some(2), Some(4), Some(2)));
+        assert!(matches_metadata_filters(None, None, None, Some(2), Some(4), Some(4)));
+        assert!(!matches_metadata_filters(None, None, None, Some(2), Some(4), Some(5)));
+
+        let mut library = LibraryState::new(false, false, true, LibrarySort::Filename, true);
+        library.maximum_rating = Some(0);
+        assert_eq!(library.filter_summary().as_deref(), Some("Unrated"));
+        assert_eq!(library.active_menu_filter_count(), 1);
+
+        library.maximum_rating = Some(3);
+        assert_eq!(library.filter_summary().as_deref(), Some("0-3★"));
+
+        library.minimum_rating = Some(2);
+        assert_eq!(library.filter_summary().as_deref(), Some("2-3★"));
+        assert_eq!(library.active_menu_filter_count(), 2);
+
+        library.minimum_rating = Some(3);
+        assert_eq!(library.filter_summary().as_deref(), Some("3★"));
     }
 
     #[test]
@@ -4359,10 +5230,12 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_wraps_into_multiple_rows_without_horizontal_overflow() {
+    fn toolbar_stays_single_row_at_normal_width_and_wraps_without_overflow_when_narrow() {
         let ctx = egui::Context::default();
         egui_extras::install_image_loaders(&ctx);
         let mut library = LibraryState::new(true, true, true, LibrarySort::CaptureDate, false);
+        library.minimum_rating = Some(2);
+        library.maximum_rating = Some(4);
 
         let measure = |width: f32, lib: &mut LibraryState| -> egui::Rect {
             let input = egui::RawInput {
@@ -4385,21 +5258,21 @@ mod tests {
             toolbar_rect
         };
 
-        let narrow = measure(540.0, &mut library);
-        let wide = measure(1500.0, &mut library);
+        let narrow = measure(380.0, &mut library);
+        let wide = measure(900.0, &mut library);
         assert!(
             narrow.height() >= TOOLBAR_FIELD_HEIGHT * 2.0,
             "narrow toolbar should wrap onto at least 2 rows (got height {})",
             narrow.height()
         );
         assert!(
-            narrow.max.x <= 540.0 + 1.0,
+            narrow.max.x <= 380.0 + 1.0,
             "narrow toolbar must not overflow horizontally (max.x = {})",
             narrow.max.x
         );
         assert!(
             wide.height() < narrow.height(),
-            "wide toolbar ({}) should use fewer rows than narrow toolbar ({})",
+            "wide toolbar ({}) should stay on a single row compared to narrow ({})",
             wide.height(),
             narrow.height()
         );

@@ -12,6 +12,7 @@
 //! re-checked per file before the transfer (paths can change between
 //! planning and execution).
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::io::Write;
@@ -19,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
+use crate::core::fingerprint::{self, ContentFingerprint};
 use crate::core::loader;
 use crate::core::sidecar;
 
@@ -40,6 +42,9 @@ pub struct ImportSettings {
     /// Optional subfolder, created on import when missing.
     pub subfolder: Option<String>,
     pub mode: ImportMode,
+    /// Skip files whose partial content fingerprint already exists in the
+    /// Library Index (or earlier in the same import batch).
+    pub skip_duplicates: bool,
 }
 
 impl ImportSettings {
@@ -223,9 +228,25 @@ pub fn run_import(plan: ImportPlan, settings: ImportSettings) -> Result<ImportHa
 
 /// Starts the import on a background thread and invokes `on_update` after
 /// every progress or completion message so the UI wakes without polling spin.
+#[allow(dead_code)]
 pub fn run_import_with_wake<F>(
     plan: ImportPlan,
     settings: ImportSettings,
+    on_update: F,
+) -> Result<ImportHandle, io::Error>
+where
+    F: Fn() + Send + 'static,
+{
+    run_import_with_wake_and_fingerprints(plan, settings, None, on_update)
+}
+
+/// Starts the import on a background thread with an optional snapshot of
+/// indexed Library fingerprints used to skip cross-folder duplicates when
+/// `settings.skip_duplicates` is enabled.
+pub fn run_import_with_wake_and_fingerprints<F>(
+    plan: ImportPlan,
+    settings: ImportSettings,
+    known_fingerprints: Option<HashSet<ContentFingerprint>>,
     on_update: F,
 ) -> Result<ImportHandle, io::Error>
 where
@@ -237,7 +258,9 @@ where
     let (updates_tx, updates_rx) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("lowlab-import".to_string())
-        .spawn(move || execute_import(plan, settings, updates_tx, on_update))?;
+        .spawn(move || {
+            execute_import(plan, settings, known_fingerprints, updates_tx, on_update);
+        })?;
     Ok(ImportHandle {
         updates: updates_rx,
         thread: Some(thread),
@@ -247,6 +270,7 @@ where
 fn execute_import<F>(
     plan: ImportPlan,
     settings: ImportSettings,
+    known_fingerprints: Option<HashSet<ContentFingerprint>>,
     updates: mpsc::Sender<ImportUpdate>,
     on_update: F,
 ) where
@@ -290,6 +314,11 @@ fn execute_import<F>(
     let mut skipped = plan.skipped.len();
     let mut failed = 0usize;
     let mut imported_paths = Vec::with_capacity(total);
+    let mut seen_fingerprints = if settings.skip_duplicates {
+        known_fingerprints
+    } else {
+        None
+    };
 
     for (index, job) in plan.jobs.into_iter().enumerate() {
         // Re-check the collision window between planning and execution.
@@ -298,9 +327,25 @@ fn execute_import<F>(
             send_progress(&updates, index, total, &job.source, &on_update);
             continue;
         }
+        let source_fp = if let Some(seen) = seen_fingerprints.as_ref() {
+            match fingerprint::compute_partial_fingerprint(&job.source) {
+                Ok(fp) if seen.contains(&fp) => {
+                    skipped += 1;
+                    send_progress(&updates, index, total, &job.source, &on_update);
+                    continue;
+                }
+                Ok(fp) => Some(fp),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let result = transfer_job(&job, settings.mode);
         match result {
             Ok(()) => {
+                if let (Some(seen), Some(fp)) = (seen_fingerprints.as_mut(), source_fp) {
+                    seen.insert(fp);
+                }
                 imported += 1;
                 imported_paths.push(job.target);
             }
@@ -488,6 +533,7 @@ mod tests {
             dest_root: PathBuf::from("/photos"),
             subfolder: Some("2026-10-10".to_string()),
             mode: ImportMode::Copy,
+            skip_duplicates: false,
         };
         assert_eq!(
             settings.destination_folder().unwrap(),
@@ -499,6 +545,7 @@ mod tests {
             dest_root: PathBuf::from("/photos/2025/wedding"),
             subfolder: Some("selected-child".to_string()),
             mode: ImportMode::Move,
+            skip_duplicates: false,
         };
         assert_eq!(
             nested_existing.destination_folder().unwrap(),
@@ -510,6 +557,7 @@ mod tests {
             dest_root: PathBuf::from("/photos"),
             subfolder: None,
             mode: ImportMode::Move,
+            skip_duplicates: false,
         };
         assert_eq!(
             without.destination_folder().unwrap(),
@@ -521,6 +569,7 @@ mod tests {
             dest_root: PathBuf::from("/photos"),
             subfolder: Some("   ".to_string()),
             mode: ImportMode::Copy,
+            skip_duplicates: false,
         };
         assert_eq!(
             blank.destination_folder().unwrap(),
@@ -544,6 +593,7 @@ mod tests {
                 dest_root: PathBuf::from("/photos"),
                 subfolder: Some(name.to_string()),
                 mode: ImportMode::Move,
+                skip_duplicates: false,
             };
             assert!(settings.destination_folder().is_err());
         }
@@ -555,6 +605,7 @@ mod tests {
             dest_root: PathBuf::from("/outside"),
             subfolder: None,
             mode: ImportMode::Move,
+            skip_duplicates: false,
         };
         assert!(outside_root.destination_folder().is_err());
 
@@ -565,6 +616,7 @@ mod tests {
                 dest_root: PathBuf::from("/photos"),
                 subfolder: Some("../outside".to_string()),
                 mode: ImportMode::Move,
+                skip_duplicates: false,
             },
         );
         assert!(invalid_plan.jobs.is_empty());
@@ -590,6 +642,7 @@ mod tests {
             dest_root: dest_root.clone(),
             subfolder: Some("shoot".to_string()),
             mode: ImportMode::Copy,
+            skip_duplicates: false,
         };
         let selected = vec![a.clone(), b.clone(), gone.clone()];
         let plan = plan_import(&selected, &settings);
@@ -629,6 +682,7 @@ mod tests {
             dest_root: dest_root.clone(),
             subfolder: Some("new-sub".to_string()),
             mode: ImportMode::Copy,
+            skip_duplicates: false,
         };
         let plan = plan_import(&[a, b], &settings);
         assert_eq!(plan.jobs.len(), 2);
@@ -688,6 +742,7 @@ mod tests {
             dest_root: dest_root.clone(),
             subfolder: None,
             mode: ImportMode::Move,
+            skip_duplicates: false,
         };
         let plan = plan_import(std::slice::from_ref(&a), &settings);
         let handle = run_import(plan, settings).unwrap();
@@ -774,6 +829,7 @@ mod tests {
                 dest_root: destination.clone(),
                 subfolder: None,
                 mode: ImportMode::Copy,
+                skip_duplicates: false,
             },
         );
         assert!(plan.jobs.is_empty());
@@ -856,6 +912,7 @@ mod tests {
             dest_root: dest_root.clone(),
             subfolder: None,
             mode: ImportMode::Copy,
+            skip_duplicates: false,
         };
         let plan = plan_import(&[ok_file, skipped_file, missing_file], &settings);
         let handle = run_import(plan, settings).unwrap();
@@ -919,6 +976,7 @@ mod tests {
             dest_root: dest_root.clone(),
             subfolder: None,
             mode: ImportMode::Copy,
+            skip_duplicates: false,
         };
         let plan = plan_import(std::slice::from_ref(&a), &settings);
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -943,6 +1001,85 @@ mod tests {
             );
         }
         assert!(wakes.load(Ordering::SeqCst) >= 2);
+
+        let _ = fs::remove_dir_all(&source_dir);
+        let _ = fs::remove_dir_all(&dest_root);
+    }
+
+    #[test]
+    fn duplicate_fingerprints_are_skipped_by_default_and_overridable() {
+        let source_dir = temp_dir("dup-src");
+        let dest_root = temp_dir("dup-dst");
+        let already = source_dir.join("already.nef");
+        let fresh_a = source_dir.join("fresh_a.nef");
+        let fresh_b_same_content = source_dir.join("fresh_b.nef");
+        fs::write(&already, b"existing-library-raw-bytes").unwrap();
+        fs::write(&fresh_a, b"brand-new-photo-bytes").unwrap();
+        fs::write(&fresh_b_same_content, b"brand-new-photo-bytes").unwrap();
+
+        let existing_fp = fingerprint::compute_partial_fingerprint(&already).unwrap();
+        let mut known = HashSet::new();
+        known.insert(existing_fp);
+
+        // With skip_duplicates = true: skips `already` (in Library) AND
+        // `fresh_b` (intra-batch duplicate of `fresh_a`).
+        let settings = ImportSettings {
+            library_root: dest_root.clone(),
+            dest_root: dest_root.clone(),
+            subfolder: None,
+            mode: ImportMode::Copy,
+            skip_duplicates: true,
+        };
+        let plan = plan_import(
+            &[already.clone(), fresh_a.clone(), fresh_b_same_content.clone()],
+            &settings,
+        );
+        let handle =
+            run_import_with_wake_and_fingerprints(plan, settings, Some(known.clone()), || {})
+                .unwrap();
+        let mut finished = None;
+        while finished.is_none() {
+            for upd in handle.drain_updates() {
+                if let ImportUpdate::Finished {
+                    imported, skipped, failed, ..
+                } = upd
+                {
+                    finished = Some((imported, skipped, failed));
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(finished, Some((1, 2, 0)));
+        assert!(dest_root.join("fresh_a.nef").is_file());
+        assert!(!dest_root.join("already.nef").is_file());
+        assert!(!dest_root.join("fresh_b.nef").is_file());
+
+        // With skip_duplicates = false: allows importing `already` into a new subfolder.
+        let override_settings = ImportSettings {
+            library_root: dest_root.clone(),
+            dest_root: dest_root.clone(),
+            subfolder: Some("override".to_string()),
+            mode: ImportMode::Copy,
+            skip_duplicates: false,
+        };
+        let plan2 = plan_import(std::slice::from_ref(&already), &override_settings);
+        let handle2 =
+            run_import_with_wake_and_fingerprints(plan2, override_settings, Some(known), || {})
+                .unwrap();
+        let mut finished2 = None;
+        while finished2.is_none() {
+            for upd in handle2.drain_updates() {
+                if let ImportUpdate::Finished {
+                    imported, skipped, failed, ..
+                } = upd
+                {
+                    finished2 = Some((imported, skipped, failed));
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(finished2, Some((1, 0, 0)));
+        assert!(dest_root.join("override/already.nef").is_file());
 
         let _ = fs::remove_dir_all(&source_dir);
         let _ = fs::remove_dir_all(&dest_root);

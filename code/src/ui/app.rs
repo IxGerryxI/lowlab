@@ -12,8 +12,9 @@
 //! line in the center.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -26,9 +27,11 @@ use crate::core::export::{
     ExportFinishedDestination, ExportHandle, ExportUpdate,
 };
 use crate::core::export_presets::{self, ExportPresetDefinition};
+use crate::core::fingerprint::ContentFingerprint;
 use crate::core::gps::GpsCoordinates;
 use crate::core::import::{
-    plan_import, run_import_with_wake, summarize_import, ImportHandle, ImportMode, ImportUpdate,
+    plan_import, run_import_with_wake_and_fingerprints, summarize_import, ImportHandle, ImportMode,
+    ImportUpdate,
 };
 use crate::core::import_history::{
     current_unix_secs, prune_entries_in_memory, select_recent_imports, ImportHistoryEntry,
@@ -36,13 +39,15 @@ use crate::core::import_history::{
 use crate::core::index_worker::{IndexPhase, IndexProgress, IndexUpdate, IndexWorker};
 use crate::core::ir_profiles::{self, IrProfileDefinition};
 use crate::core::library_groups::{self, GroupMutation};
-use crate::core::library_index::{IndexStats, SidecarIndexSummary};
+use crate::core::library_index::{self, CollectionHealItem, IndexStats, SidecarIndexSummary};
+use crate::core::library_query::TagChoice;
 use crate::core::loader::{self, ImageMetadata, LoadedContent, RawMetadata};
+use crate::core::map_tiles::{self, MapTileCacheStats};
 use crate::core::preset_worker::{PresetUpdate, PresetWorker};
 use crate::core::presets::{self, PresetDefinition};
 use crate::core::settings::{
-    find_camera_default, AppPreferences, CameraDefaultRecord, LoadedSettings, SettingsUpdate,
-    SettingsWorker,
+    self as settings_core, find_camera_default, AppPreferences, CameraDefaultRecord,
+    DevelopLandingStep, LoadedSettings, SettingsUpdate, SettingsWorker,
 };
 use crate::core::sidecar::{
     self, AdjustmentPasteMask, AdjustmentState, AppliedPreset, ColorProfile, CullFlag,
@@ -75,15 +80,18 @@ use crate::ui::import::{
 use crate::ui::library::{CullFlagFilter, LibraryAction, LibraryState};
 use crate::ui::library_dialogs::{self, LibraryDialogAction, LibraryDialogState};
 use crate::ui::library_inspector::{self, MultiSelectionAction, MultiSelectionSummary};
+use crate::ui::tag_editor::{self, TagEditorAction, TagEditorState};
 use crate::ui::mask_overlay::{self, MaskOverlaySettings, MaskOverlayState};
 use crate::ui::preset_dialog::{self, PresetDialogState};
-use crate::ui::settings::{self, SettingsDialogState};
+use crate::ui::settings::{
+    self, SettingsDialogInputs, SettingsDialogResult, SettingsDialogState, StorageEntry,
+};
 use crate::ui::sidebar::{self, SidebarAction, SidebarState};
 use crate::ui::sidecar_controls::{self, SidecarUiResult};
 use crate::ui::spot_overlay::{self, SpotOverlayState, SpotToolSettings};
 use crate::ui::stack_dialog::{self, StackDialogAction, StackDialogState};
 use crate::ui::viewport::ViewportState;
-use crate::ui::virtual_edits::{self, VirtualEditAction, VirtualEditUiState};
+use crate::ui::virtual_edits::{self, InlineEditTarget, VirtualEditAction, VirtualEditUiState};
 use crate::ui::wb_overlay;
 use crate::ui::workflow_bar::{self, DevelopStep};
 use crate::ui::working_set_chip::{self, EmptyRecoveryAction, WorkingSetChipAction};
@@ -142,6 +150,9 @@ pub struct LowLabApp {
     auto_wb_and_tone_in_flight: bool,
     settings_open: bool,
     settings_dialog: SettingsDialogState,
+    storage_entries: Vec<StorageEntry>,
+    map_cache_stats: Option<MapTileCacheStats>,
+    map_cache_rx: Option<mpsc::Receiver<Result<MapTileCacheStats, String>>>,
     settings_worker: Option<SettingsWorker>,
     preferences: AppPreferences,
     import_history: Vec<ImportHistoryEntry>,
@@ -166,6 +177,10 @@ pub struct LowLabApp {
     active_sidecar: Option<ActiveSidecar>,
     sidebar: SidebarState,
     library: LibraryState,
+    tag_editor: TagEditorState,
+    all_tags: Vec<TagChoice>,
+    pending_import_start: Option<(u64, ImportStartRequest)>,
+    import_fp_token: u64,
     adjustment_clipboard: Option<AdjustmentState>,
     paste_mask: AdjustmentPasteMask,
     library_dialog: LibraryDialogState,
@@ -288,6 +303,7 @@ impl LowLabApp {
             index_wake_ctx.request_repaint();
         }) {
             Ok(worker) => {
+                worker.set_thumb_cap_bytes(preferences.thumb_cache_max_bytes());
                 worker.sync_roots(preferences.library_roots.clone(), true);
                 Some(worker)
             }
@@ -320,6 +336,8 @@ impl LowLabApp {
             preferences.library_sort,
             preferences.library_sort_asc,
         );
+        library.set_map_provider(preferences.map_tile_provider);
+        library.set_map_policy(preferences.map_tile_policy());
         if let Some(ref worker) = index_worker {
             library.attach_index(worker.handle());
         }
@@ -356,6 +374,8 @@ impl LowLabApp {
                 None
             }
         };
+        let initial_develop_step = resolve_develop_landing_step(&preferences);
+        let storage_entries = build_storage_entries();
         Self {
             state,
             viewport: ViewportState::new(),
@@ -368,7 +388,7 @@ impl LowLabApp {
             left_sidebar_open: true,
             develop_empty_working_set: false,
             last_develop_working_set_index: None,
-            develop_step: DevelopStep::DEFAULT_ACTIVE,
+            develop_step: initial_develop_step,
             tech_ui: TechnicalUiState::default(),
             wb_ui: ExposureWbUiState::default(),
             color_ui: ColorGradingUiState::default(),
@@ -388,8 +408,15 @@ impl LowLabApp {
             auto_wb_and_tone_in_flight: false,
             settings_open: false,
             settings_dialog: SettingsDialogState::default(),
+            storage_entries,
+            map_cache_stats: None,
+            map_cache_rx: None,
             sidebar,
             library,
+            tag_editor: TagEditorState::default(),
+            all_tags: Vec::new(),
+            pending_import_start: None,
+            import_fp_token: 0,
             adjustment_clipboard: None,
             paste_mask: AdjustmentPasteMask::default(),
             library_dialog: LibraryDialogState::None,
@@ -753,6 +780,9 @@ impl eframe::App for LowLabApp {
             }
         }
         let library_poll = self.library.poll(ctx);
+        if self.workspace == Workspace::Library {
+            self.library.poll_map(ctx);
+        }
         if library_poll.cull_flags_changed {
             if let Some(cull) = self.cull.as_mut() {
                 cull.sync_scanned_flags(|path| self.library.cull_flag_override(path));
@@ -769,6 +799,7 @@ impl eframe::App for LowLabApp {
         if let Some(ws) = self.gps.as_mut() {
             ws.poll(ctx);
         }
+        self.poll_map_cache_task();
         self.poll_index(ctx);
         self.poll_edit_thumbs(ctx);
         self.library.tick_debounced_query(ctx);
@@ -878,6 +909,7 @@ impl eframe::App for LowLabApp {
             self.preferences.import_mode = ws.mode();
             self.preferences.import_include_subfolders = ws.include_subfolders();
             self.preferences.import_raw_only = ws.raw_only();
+            self.preferences.import_skip_duplicates = ws.skip_duplicates();
         }
         self.poll_import_job(ctx);
         self.expire_recent_imports_if_due(ctx);
@@ -980,9 +1012,9 @@ impl eframe::App for LowLabApp {
         if header_outcome.toggle_settings {
             self.settings_open = !self.settings_open;
             if self.settings_open {
-                if let Some(worker) = self.index_worker.as_ref() {
-                    worker.request_stats();
-                }
+                self.on_settings_opened(root_ui.ctx());
+            } else {
+                self.settings_dialog.reset_transient_prompts();
             }
         }
         if let Some(target) = header_outcome.select_workspace {
@@ -1219,6 +1251,19 @@ impl eframe::App for LowLabApp {
                 self.library
                     .request_recent_imports(self.recent_import_files.clone());
             }
+            Some(SidebarAction::NavigateTimeline(scope)) => {
+                if self.workspace == Workspace::Stage(Stage::Cull) {
+                    self.cull = None;
+                    self.cull_emptied_by_trash = false;
+                } else if self.workspace == Workspace::Stage(Stage::Gps) {
+                    if let Some(ws) = self.gps.as_mut() {
+                        ws.mark_data_changed();
+                    }
+                } else {
+                    self.navigate_to(Workspace::Library, root_ui.ctx());
+                }
+                self.library.request_timeline(scope);
+            }
             Some(SidebarAction::NavigateCollection(id)) => {
                 if let Some(col) = self.collections.iter().find(|c| c.id == id).cloned() {
                     if self.workspace == Workspace::Stage(Stage::Cull) {
@@ -1233,6 +1278,7 @@ impl eframe::App for LowLabApp {
                     }
                     self.library
                         .request_collection(col.id, col.name, col.paths);
+                    self.trigger_collection_healing();
                 }
             }
             Some(SidebarAction::NavigateSmartCollection(id)) => {
@@ -1497,13 +1543,18 @@ impl eframe::App for LowLabApp {
                                                     shared_cull: stats.shared_cull,
                                                     has_clipboard: self.adjustment_clipboard.is_some(),
                                                     any_in_group: stats.any_in_group,
+                                                    tag_counts: &stats.tag_counts,
+                                                    all_tags: &self.all_tags,
                                                     collections: &self.collections,
                                                     active_collection: active_col
                                                         .as_ref()
                                                         .map(|(id, name)| (*id, name.as_str())),
                                                 };
-                                                multi_select_action =
-                                                    library_inspector::show(ui, &summary);
+                                                multi_select_action = library_inspector::show(
+                                                    ui,
+                                                    &summary,
+                                                    &mut self.tag_editor,
+                                                );
                                             } else {
                                                 let effective_gps = self.current_effective_gps();
                                                 file_info::show(
@@ -1524,6 +1575,17 @@ impl eframe::App for LowLabApp {
                                                             &path,
                                                             embedded_rating,
                                                         );
+                                                        let single_tags = self.current_single_tags(&path);
+                                                        if let Some(tag_act) = tag_editor::show_single(
+                                                            ui,
+                                                            &mut self.tag_editor,
+                                                            &single_tags,
+                                                            &self.all_tags,
+                                                        ) {
+                                                            self.apply_single_tag_action(
+                                                                &path, tag_act,
+                                                            );
+                                                        }
                                                         if loader::is_raw_path(&path) {
                                                             if let Some(action) = self
                                                                 .show_library_virtual_edits(
@@ -1597,7 +1659,7 @@ impl eframe::App for LowLabApp {
         if advance_next_photo {
             if let Some(next_path) = next_develop_photo {
                 let previous = self.develop_step;
-                self.develop_step = DevelopStep::DEFAULT_ACTIVE;
+                self.develop_step = resolve_develop_landing_step(&self.preferences);
                 self.on_develop_step_changed(previous);
                 self.open_file(next_path);
             }
@@ -1614,6 +1676,7 @@ impl eframe::App for LowLabApp {
             );
         });
         self.handle_gps_outcome(gps_outcome, root_ui.ctx());
+        self.sync_map_provider_from_workspaces();
         if let Some(action) = library_action {
             self.handle_library_action(action, root_ui.ctx());
         }
@@ -1670,38 +1733,23 @@ impl eframe::App for LowLabApp {
         }
 
         if self.settings_open {
+            let inputs = SettingsDialogInputs {
+                preferences: &self.preferences,
+                lens_db: self.state.lens_db().map(std::sync::Arc::as_ref),
+                index_stats: self.index_stats.as_ref(),
+                index_progress: &self.index_progress,
+                map_cache_stats: self.map_cache_stats.as_ref(),
+                map_cache_busy: self.map_cache_rx.is_some(),
+                camera_defaults: &self.camera_defaults,
+                storage_entries: &self.storage_entries,
+            };
             let settings_res = settings::show(
                 root_ui.ctx(),
                 &mut self.settings_open,
                 &mut self.settings_dialog,
-                self.preferences.lensfun_dir.as_deref(),
-                self.state.lens_db().map(std::sync::Arc::as_ref),
-                self.index_stats.as_ref(),
-                &self.camera_defaults,
+                &inputs,
             );
-            if let Some((make, model)) = settings_res.remove_camera_default {
-                if let Some(worker) = self.settings_worker.as_ref() {
-                    worker.remove_camera_default(make, model.clone());
-                    self.footer_message = Some(format!("Cleared camera default for {model}"));
-                }
-            }
-            if settings_res.rebuild_index {
-                if let Some(worker) = self.index_worker.as_ref() {
-                    worker.rebuild_all();
-                    self.footer_message = Some("Rebuilding Library Index…".to_string());
-                }
-            }
-            if let Some(next_dir) = settings_res.lensfun_dir_changed {
-                self.preferences.lensfun_dir = next_dir.clone();
-                if let Some(worker) = self.settings_worker.as_ref() {
-                    worker.save(self.preferences.clone());
-                }
-                self.state.reload_lens_db(next_dir);
-                if self.workspace == Workspace::Stage(Stage::Develop) {
-                    let mode = self.active_render_mode();
-                    self.dispatch_active_render(mode);
-                }
-            }
+            self.handle_settings_result(settings_res, root_ui.ctx());
         }
 
         self.handle_export_action(export_action, root_ui.ctx());
@@ -1842,6 +1890,7 @@ impl LowLabApp {
                     readiness,
                     camera_choices,
                     lens_choices,
+                    tag_choices,
                     total_indexed_count,
                     error,
                 } => {
@@ -1855,12 +1904,57 @@ impl LowLabApp {
                         readiness,
                         camera_choices,
                         lens_choices,
+                        tag_choices,
                         error,
                     );
                     library_outcome.listing_changed |= res.listing_changed;
                     library_outcome.cull_flags_changed |= res.cull_flags_changed;
                     library_outcome.edits_changed |= res.edits_changed;
                     library_outcome.gps_changed |= res.gps_changed;
+                }
+                IndexUpdate::CatalogMetadata { timeline, all_tags } => {
+                    self.sidebar.set_timeline(timeline);
+                    self.all_tags = all_tags;
+                }
+                IndexUpdate::FingerprintMatches {
+                    generation,
+                    matches,
+                } => {
+                    if let Some(ws) = self.import.as_mut() {
+                        ws.apply_fingerprint_matches(generation, matches);
+                    }
+                }
+                IndexUpdate::AllFingerprints {
+                    token,
+                    fingerprints,
+                } => {
+                    if self
+                        .pending_import_start
+                        .as_ref()
+                        .is_some_and(|(t, _)| *t == token)
+                    {
+                        if let Some((_, request)) = self.pending_import_start.take() {
+                            self.launch_import(request, Some(fingerprints), ctx);
+                        }
+                    }
+                }
+                IndexUpdate::CollectionHealing {
+                    relocations,
+                    backfills,
+                } => {
+                    if let Some(worker) = self.settings_worker.as_ref() {
+                        if !backfills.is_empty() {
+                            worker.backfill_collection_fingerprints(backfills);
+                        }
+                        if !relocations.is_empty() {
+                            let count = relocations.len();
+                            worker.relocate_collection_paths(relocations);
+                            self.footer_message = Some(format!(
+                                "Relocated {count} moved {} in Collections",
+                                if count == 1 { "file" } else { "files" }
+                            ));
+                        }
+                    }
                 }
                 IndexUpdate::ThumbnailReady {
                     generation,
@@ -1886,6 +1980,7 @@ impl LowLabApp {
                     }
                 }
                 IndexUpdate::Progress(progress) => {
+                    let became_idle = self.index_progress.is_active() && !progress.is_active();
                     if progress.is_active() {
                         if self.index_activity_started.is_none() {
                             self.index_activity_started = Some(Instant::now());
@@ -1906,6 +2001,9 @@ impl LowLabApp {
                         progress.offline_roots.clone(),
                     );
                     self.index_progress = progress;
+                    if became_idle {
+                        self.trigger_collection_healing();
+                    }
                     if self.settings_open {
                         if let Some(worker) = self.index_worker.as_ref() {
                             worker.request_stats();
@@ -2059,11 +2157,34 @@ impl LowLabApp {
     }
 
     fn start_import(&mut self, request: ImportStartRequest, ctx: &egui::Context) {
+        if self.import_job.is_some() || self.pending_import_start.is_some() {
+            return;
+        }
+        if request.settings.skip_duplicates {
+            if let Some(worker) = self.index_worker.as_ref() {
+                self.import_fp_token = self.import_fp_token.wrapping_add(1);
+                let token = self.import_fp_token;
+                self.pending_import_start = Some((token, request));
+                worker.request_all_fingerprints(token);
+                ctx.request_repaint();
+                return;
+            }
+        }
+        self.launch_import(request, None, ctx);
+    }
+
+    fn launch_import(
+        &mut self,
+        request: ImportStartRequest,
+        known_fingerprints: Option<HashSet<ContentFingerprint>>,
+        ctx: &egui::Context,
+    ) {
         if self.import_job.is_some() {
             return;
         }
         self.import_completion_dialog = None;
         self.preferences.import_mode = request.settings.mode;
+        self.preferences.import_skip_duplicates = request.settings.skip_duplicates;
         let plan = plan_import(&request.files, &request.settings);
         let total = plan.jobs.len();
         if total == 0 {
@@ -2089,9 +2210,14 @@ impl LowLabApp {
 
         let mode = request.settings.mode;
         let wake_ctx = ctx.clone();
-        match run_import_with_wake(plan, request.settings, move || {
-            wake_ctx.request_repaint();
-        }) {
+        match run_import_with_wake_and_fingerprints(
+            plan,
+            request.settings,
+            known_fingerprints,
+            move || {
+                wake_ctx.request_repaint();
+            },
+        ) {
             Ok(handle) => {
                 self.import_job = Some(RunningImport {
                     done: 0,
@@ -2104,6 +2230,86 @@ impl LowLabApp {
             }
             Err(error) => {
                 self.footer_message = Some(format!("Could not start import: {error}"));
+            }
+        }
+    }
+
+    fn trigger_collection_healing(&self) {
+        let Some(worker) = self.index_worker.as_ref() else {
+            return;
+        };
+        let mut items = Vec::new();
+        for col in &self.collections {
+            for path in &col.paths {
+                items.push(CollectionHealItem {
+                    collection_id: col.id,
+                    path: path.clone(),
+                    fingerprint: col.fingerprints.get(path).copied(),
+                });
+            }
+        }
+        if !items.is_empty() {
+            worker.heal_collections(items);
+        }
+    }
+
+    fn current_single_tags(&self, path: &Path) -> Vec<String> {
+        if let Some(active) = self.active_sidecar.as_ref().filter(|a| a.path == path) {
+            if let ActiveSidecarState::Ready { sidecar, .. } = &active.state {
+                return sidecar.metadata.tags.clone();
+            }
+        }
+        self.library.sidecar_tags(path).to_vec()
+    }
+
+    fn apply_single_tag_action(&mut self, path: &Path, action: TagEditorAction) {
+        match action {
+            TagEditorAction::AddTag(tag) => {
+                if let Some(active) = self.active_sidecar.as_mut().filter(|a| a.path == path) {
+                    if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                        if let Err(err) = sidecar.add_tag(&tag) {
+                            self.footer_message = Some(err.to_string());
+                            return;
+                        }
+                        self.library
+                            .apply_sidecar_tags(path, sidecar.metadata.tags.clone());
+                    }
+                } else {
+                    let mut tags = self.library.sidecar_tags(path).to_vec();
+                    let lower = tag.to_lowercase();
+                    if !tags.iter().any(|t| t.to_lowercase() == lower) {
+                        tags.push(tag.clone());
+                        self.library.apply_sidecar_tags(path, tags);
+                    }
+                }
+                if let Some(worker) = self.sidecar_worker.as_ref() {
+                    worker.add_tag(path.to_path_buf(), tag);
+                }
+            }
+            TagEditorAction::RemoveTag(tag) => {
+                if let Some(active) = self.active_sidecar.as_mut().filter(|a| a.path == path) {
+                    if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
+                        sidecar.remove_tag(&tag);
+                        self.library
+                            .apply_sidecar_tags(path, sidecar.metadata.tags.clone());
+                    }
+                } else {
+                    let lower = tag.to_lowercase();
+                    let mut tags = self.library.sidecar_tags(path).to_vec();
+                    tags.retain(|t| t.to_lowercase() != lower);
+                    self.library.apply_sidecar_tags(path, tags);
+                }
+                if let Some(worker) = self.sidecar_worker.as_ref() {
+                    worker.remove_tag(path.to_path_buf(), tag);
+                }
+            }
+        }
+    }
+
+    fn apply_batch_tag_action(&mut self, paths: &[PathBuf], action: TagEditorAction) {
+        for path in paths {
+            if loader::is_importable_image(path) {
+                self.apply_single_tag_action(path, action.clone());
             }
         }
     }
@@ -2330,7 +2536,13 @@ impl LowLabApp {
             ExportInitialSettings {
                 dest_dir: self.preferences.export_dir.clone(),
                 same_as_original: self.preferences.export_same_as_original,
+                formats: self.preferences.export_formats,
                 jpeg_quality: self.preferences.export_quality,
+                tiff_bit_depth: self.preferences.export_tiff_bit_depth,
+                tiff_compression: self.preferences.export_tiff_compression,
+                png_bit_depth: self.preferences.export_png_bit_depth,
+                webp_lossless: self.preferences.export_webp_lossless,
+                webp_quality: self.preferences.export_webp_quality,
                 max_long_edge: self.preferences.export_max_long_edge,
                 dpi: self.preferences.export_dpi,
                 remove_metadata: self.preferences.export_remove_metadata,
@@ -2364,7 +2576,13 @@ impl LowLabApp {
         let snapshot = ws.to_initial_settings(self.preferences.export_dir.clone());
         self.preferences.export_dir = snapshot.dest_dir;
         self.preferences.export_same_as_original = snapshot.same_as_original;
+        self.preferences.export_formats = snapshot.formats;
         self.preferences.export_quality = snapshot.jpeg_quality;
+        self.preferences.export_tiff_bit_depth = snapshot.tiff_bit_depth;
+        self.preferences.export_tiff_compression = snapshot.tiff_compression;
+        self.preferences.export_png_bit_depth = snapshot.png_bit_depth;
+        self.preferences.export_webp_lossless = snapshot.webp_lossless;
+        self.preferences.export_webp_quality = snapshot.webp_quality;
         self.preferences.export_max_long_edge = snapshot.max_long_edge;
         self.preferences.export_dpi = snapshot.dpi;
         self.preferences.export_remove_metadata = snapshot.remove_metadata;
@@ -2412,7 +2630,13 @@ impl LowLabApp {
             ExportDestination::Folder { path } => (Some(path.clone()), false),
             ExportDestination::SameAsOriginal => (self.preferences.export_dir.clone(), true),
         };
+        let next_formats = request.settings.formats;
         let next_quality = request.settings.clamped_quality();
+        let next_tiff_bit_depth = request.settings.tiff_bit_depth;
+        let next_tiff_compression = request.settings.tiff_compression;
+        let next_png_bit_depth = request.settings.png_bit_depth;
+        let next_webp_lossless = request.settings.webp_lossless;
+        let next_webp_quality = request.settings.clamped_webp_quality();
         let next_max_long_edge = request.settings.clamped_max_long_edge();
         let next_dpi = request.settings.clamped_dpi();
         let next_remove_metadata = request.settings.remove_metadata;
@@ -2420,7 +2644,13 @@ impl LowLabApp {
         let next_collision = request.settings.collision;
         if self.preferences.export_dir != next_dir
             || self.preferences.export_same_as_original != next_same_as_original
+            || self.preferences.export_formats != next_formats
             || self.preferences.export_quality != next_quality
+            || self.preferences.export_tiff_bit_depth != next_tiff_bit_depth
+            || self.preferences.export_tiff_compression != next_tiff_compression
+            || self.preferences.export_png_bit_depth != next_png_bit_depth
+            || self.preferences.export_webp_lossless != next_webp_lossless
+            || self.preferences.export_webp_quality != next_webp_quality
             || self.preferences.export_max_long_edge != next_max_long_edge
             || self.preferences.export_dpi != next_dpi
             || self.preferences.export_remove_metadata != next_remove_metadata
@@ -2429,7 +2659,13 @@ impl LowLabApp {
         {
             self.preferences.export_dir = next_dir;
             self.preferences.export_same_as_original = next_same_as_original;
+            self.preferences.export_formats = next_formats;
             self.preferences.export_quality = next_quality;
+            self.preferences.export_tiff_bit_depth = next_tiff_bit_depth;
+            self.preferences.export_tiff_compression = next_tiff_compression;
+            self.preferences.export_png_bit_depth = next_png_bit_depth;
+            self.preferences.export_webp_lossless = next_webp_lossless;
+            self.preferences.export_webp_quality = next_webp_quality;
             self.preferences.export_max_long_edge = next_max_long_edge;
             self.preferences.export_dpi = next_dpi;
             self.preferences.export_remove_metadata = next_remove_metadata;
@@ -2589,17 +2825,31 @@ impl LowLabApp {
             import_mode: self.preferences.import_mode,
             import_include_subfolders: self.preferences.import_include_subfolders,
             import_raw_only: self.preferences.import_raw_only,
+            import_skip_duplicates: self.preferences.import_skip_duplicates,
             library_sort,
             library_sort_asc,
             lensfun_dir: self.preferences.lensfun_dir.clone(),
             export_dir: self.preferences.export_dir.clone(),
             export_same_as_original: self.preferences.export_same_as_original,
+            export_formats: self.preferences.export_formats,
             export_quality: self.preferences.export_quality,
+            export_tiff_bit_depth: self.preferences.export_tiff_bit_depth,
+            export_tiff_compression: self.preferences.export_tiff_compression,
+            export_png_bit_depth: self.preferences.export_png_bit_depth,
+            export_webp_lossless: self.preferences.export_webp_lossless,
+            export_webp_quality: self.preferences.export_webp_quality,
             export_max_long_edge: self.preferences.export_max_long_edge,
             export_dpi: self.preferences.export_dpi,
             export_remove_metadata: self.preferences.export_remove_metadata,
             export_remove_gps: self.preferences.export_remove_gps,
             export_collision: self.preferences.export_collision,
+            develop_landing_step: self.preferences.develop_landing_step,
+            last_develop_step: self.preferences.last_develop_step,
+            preview_max_long_edge: self.preferences.preview_max_long_edge,
+            thumb_cache_max_mib: self.preferences.thumb_cache_max_mib,
+            map_tile_provider: self.preferences.map_tile_provider,
+            map_offline_mode: self.preferences.map_offline_mode,
+            map_tile_ttl_days: self.preferences.map_tile_ttl_days,
         };
         if preferences != self.preferences {
             let roots_changed = preferences.library_roots != self.preferences.library_roots;
@@ -2614,6 +2864,266 @@ impl LowLabApp {
             } else if self.settings_error.is_none() {
                 self.settings_error = Some("Settings database is unavailable".to_string());
                 self.footer_message = self.settings_error.clone();
+            }
+        }
+    }
+
+    fn on_settings_opened(&mut self, ctx: &egui::Context) {
+        if let Some(worker) = self.index_worker.as_ref() {
+            worker.request_stats();
+        }
+        self.settings_dialog.refresh_lensfun_search_paths();
+        self.start_map_tile_cache_scan(ctx);
+    }
+
+    fn start_map_tile_cache_scan(&mut self, ctx: &egui::Context) {
+        let wake_ctx = ctx.clone();
+        self.map_cache_rx = Some(map_tiles::spawn_tile_cache_scan(move || {
+            wake_ctx.request_repaint();
+        }));
+    }
+
+    fn start_map_tile_cache_clear(&mut self, ctx: &egui::Context) {
+        let wake_ctx = ctx.clone();
+        self.map_cache_rx = Some(map_tiles::spawn_tile_cache_clear(move || {
+            wake_ctx.request_repaint();
+        }));
+    }
+
+    fn poll_map_cache_task(&mut self) {
+        let Some(rx) = self.map_cache_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(stats)) => {
+                self.map_cache_stats = Some(stats);
+                self.map_cache_rx = None;
+            }
+            Ok(Err(error)) => {
+                self.footer_message = Some(format!("Map tile cache error: {error}"));
+                self.map_cache_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.map_cache_rx = None;
+            }
+        }
+    }
+
+    /// Keeps `preferences.map_tile_provider` synced two-way when the user
+    /// toggles providers directly inside the GPS stage or Library Map toolbar.
+    fn sync_map_provider_from_workspaces(&mut self) {
+        let gps_provider = self.gps.as_ref().map(GpsWorkspace::map_provider);
+        let lib_provider = self.library.map_provider();
+        let changed = if let Some(p) = gps_provider.filter(|&p| p != self.preferences.map_tile_provider) {
+            Some(p)
+        } else if lib_provider != self.preferences.map_tile_provider {
+            Some(lib_provider)
+        } else {
+            None
+        };
+        if let Some(next_provider) = changed {
+            self.preferences.map_tile_provider = next_provider;
+            self.library.set_map_provider(next_provider);
+            if let Some(ws) = self.gps.as_mut() {
+                ws.set_map_provider(next_provider);
+            }
+            if let Some(worker) = self.settings_worker.as_ref() {
+                worker.save(self.preferences.clone());
+            }
+        }
+    }
+
+    fn apply_preferences_live(&mut self, next: AppPreferences) {
+        let previous = self.preferences.clone();
+        self.preferences = next.clone();
+
+        // Sync Library & Sidebar browsing toggles
+        if previous.include_subfolders != next.include_subfolders
+            || previous.separate_by_folder != next.separate_by_folder
+            || previous.show_only_images != next.show_only_images
+        {
+            self.library.apply_browsing_preferences(
+                next.include_subfolders,
+                next.separate_by_folder,
+                next.show_only_images,
+            );
+        }
+        if previous.folders_only != next.folders_only {
+            self.sidebar.set_folders_only(next.folders_only);
+        }
+
+        // Sync active Import workspace defaults if currently open
+        if previous.import_mode != next.import_mode
+            || previous.import_include_subfolders != next.import_include_subfolders
+            || previous.import_raw_only != next.import_raw_only
+            || previous.import_skip_duplicates != next.import_skip_duplicates
+        {
+            if let Some(ws) = self.import.as_mut() {
+                ws.apply_default_preferences(
+                    next.import_mode,
+                    next.import_include_subfolders,
+                    next.import_raw_only,
+                    next.import_skip_duplicates,
+                );
+            }
+        }
+
+        // Sync Library Index thumbnail cache cap (evicts excess LRU immediately)
+        if previous.thumb_cache_max_mib != next.thumb_cache_max_mib {
+            if let Some(worker) = self.index_worker.as_ref() {
+                worker.set_thumb_cap_bytes(next.thumb_cache_max_bytes());
+            }
+        }
+
+        // Sync Map provider & offline/TTL policy to GPS & Library Map views
+        if previous.map_tile_provider != next.map_tile_provider {
+            self.library.set_map_provider(next.map_tile_provider);
+            if let Some(ws) = self.gps.as_mut() {
+                ws.set_map_provider(next.map_tile_provider);
+            }
+        }
+        let next_policy = next.map_tile_policy();
+        if previous.map_tile_policy() != next_policy {
+            self.library.set_map_policy(next_policy);
+            if let Some(ws) = self.gps.as_mut() {
+                ws.set_map_policy(next_policy);
+            }
+        }
+
+        // Sync Develop preview resolution cap (re-decodes open RAW live)
+        if previous.preview_max_long_edge != next.preview_max_long_edge {
+            self.state
+                .set_preview_max_long_edge(next.preview_max_long_edge as usize);
+            self.reopen_active_develop_raw_for_preview_cap();
+        }
+
+        if let Some(worker) = self.settings_worker.as_ref() {
+            worker.save(next);
+        }
+    }
+
+    fn reopen_active_develop_raw_for_preview_cap(&mut self) {
+        if self.workspace != Workspace::Stage(Stage::Develop) {
+            return;
+        }
+        let active_raw_path = self.state.current().and_then(|current| match &current.content {
+            LoadedContent::Raw { path, .. } => Some(path.clone()),
+            LoadedContent::Display(_) => None,
+        });
+        let Some(path) = active_raw_path else {
+            return;
+        };
+        let adjustments = self
+            .active_sidecar
+            .as_ref()
+            .filter(|sc| sc.path == path)
+            .and_then(|sc| match &sc.state {
+                ActiveSidecarState::Ready { sidecar, .. } => {
+                    sidecar.active_edit().map(|edit| edit.adjustments.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.state.open_file_with_adjustments(path, adjustments);
+        self.footer_message = Some(format!(
+            "Updating Develop preview to {} px…",
+            self.preferences.preview_max_long_edge
+        ));
+    }
+
+    fn handle_settings_result(&mut self, res: SettingsDialogResult, ctx: &egui::Context) {
+        if res.reset_preferences {
+            let reset = self.preferences.reset_to_defaults_preserving_paths();
+            self.apply_preferences_live(reset);
+            self.footer_message = Some("Preferences reset to defaults".to_string());
+        } else if let Some(updated) = res.updated_preferences {
+            self.apply_preferences_live(updated);
+        }
+
+        if let Some(paused) = res.set_index_paused {
+            if let Some(worker) = self.index_worker.as_ref() {
+                worker.set_paused(paused);
+            }
+        }
+        if res.clear_thumbnails {
+            if let Some(worker) = self.index_worker.as_ref() {
+                worker.clear_thumbnails();
+            }
+            self.library.clear_thumbnail_textures();
+            self.footer_message = Some("Cleared cached Library thumbnails".to_string());
+        }
+        if res.rebuild_index {
+            if let Some(worker) = self.index_worker.as_ref() {
+                worker.rebuild_all();
+                self.footer_message = Some("Rebuilding Library Index…".to_string());
+            }
+        }
+        if res.clear_map_tile_cache {
+            self.library.clear_map_tile_textures();
+            if let Some(ws) = self.gps.as_mut() {
+                ws.clear_map_tile_textures();
+            }
+            self.start_map_tile_cache_clear(ctx);
+            self.footer_message = Some("Cleared map tile cache".to_string());
+        }
+        if let Some(next_dir) = res.lensfun_dir_changed {
+            self.preferences.lensfun_dir = next_dir.clone();
+            if let Some(worker) = self.settings_worker.as_ref() {
+                worker.save(self.preferences.clone());
+            }
+            self.state.reload_lens_db(next_dir);
+            self.settings_dialog.refresh_lensfun_search_paths();
+            if self.workspace == Workspace::Stage(Stage::Develop) {
+                let mode = self.active_render_mode();
+                self.dispatch_active_render(mode);
+            }
+        } else if res.reload_lensfun {
+            self.state
+                .reload_lens_db(self.preferences.lensfun_dir.clone());
+            self.settings_dialog.refresh_lensfun_search_paths();
+            if self.workspace == Workspace::Stage(Stage::Develop) {
+                let mode = self.active_render_mode();
+                self.dispatch_active_render(mode);
+            }
+            self.footer_message = Some("Reloading Lensfun profiles…".to_string());
+        }
+        if let Some(record) = res.update_camera_default {
+            if let Some(worker) = self.settings_worker.as_ref() {
+                let label = record.display_name();
+                worker.set_camera_default(record);
+                self.footer_message = Some(format!("Updated camera default for {label}"));
+            }
+        }
+        if let Some((make, model)) = res.remove_camera_default {
+            if let Some(worker) = self.settings_worker.as_ref() {
+                worker.remove_camera_default(make, model.clone());
+                self.footer_message = Some(format!("Cleared camera default for {model}"));
+            }
+        }
+        if let Some((target, create_if_missing)) = res.open_storage_path {
+            if create_if_missing && !target.exists() {
+                if let Err(error) = fs::create_dir_all(&target) {
+                    self.footer_message = Some(format!(
+                        "Could not create {}: {error}",
+                        target.display()
+                    ));
+                    return;
+                }
+            }
+            if target.exists() {
+                open_in_file_manager(&target);
+            } else {
+                self.footer_message = Some(format!(
+                    "Folder does not exist yet: {}",
+                    target.display()
+                ));
+            }
+        }
+        if res.reload_user_presets {
+            if let Some(worker) = self.preset_worker.as_ref() {
+                worker.reload();
+                self.footer_message = Some("Reloaded user presets and profiles".to_string());
             }
         }
     }
@@ -2702,7 +3212,10 @@ impl LowLabApp {
                 // Immediately release MapTileWorker threads and tile GPU textures.
                 self.gps = None;
             }
-            Workspace::Library => {}
+            Workspace::Library => {
+                // Release Library Map's MapTileWorker and tile GPU textures on exit.
+                self.library.teardown_map();
+            }
         }
     }
 
@@ -2730,6 +3243,8 @@ impl LowLabApp {
                         self.preferences.import_mode,
                         self.preferences.import_include_subfolders,
                         self.preferences.import_raw_only,
+                        self.preferences.import_skip_duplicates,
+                        self.index_worker.as_ref().map(IndexWorker::handle),
                         ctx.clone(),
                     ));
                 }
@@ -2764,6 +3279,8 @@ impl LowLabApp {
                     self.gps = Some(GpsWorkspace::open(
                         initial_selection,
                         browse_dir,
+                        self.preferences.map_tile_provider,
+                        self.preferences.map_tile_policy(),
                         ctx.clone(),
                     ));
                 }
@@ -2774,7 +3291,7 @@ impl LowLabApp {
                 self.workspace = target;
                 if entering {
                     self.left_sidebar_open = false;
-                    self.develop_step = DevelopStep::DEFAULT_ACTIVE;
+                    self.develop_step = resolve_develop_landing_step(&self.preferences);
                     self.exit_technical_tools(false);
                     self.wb_ui.wb_pipette_active = false;
                     self.exit_masks_overlay();
@@ -3077,12 +3594,22 @@ impl LowLabApp {
                             && matches!(active.state, ActiveSidecarState::Ready { .. })
                     });
                     if is_active_ready {
-                        let action = if duplicate {
-                            VirtualEditAction::DuplicateActive
-                        } else {
-                            VirtualEditAction::CreateBlank
-                        };
-                        self.handle_virtual_edit_action(action, ctx);
+                        if let Some(ActiveSidecarState::Ready { sidecar, .. }) =
+                            self.active_sidecar.as_ref().map(|active| &active.state)
+                        {
+                            let (target, default_name) = if duplicate {
+                                (
+                                    InlineEditTarget::DuplicateActive,
+                                    sidecar.next_duplicate_edit_name(sidecar.active_edit_name()),
+                                )
+                            } else {
+                                (
+                                    InlineEditTarget::CreateBlank,
+                                    sidecar.next_blank_edit_name(),
+                                )
+                            };
+                            self.virtual_edit_ui.begin_create(target, default_name);
+                        }
                     } else {
                         self.apply_batch_create_virtual_edit(raw_targets, duplicate, None);
                     }
@@ -3214,6 +3741,9 @@ impl LowLabApp {
                 }
             }
             LibraryAction::ShowInFileManager(path) => open_in_file_manager(&path),
+            LibraryAction::FocusTagEditor => {
+                self.tag_editor.request_focus();
+            }
             LibraryAction::RequestTrash {
                 paths,
                 collapsed_groups,
@@ -3248,6 +3778,14 @@ impl LowLabApp {
         let lib_action = match action {
             MultiSelectionAction::SetRating(rating) => LibraryAction::SetRating { paths, rating },
             MultiSelectionAction::SetCullFlag(flag) => LibraryAction::SetCullFlag { paths, flag },
+            MultiSelectionAction::AddTag(tag) => {
+                self.apply_batch_tag_action(&paths, TagEditorAction::AddTag(tag));
+                return;
+            }
+            MultiSelectionAction::RemoveTag(tag) => {
+                self.apply_batch_tag_action(&paths, TagEditorAction::RemoveTag(tag));
+                return;
+            }
             MultiSelectionAction::PasteAdjustments { open_picker } => {
                 LibraryAction::PasteAdjustments { paths, open_picker }
             }
@@ -3605,7 +4143,7 @@ impl LowLabApp {
         self.workspace = Workspace::Stage(Stage::Develop);
         self.develop_empty_working_set = false;
         if entering_develop {
-            self.develop_step = DevelopStep::DEFAULT_ACTIVE;
+            self.develop_step = resolve_develop_landing_step(&self.preferences);
             self.left_sidebar_open = false;
         }
         self.exit_technical_tools(false);
@@ -3706,6 +4244,8 @@ impl LowLabApp {
                             );
                             self.library
                                 .apply_sidecar_gps(&image, sidecar.metadata.gps_override.clone());
+                            self.library
+                                .apply_sidecar_tags(&image, sidecar.metadata.tags.clone());
                             let adjustments = sidecar
                                 .active_edit()
                                 .map(|edit| edit.adjustments.clone())
@@ -3769,6 +4309,8 @@ impl LowLabApp {
                                 summary.edits.clone(),
                                 summary.has_edits,
                             );
+                            self.library
+                                .apply_sidecar_tags(&image, summary.tags.clone());
                             let thumb_needs_refresh =
                                 self.library.set_active_edit_key(&image, desired_key);
                             if let Some(worker) = self.index_worker.as_ref() {
@@ -3917,6 +4459,7 @@ impl LowLabApp {
         if previous == self.develop_step {
             return;
         }
+        self.preferences.last_develop_step = self.develop_step.to_persisted();
         if self.develop_step != DevelopStep::Technical {
             self.exit_technical_tools(true);
         }
@@ -4193,7 +4736,6 @@ impl LowLabApp {
 
         let mut switched_edit = false;
         let mut open_after: Option<PathBuf> = None;
-        let mut begin_rename_new: Option<(Uuid, String)> = None;
         let mut status_msg: Option<String> = None;
         let mut mutated = false;
 
@@ -4201,14 +4743,12 @@ impl LowLabApp {
             let active_path = active.path.clone();
             if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
                 match action {
-                    VirtualEditAction::CreateBlank => {
+                    VirtualEditAction::CreateBlank { name } => {
                         if let Some(prev) = sidecar.active_edit_mut() {
                             prev.adjustments = prev.adjustments.for_sidecar_save(cam_default);
                         }
-                        let name = sidecar.next_blank_edit_name();
-                        match sidecar.create_edit(name.clone()) {
-                            Ok(new_id) => {
-                                begin_rename_new = Some((new_id, name));
+                        match sidecar.create_edit(name) {
+                            Ok(_) => {
                                 switched_edit = true;
                                 mutated = true;
                             }
@@ -4217,17 +4757,17 @@ impl LowLabApp {
                             }
                         }
                     }
-                    VirtualEditAction::DuplicateActive => match sidecar.duplicate_active() {
-                        Ok(new_id) => {
-                            let name = sidecar.active_edit_name().to_string();
-                            begin_rename_new = Some((new_id, name));
-                            switched_edit = true;
-                            mutated = true;
+                    VirtualEditAction::DuplicateActive { name } => {
+                        match sidecar.duplicate_active_with_name(name) {
+                            Ok(_) => {
+                                switched_edit = true;
+                                mutated = true;
+                            }
+                            Err(err) => {
+                                status_msg = Some(format!("Could not duplicate edit: {err}"));
+                            }
                         }
-                        Err(err) => {
-                            status_msg = Some(format!("Could not duplicate edit: {err}"));
-                        }
-                    },
+                    }
                     VirtualEditAction::Select(id) => {
                         if sidecar.active_edit_id != id {
                             if let Some(prev) = sidecar.active_edit_mut() {
@@ -4292,9 +4832,6 @@ impl LowLabApp {
 
         if let Some(msg) = status_msg {
             self.footer_message = Some(msg);
-        }
-        if let Some((id, name)) = begin_rename_new {
-            self.virtual_edit_ui.begin_rename(id, name);
         }
         if mutated {
             self.save_active_sidecar();
@@ -5862,6 +6399,61 @@ fn file_label(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+fn resolve_develop_landing_step(prefs: &AppPreferences) -> DevelopStep {
+    match prefs.develop_landing_step {
+        DevelopLandingStep::Technical => DevelopStep::Technical,
+        DevelopLandingStep::ExposureWb => DevelopStep::ExposureWb,
+        DevelopLandingStep::RememberLast => DevelopStep::from_persisted(prefs.last_develop_step),
+    }
+}
+
+fn build_storage_entries() -> Vec<StorageEntry> {
+    vec![
+        StorageEntry {
+            label: "Preferences & Collections",
+            description: "Global preferences, library roots, static & smart collections, and camera defaults (SQLite).",
+            path: settings_core::database_path().ok(),
+            is_file: true,
+            create_dir_on_open: true,
+        },
+        StorageEntry {
+            label: "Creative Presets (Steps 3 & 5)",
+            description: "User-saved Color Grading & Effects .toml presets.",
+            path: presets::user_presets_dir().ok(),
+            is_file: false,
+            create_dir_on_open: true,
+        },
+        StorageEntry {
+            label: "IR / Filter Profiles (Step 2)",
+            description: "User-saved Full-Spectrum & Infrared Step 2 .toml profiles.",
+            path: ir_profiles::user_ir_profiles_dir().ok(),
+            is_file: false,
+            create_dir_on_open: true,
+        },
+        StorageEntry {
+            label: "Export Presets",
+            description: "User-saved multi-format Export .toml presets.",
+            path: export_presets::user_export_presets_dir().ok(),
+            is_file: false,
+            create_dir_on_open: true,
+        },
+        StorageEntry {
+            label: "Library Index & Thumbnails",
+            description: "Disposable local SQLite metadata and 256 px LRU thumbnail cache.",
+            path: library_index::default_index_path(),
+            is_file: true,
+            create_dir_on_open: true,
+        },
+        StorageEntry {
+            label: "Map Tile Cache",
+            description: "Disposable local disk cache of OpenStreetMap / OpenTopoMap PNG tiles.",
+            path: map_tiles::default_tile_cache_dir(),
+            is_file: false,
+            create_dir_on_open: true,
+        },
+    ]
 }
 
 /// Opens `path` in the user's file manager. A short blocking `status()`

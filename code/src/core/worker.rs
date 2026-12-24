@@ -153,6 +153,9 @@ pub enum WorkerRequest {
     ReloadLensDb {
         extra_dir: Option<PathBuf>,
     },
+    /// Updates the longest-edge pixel cap used when downscaling newly opened
+    /// RAWs for the interactive Develop preview cache.
+    SetPreviewMaxLongEdge(usize),
     Shutdown,
 }
 
@@ -756,6 +759,7 @@ struct PresetThumbQueue {
 struct DrainedBatch {
     work: Option<PendingWork>,
     reload_lens_db: Option<Option<PathBuf>>,
+    preview_max_long_edge: Option<usize>,
     wb_sample: Option<PendingWbSample>,
     auto_wb: Option<PendingAutoWb>,
     auto_tone: Option<PendingAutoTone>,
@@ -780,11 +784,19 @@ impl WorkerHandle {
     }
 
     pub fn spawn_with_lensfun_dir(extra_dir: Option<PathBuf>) -> Result<Self, std::io::Error> {
+        Self::spawn_with_config(extra_dir, pipeline::PREVIEW_MAX_LONG_EDGE)
+    }
+
+    pub fn spawn_with_config(
+        extra_dir: Option<PathBuf>,
+        preview_max_long_edge: usize,
+    ) -> Result<Self, std::io::Error> {
         let (request_tx, request_rx) = mpsc::channel();
         let (response_tx, response_rx) = mpsc::channel();
+        let cap = preview_max_long_edge.clamp(512, 8192);
         let handle = thread::Builder::new()
             .name("lowlab-decode".to_string())
-            .spawn(move || worker_loop(request_rx, response_tx, extra_dir))?;
+            .spawn(move || worker_loop(request_rx, response_tx, extra_dir, cap))?;
         Ok(Self {
             requests: request_tx,
             responses: response_rx,
@@ -828,12 +840,14 @@ fn worker_loop(
     requests: mpsc::Receiver<WorkerRequest>,
     responses: mpsc::Sender<WorkerResponse>,
     initial_extra_lensfun_dir: Option<PathBuf>,
+    initial_preview_max_long_edge: usize,
 ) {
     let mut lens_db = Arc::new(LensDatabase::load_with_extra_dir(
         initial_extra_lensfun_dir.as_deref(),
     ));
     let _ = responses.send(WorkerResponse::LensDbReady(Arc::clone(&lens_db)));
 
+    let mut preview_max_long_edge = initial_preview_max_long_edge.clamp(512, 8192);
     let mut cached_raw: Option<CachedRaw> = None;
     let mut thumb_queue: Option<PresetThumbQueue> = None;
 
@@ -864,6 +878,10 @@ fn worker_loop(
             return; // Shutdown superseded the pending work
         };
 
+        if let Some(next_cap) = batch.preview_max_long_edge {
+            preview_max_long_edge = next_cap.clamp(512, 8192);
+        }
+
         if let Some(extra_dir) = batch.reload_lens_db {
             lens_db = Arc::new(LensDatabase::load_with_extra_dir(extra_dir.as_deref()));
             if let Some(raw) = cached_raw.as_mut() {
@@ -893,6 +911,7 @@ fn worker_loop(
                     adjustment_state,
                     mode,
                     overlay_mask_id,
+                    preview_max_long_edge,
                 );
             }
             Some(PendingWork::Render {
@@ -911,6 +930,7 @@ fn worker_loop(
                     adjustment_state,
                     mode,
                     overlay_mask_id,
+                    preview_max_long_edge,
                 );
             }
             None => {}
@@ -979,6 +999,9 @@ fn absorb_request(request: WorkerRequest, batch: &mut DrainedBatch) -> bool {
         WorkerRequest::Shutdown => return false,
         WorkerRequest::ReloadLensDb { extra_dir } => {
             batch.reload_lens_db = Some(extra_dir);
+        }
+        WorkerRequest::SetPreviewMaxLongEdge(max_edge) => {
+            batch.preview_max_long_edge = Some(max_edge);
         }
         WorkerRequest::OpenFile {
             generation,
@@ -1378,6 +1401,7 @@ fn process_open_file(
     adjustment_state: AdjustmentState,
     mode: RenderMode,
     overlay_mask_id: Option<Uuid>,
+    preview_max_long_edge: usize,
 ) {
     let started = Instant::now();
 
@@ -1385,10 +1409,8 @@ fn process_open_file(
         loader::load_preview(path).map(|loaded| {
             // Downscale once to working preview resolution and drop the larger
             // half-size buffer promptly (AGENTS.md memory rules).
-            let preview_base = pipeline::downscale_linear_to_max_edge(
-                &loaded.image,
-                pipeline::PREVIEW_MAX_LONG_EDGE,
-            );
+            let preview_base =
+                pipeline::downscale_linear_to_max_edge(&loaded.image, preview_max_long_edge);
             let pre_crop_size = [preview_base.width, preview_base.height];
             let metadata = loaded.metadata;
             let loaded_path = loaded.path;
@@ -1478,6 +1500,7 @@ fn process_render_adjustments(
     adjustment_state: AdjustmentState,
     mode: RenderMode,
     overlay_mask_id: Option<Uuid>,
+    preview_max_long_edge: usize,
 ) {
     if let Some(cached) = cached_raw.as_mut().filter(|raw| raw.path == path) {
         let started = Instant::now();
@@ -1515,6 +1538,7 @@ fn process_render_adjustments(
             adjustment_state,
             mode,
             overlay_mask_id,
+            preview_max_long_edge,
         );
     }
 }

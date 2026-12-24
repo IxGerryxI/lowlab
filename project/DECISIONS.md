@@ -840,6 +840,99 @@ LowLab's `.lowlab` sidecar v1 already stored multiple UUID-keyed `VirtualEdit`s 
 
 Keeping Library single-tile avoids identical-looking embedded RAW duplicate tiles and preserves `Working Set` simplicity, while per-photo Export cherry-picking, single-decode-per-RAW rendering, and unambiguous multi-edit filename suffixing deliver a fast, friction-free multi-look workflow.
 
+---
+
+## Phase 7.3: Additional Export Formats — 8/16-bit TIFF, 8/16-bit PNG, and Lossy/Lossless WebP
+
+**Date:** 2026-12-23
+**Status:** Accepted (user-approved plan, implemented & verified)
+
+### Context
+
+LowLab's Export stage only supported 8-bit sRGB JPEG. Photographers needed lossless archival output (16-bit TIFF and PNG) and compact modern web delivery (lossy & lossless WebP) without breaking LowLab's glibc-only static Linux binary, non-destructive `f32` precision, or EXIF/GPS/DPI metadata guarantees.
+
+### Decision
+
+1. **Supported formats (all sRGB, contextual UI):**
+   - **JPEG (`.jpg`)**: 8-bit sRGB, quality `1..=100`, APP1 EXIF + JFIF DPI.
+   - **TIFF (`.tif`)**: 16-bit (default) or 8-bit sRGB; `Deflate` (default, with `Predictor::Horizontal`), `LZW` (with `Predictor::Horizontal`), or `None` (Uncompressed); native IFD0 tags (`Orientation = 1`, DPI, `Make`, `Model`, `Software = "LowLab"`, etc.) + EXIF 2.3 `Type::LONG` pointers to `ExifIFD` (34665) and `GPSIFD` (34853).
+   - **PNG (`.png`)**: 8-bit (default) or 16-bit sRGB; lossless balanced Deflate with streaming row-by-row 16-bit big-endian conversion (zero full-frame copy), `sRGB` chunk, `pHYs` DPI chunk (`Unit::Meter`), and `eXIf` chunk.
+   - **WebP (`.webp`)**: 8-bit sRGB; Lossy (`VP8`, quality `1..=100`, default `85`) or Lossless (`VP8L`), with pure-Rust RFC 9649 `VP8X` + `EXIF` RIFF chunk muxing when metadata is kept.
+2. **Dependency strategy (`Cargo.toml`):**
+   - Promoted `png = "0.18"` and `tiff = "0.11"` (already direct dependencies of `image 0.25.10` in `Cargo.lock`, adding zero new transitive crates) for direct access to PNG `pHYs`/`sRGB`/streaming and TIFF compression/predictor/sub-IFD APIs.
+   - Added `webp = { version = "0.3", default-features = false }` (MIT/Apache-2.0 wrapper over Google's BSD-3-Clause `libwebp` compiled statically via `cc`) because pure-Rust `image-webp` only supports lossless encoding. Verified `ldd target/release/lowlab` remains strictly glibc-only (`libc`/`libm`/`ld`/`vdso`). Add `libwebp` to Phase 8.1 attribution notices.
+3. **16-bit pipeline & display preservation (`pipeline/preview.rs`, `core/loader.rs`, `core/export.rs`):**
+   - Added `ExportPixels::{Rgb8, Rgb16}`, parallel exact IEC 61966-2-1 `encode_srgb_u16`, `render_full_export`, and `load_display_image_for_export` (preserving 16-bit non-RAW PNG/TIFF sources through Lanczos3 resizing when exporting to 16-bit outputs).
+4. **Export presets & Settings v10 (`core/export_presets.rs`, `core/settings.rs`):**
+   - Kept `ExportPresetValues` at `schema_version = 1` using `#[serde(default)]` for 100% backward compatibility with legacy JPEG-only and single-format user preset `.toml` files, and added a built-in **`Archive`** preset (16-bit TIFF, Deflate, Full resolution, 300 DPI, keep EXIF/GPS).
+   - Migrated `settings.sqlite3` from `v9` → `v10` adding 6 persisted export preference columns (`export_format`, `export_tiff_bit_depth`, `export_tiff_compression`, `export_png_bit_depth`, `export_webp_lossless`, `export_webp_quality`).
+5. **Simultaneous multi-format export (`ExportFormats`, single-pass rendering):**
+   - Replaced single-format selection with non-empty canonical `ExportFormats` (`JPEG`, `TIFF`, `PNG`, `WebP` toggleable simultaneously into the same destination folder, differentiated by file extension; last active format protected against unchecking).
+   - Each RAW file decodes once and each Virtual Edit runs `pipeline::render_full_export_linear` once; EXIF is collected once per edit/image; 16-bit formats encode first before dropping the `f32` linear buffer and quantizing `Rgb16 → Rgb8` (`quantize_srgb_u16_to_u8`) so peak RAM never exceeds a single-format 16-bit export.
+   - Export presets serialize `formats = [...]` (reading `formats`, legacy `format`, or neither → `[Jpeg]`), and `settings.sqlite3` v10 stores canonical comma-separated format names in `export_format` with zero schema bump.
+
+---
+
+## Phase 7.4: Library Index Phase C — Flat Sidecar Tags, Timeline Source, Read-Only `[Grid | Map]` View & Partial SHA-256 Fingerprinting
+
+**Date:** 2026-12-23
+**Status:** Accepted (user-confirmed design & plan, implemented & verified)
+
+### Context
+
+With Phases A & B of the disposable Library Index ([ADR-0004](adr/0004-disposable-library-index-and-smart-collections.md)) in place, Phase 7.4 needed to deliver the three selective power views from [catalogue-function.md](research/catalogue-function.md) without adding external crates, violating Sidecar Supremacy, bloating the UI, or risking accidental sidecar edits while exploring a large library.
+
+### Decision
+
+1. **Flat, sidecar-canonical Keywords / Tags (`core/sidecar.rs`, `core/library_index.rs` v4, `ui/tag_editor.rs`):**
+   - Persist flat, file-level tags in `SidecarMetadata.tags: Vec<String>` (`schema_version = 1`, omitted when empty, whitespace-normalized, Unicode case-insensitively deduplicated preserving first display casing, capped at 64 chars / 64 tags per photo).
+   - Mirror into `index.sqlite3` v4 `image_tags (path, tag_lower, tag)` with synchronous `SidecarWorker` write-through (`AddTag` / `RemoveTag`).
+   - Edit in Library's right sidebar (single- and multi-selection inspectors with shared vs partial `(k/n)` chips, inline `Add tag…` input, frequency-sorted global autocomplete, and `Tags…` context-menu focus shortcut); no extra left-sidebar Tags tree and no grid-tile badge.
+   - Filter via a multi-tag toolbar popover (`All` / `Any` + `Untagged`, persisted in `LibraryFilter` / `SmartCollectionQuery`) plus unified `Filename or tag…` search. Keep tags strictly LowLab-internal (no XMP/IPTC export authoring).
+2. **Timeline (`Year → Month` + `Undated`) as a `Library Source` (`ui/sidebar.rs`, `core/library_query.rs`, `core/library_index.rs`):**
+   - Add a collapsible `Timeline` section in the left sidebar grouping all indexed photos by local capture date (`sort_timestamp + COALESCE(capture_tz_offset_secs, 0)`) newest-first plus `Undated`, emitting `LibrarySource::Timeline(TimelineScope)` so all filters, Readiness Strip counts, and stage handoffs work seamlessly.
+3. **Read-only `[ Grid | Map ]` Library View (`ui/gps_map.rs`, `ui/filmstrip.rs`, `ui/library.rs`):**
+   - Place Global Photo Map as a `[ Grid | Map ]` toggle in Library (covering `All Photos`, `Timeline`, `Folders`, `Collections`, `Smart Collections`, and active filters) rather than a separate stage or editable map.
+   - Keep Library Map strictly read-only (pin dragging & GPX authoring remain in the `GPS` stage); upgrade `gps_map.rs` clustering to O(N) 2D screen-grid bucketing; clicking a pin/cluster selects into the right sidebar and a compact bottom thumbnail strip (double-click photo → `Develop`, double-click cluster → zoom in); offer `"Show visible in Grid"` applying a transient `"Map area ×"` filter chip; tear down `GpsMapState` / `MapTileWorker` / tile GPU textures immediately on switching to `Grid` or leaving `Library`.
+4. **Pure-Rust SHA-256 Partial Content Fingerprinting (`core/fingerprint.rs`, `core/settings.rs` v11, `core/import.rs`, `ui/import.rs`):**
+   - Compute a pure-Rust FIPS 180-4 SHA-256 digest over `file_size` + 64 KiB head/middle/tail windows (<=192 KiB read per file; full file if <=192 KiB) with zero new crates.
+   - Index `(file_size, content_hash)` in disposable `index.sqlite3` v4 and mirror nullable `(file_size, content_hash)` onto `collection_items` in `settings.sqlite3` v11 (lazily backfilled from the index, alongside `app_preferences.import_skip_duplicates = true`) so Collection auto-healing survives cache deletion.
+   - **Import duplicate detection:** `ImportWorkspace`'s `ThumbWorker` computes fingerprints off-thread for `"In Library"` badges + existing-path tooltips, and clicking `[ Import ]` with `"Skip already imported"` enabled fetches a snapshot of indexed fingerprints from `IndexWorker` so the background import thread deterministically skips both cross-folder Library duplicates and intra-batch duplicates (with full user override).
+   - **Collection auto-healing:** Automatically relocates missing static Collection paths on unique online fingerprint match (filename tie-break on multiple copies, never touching offline roots or genuinely ambiguous copies) with a brief footer notice; no separate Library duplicate-finder UI in 7.4.
+
+### Rationale
+
+Keeps the binary self-contained and glibc-only with zero new dependencies, preserves ADR-0004's disposable-cache & Sidecar Supremacy invariants, reuses existing map/filmstrip/worker infrastructure cleanly, and avoids DAM bloat before v1.0.
+
+---
+
+## Phase 7.5: Settings Dialog Polish & `settings.sqlite3` Schema v12
+
+**Date:** 2026-12-24
+**Status:** Accepted (user-confirmed design & plan, implemented & automated tests verified)
+
+### Context
+
+`src/ui/settings.rs` was a full-viewport single-scroll window exposing only Lensfun directory text input, read-only index stats + unconfirmed Rebuild, and read-only Camera Defaults removal. Several user-facing behaviors (Develop landing step, Develop preview resolution cap, Library thumbnail cache cap, Map tile provider / offline mode / TTL, Lensfun reload & search-path visibility, and XDG user-data directory access) were either hardcoded or unpersisted.
+
+### Decision
+
+1. **Centered 5-tab `egui::Modal` (`ui/settings.rs`):** Replace the 90%×90% `egui::Window` with a centered `egui::Modal` (`~800×560`, clamped to viewport) featuring a fixed left category rail (`General`, `Library & Cache`, `Maps`, `Lens & Camera`, `Storage`), right scrollable card layout, live-apply persistence, and inline two-step confirmations for destructive/heavy actions (`Reset Preferences`, `Rebuild Index`).
+2. **`settings.sqlite3` v11 → v12 (`core/settings.rs`):** Add 7 backward-compatible columns to `app_preferences` (`develop_landing_step`, `last_develop_step`, `preview_max_long_edge`, `thumb_cache_max_mib`, `map_tile_provider`, `map_offline_mode`, `map_tile_ttl_days`) using `PersistedDevelopStep` in `core` to keep `core` decoupled from `ui`. Keep `.lowlab` sidecar v1 and `index.sqlite3` v4 unchanged.
+3. **Live-applied workflow, cache & map controls:**
+   - Changing `preview_max_long_edge` (`1600 / 2048 / 3072 px`) updates `WorkerHandle` and immediately re-decodes an open Develop RAW while keeping `pipeline::PREVIEW_MAX_LONG_EDGE` (`2048`) as the fixed resolution-independent reference in `effects.rs`.
+   - `LibraryIndex` exposes base vs edited thumbnail breakdown, `set_thumb_cap_and_evict` (`256 MiB – 2 GiB`), and `clear_thumbnails` (preserving EXIF/sidecar/tag/edit rows).
+   - `MapTileWorker` accepts a shared `MapTilePolicy` (`offline_only`, `ttl_days` ∈ `{7, 14, 30, 90}`), serves cached tiles past TTL without HTTP in offline mode (`TileResponse::OfflineMiss` suppresses error banners), and provides off-UI-thread `scan_tile_cache` / `clear_tile_cache`.
+   - `Lens & Camera` adds a pure-egui in-app folder picker (zero native-dialog runtime deps), `Reload Profiles`, cached `default_search_dirs()` status, and inline-editable `ColorProfile`/`WbRange` Camera Default rows.
+   - `Storage` surfaces all 6 XDG config/cache locations with `Copy Path`, `Open` (creating missing preset/config directories on demand), and `Reload User Presets` (`PresetWorker::reload()`).
+   - `Reset Preferences` resets workflow/preview/cache/map/import/library/export prefs while preserving `library_roots`, `lensfun_dir`, Collections, Smart Collections, Import History, Camera Defaults, and user preset files.
+
+### Rationale
+
+Completes LowLab's pre-v1.0 configuration and cache-management surface without adding external dependencies, blocking the UI thread, or duplicating Export/Develop controls that already live inline.
+
+
+
 
 
 

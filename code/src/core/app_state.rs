@@ -220,7 +220,11 @@ impl AppState {
     }
 
     pub fn with_lensfun_dir(extra_dir: Option<PathBuf>) -> Self {
-        match WorkerHandle::spawn_with_lensfun_dir(extra_dir) {
+        Self::with_config(extra_dir, crate::pipeline::PREVIEW_MAX_LONG_EDGE)
+    }
+
+    pub fn with_config(extra_dir: Option<PathBuf>, preview_max_long_edge: usize) -> Self {
+        match WorkerHandle::spawn_with_config(extra_dir, preview_max_long_edge) {
             Ok(worker) => Self {
                 worker: Some(worker),
                 startup_error: None,
@@ -291,6 +295,13 @@ impl AppState {
     pub fn reload_lens_db(&mut self, extra_dir: Option<PathBuf>) {
         if let Some(worker) = self.worker.as_ref() {
             let _ = worker.send_request(WorkerRequest::ReloadLensDb { extra_dir });
+        }
+    }
+
+    /// Updates the Develop preview downscale cap on the decode worker.
+    pub fn set_preview_max_long_edge(&mut self, max_edge: usize) {
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send_request(WorkerRequest::SetPreviewMaxLongEdge(max_edge));
         }
     }
 

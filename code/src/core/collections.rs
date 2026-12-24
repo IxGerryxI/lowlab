@@ -5,18 +5,31 @@
 //! persist versioned `SmartCollectionQuery` predicates evaluated live against
 //! the disposable Library Index (`index.sqlite3`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::core::fingerprint::ContentFingerprint;
 use crate::core::library_query::SmartCollectionQuery;
 
 pub const MAX_COLLECTION_NAME_LEN: usize = 80;
 
-/// One persisted static Collection and its ordered member paths.
+/// One persisted static Collection and its ordered member paths (plus optional
+/// partial content fingerprints used for external-move auto-healing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectionRecord {
     pub id: i64,
     pub name: String,
     pub paths: Vec<PathBuf>,
+    pub fingerprints: HashMap<PathBuf, ContentFingerprint>,
+}
+
+/// One collection member path relocated after an external move/rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionRelocation {
+    pub collection_id: i64,
+    pub old_path: PathBuf,
+    pub new_path: PathBuf,
+    pub fingerprint: ContentFingerprint,
 }
 
 /// One persisted dynamic Smart Collection and its saved filter query.
@@ -79,6 +92,7 @@ mod tests {
             id: 1,
             name: "Portfolio".to_string(),
             paths: Vec::new(),
+            fingerprints: HashMap::new(),
         }];
         let smart = vec![SmartCollectionRecord {
             id: 2,

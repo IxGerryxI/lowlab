@@ -11,10 +11,20 @@ use uuid::Uuid;
 use crate::core::sidecar::ImageSidecar;
 use crate::ui::icons;
 
-/// Ephemeral UI state for inline rename & non-neutral delete confirmation.
+/// Whether the inline text input is renaming an existing Virtual Edit or naming
+/// a not-yet-created new/duplicated Virtual Edit (deferred until confirmed so
+/// canceling with `×`/`Esc` creates nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineEditTarget {
+    Rename(Uuid),
+    CreateBlank,
+    DuplicateActive,
+}
+
+/// Ephemeral UI state for inline create/rename & non-neutral delete confirmation.
 #[derive(Clone, Debug, Default)]
 pub struct VirtualEditUiState {
-    pub renaming_edit_id: Option<Uuid>,
+    pub inline_edit: Option<InlineEditTarget>,
     pub rename_buffer: String,
     pub rename_focus_pending: bool,
     pub rename_error: Option<String>,
@@ -23,15 +33,23 @@ pub struct VirtualEditUiState {
 
 impl VirtualEditUiState {
     pub fn begin_rename(&mut self, id: Uuid, current_name: impl Into<String>) {
-        self.renaming_edit_id = Some(id);
+        self.inline_edit = Some(InlineEditTarget::Rename(id));
         self.rename_buffer = current_name.into();
         self.rename_focus_pending = true;
         self.rename_error = None;
         self.confirm_delete = None;
     }
 
+    pub fn begin_create(&mut self, target: InlineEditTarget, default_name: impl Into<String>) {
+        self.inline_edit = Some(target);
+        self.rename_buffer = default_name.into();
+        self.rename_focus_pending = true;
+        self.rename_error = None;
+        self.confirm_delete = None;
+    }
+
     pub fn cancel_rename(&mut self) {
-        self.renaming_edit_id = None;
+        self.inline_edit = None;
         self.rename_buffer.clear();
         self.rename_focus_pending = false;
         self.rename_error = None;
@@ -43,7 +61,7 @@ impl VirtualEditUiState {
     }
 
     pub fn is_editing_text(&self) -> bool {
-        self.renaming_edit_id.is_some()
+        self.inline_edit.is_some()
     }
 }
 
@@ -52,19 +70,19 @@ impl VirtualEditUiState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VirtualEditAction {
     Select(Uuid),
-    CreateBlank,
-    DuplicateActive,
+    CreateBlank { name: String },
+    DuplicateActive { name: String },
     Rename { id: Uuid, name: String },
     Delete(Uuid),
     Cycle(isize),
     OpenInDevelop(Uuid),
 }
 
-/// Validates a candidate Virtual Edit rename against `sidecar` (trimmed,
+/// Validates a candidate Virtual Edit name against `sidecar` (trimmed,
 /// 1..=128 chars, unique case-insensitively across sibling edits).
-pub fn validate_rename(
+pub fn validate_edit_name(
     sidecar: &ImageSidecar,
-    edit_id: Uuid,
+    excluding: Option<Uuid>,
     raw: &str,
 ) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -74,10 +92,20 @@ pub fn validate_rename(
     if trimmed.chars().count() > 128 {
         return Err("Edit name must be 128 characters or fewer".to_string());
     }
-    if sidecar.has_edit_name(trimmed, Some(edit_id)) {
+    if sidecar.has_edit_name(trimmed, excluding) {
         return Err("An edit with this name already exists".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+/// Validates a candidate Virtual Edit rename against `sidecar`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn validate_rename(
+    sidecar: &ImageSidecar,
+    edit_id: Uuid,
+    raw: &str,
+) -> Result<String, String> {
+    validate_edit_name(sidecar, Some(edit_id), raw)
 }
 
 /// Handles `Alt+[` (previous edit) and `Alt+]` (next edit) in Develop when no
@@ -153,9 +181,17 @@ pub fn show_develop_bar(
         .position(|edit| edit.id == active_id)
         .unwrap_or(0);
 
-    if ui_state.renaming_edit_id == Some(active_id) {
-        if let Some(rename_action) = show_inline_rename_row(ui, sidecar, active_id, ui_state) {
-            action = Some(rename_action);
+    let inline_for_bar = match ui_state.inline_edit {
+        Some(InlineEditTarget::Rename(id)) if id == active_id => Some(InlineEditTarget::Rename(id)),
+        Some(target @ (InlineEditTarget::CreateBlank | InlineEditTarget::DuplicateActive)) => {
+            Some(target)
+        }
+        _ => None,
+    };
+
+    if let Some(target) = inline_for_bar {
+        if let Some(edit_action) = show_inline_edit_row(ui, sidecar, target, ui_state) {
+            action = Some(edit_action);
         }
     } else {
         let row_width = ui.available_width();
@@ -229,13 +265,13 @@ pub fn show_develop_bar(
 
                 icons::plus_menu_button(ui, true, "Create or duplicate Virtual Edit", |menu_ui| {
                     if menu_ui.button("New Blank Edit").clicked() {
-                        ui_state.confirm_delete = None;
-                        action = Some(VirtualEditAction::CreateBlank);
+                        let default_name = sidecar.next_blank_edit_name();
+                        ui_state.begin_create(InlineEditTarget::CreateBlank, default_name);
                         menu_ui.close();
                     }
                     if menu_ui.button("Duplicate Current").clicked() {
-                        ui_state.confirm_delete = None;
-                        action = Some(VirtualEditAction::DuplicateActive);
+                        let default_name = sidecar.next_duplicate_edit_name(active_name);
+                        ui_state.begin_create(InlineEditTarget::DuplicateActive, default_name);
                         menu_ui.close();
                     }
                 });
@@ -264,6 +300,14 @@ pub fn show_develop_bar(
                 }
             });
         });
+    }
+
+    if let Some(target @ (InlineEditTarget::CreateBlank | InlineEditTarget::DuplicateActive)) =
+        ui_state.inline_edit
+    {
+        if let Some(create_action) = show_inline_edit_row(ui, sidecar, target, ui_state) {
+            action = Some(create_action);
+        }
     }
 
     if let Some(delete_action) = show_delete_confirm_strip(ui, ui_state) {
@@ -303,16 +347,16 @@ pub fn show_library_inspector_section(
                     .on_hover_text("Duplicate active Virtual Edit")
                     .clicked()
                 {
-                    ui_state.confirm_delete = None;
-                    action = Some(VirtualEditAction::DuplicateActive);
+                    let default_name = sidecar.next_duplicate_edit_name(sidecar.active_edit_name());
+                    ui_state.begin_create(InlineEditTarget::DuplicateActive, default_name);
                 }
                 if ui
                     .small_button("+ New")
                     .on_hover_text("Create a new blank Virtual Edit")
                     .clicked()
                 {
-                    ui_state.confirm_delete = None;
-                    action = Some(VirtualEditAction::CreateBlank);
+                    let default_name = sidecar.next_blank_edit_name();
+                    ui_state.begin_create(InlineEditTarget::CreateBlank, default_name);
                 }
             });
         }
@@ -342,8 +386,10 @@ pub fn show_library_inspector_section(
         let is_active = edit.id == active_id;
         let is_edited = !edit.adjustments.is_neutral();
 
-        if ui_state.renaming_edit_id == Some(edit.id) {
-            if let Some(rename_action) = show_inline_rename_row(ui, sidecar, edit.id, ui_state) {
+        if ui_state.inline_edit == Some(InlineEditTarget::Rename(edit.id)) {
+            if let Some(rename_action) =
+                show_inline_edit_row(ui, sidecar, InlineEditTarget::Rename(edit.id), ui_state)
+            {
                 action = Some(rename_action);
             }
             continue;
@@ -411,6 +457,14 @@ pub fn show_library_inspector_section(
                 });
             });
         });
+    }
+
+    if let Some(target @ (InlineEditTarget::CreateBlank | InlineEditTarget::DuplicateActive)) =
+        ui_state.inline_edit
+    {
+        if let Some(create_action) = show_inline_edit_row(ui, sidecar, target, ui_state) {
+            action = Some(create_action);
+        }
     }
 
     if let Some(delete_action) = show_delete_confirm_strip(ui, ui_state) {
@@ -487,7 +541,7 @@ fn paint_selectable_edit_row(
 }
 
 fn prune_stale_ui_state(sidecar: &ImageSidecar, ui_state: &mut VirtualEditUiState) {
-    if let Some(renaming) = ui_state.renaming_edit_id {
+    if let Some(InlineEditTarget::Rename(renaming)) = ui_state.inline_edit {
         if !sidecar.edits.iter().any(|edit| edit.id == renaming) {
             ui_state.cancel_rename();
         }
@@ -499,10 +553,10 @@ fn prune_stale_ui_state(sidecar: &ImageSidecar, ui_state: &mut VirtualEditUiStat
     }
 }
 
-fn show_inline_rename_row(
+fn show_inline_edit_row(
     ui: &mut egui::Ui,
     sidecar: &ImageSidecar,
-    edit_id: Uuid,
+    target: InlineEditTarget,
     ui_state: &mut VirtualEditUiState,
 ) -> Option<VirtualEditAction> {
     const ACTION_BTN_SIZE: f32 = 24.0;
@@ -518,6 +572,16 @@ fn show_inline_rename_row(
 
     let row_width = ui.available_width();
     let input_width = (row_width - RESERVED_WIDTH).max(40.0);
+    let hint = match target {
+        InlineEditTarget::Rename(_) => "Edit name",
+        InlineEditTarget::CreateBlank => "New edit name",
+        InlineEditTarget::DuplicateActive => "Duplicate edit name",
+    };
+    let save_tip = match target {
+        InlineEditTarget::Rename(_) => "Save name (Enter)",
+        InlineEditTarget::CreateBlank => "Create edit (Enter)",
+        InlineEditTarget::DuplicateActive => "Create duplicate (Enter)",
+    };
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
@@ -525,14 +589,15 @@ fn show_inline_rename_row(
             egui::TextEdit::singleline(&mut ui_state.rename_buffer)
                 .desired_width(input_width)
                 .margin(egui::Margin::symmetric(8, 5))
-                .hint_text("Edit name"),
+                .hint_text(hint),
         );
         if ui_state.rename_focus_pending {
             resp.request_focus();
+            resp.scroll_to_me(Some(egui::Align::Center));
             ui_state.rename_focus_pending = false;
         }
 
-        let save_resp = icons::check_button(ui, "Save name (Enter)");
+        let save_resp = icons::check_button(ui, save_tip);
         let cancel_resp = icons::inline_close_button(ui, "Cancel (Esc)");
 
         let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -558,22 +623,31 @@ fn show_inline_rename_row(
     }
 
     if outside_blur {
-        match validate_rename(sidecar, edit_id, &ui_state.rename_buffer) {
-            Ok(valid) => {
-                let unchanged = sidecar
-                    .edits
-                    .iter()
-                    .find(|e| e.id == edit_id)
-                    .is_some_and(|e| e.name == valid);
-                ui_state.cancel_rename();
-                if !unchanged {
-                    action = Some(VirtualEditAction::Rename {
-                        id: edit_id,
-                        name: valid,
-                    });
+        match target {
+            InlineEditTarget::Rename(edit_id) => {
+                match validate_edit_name(sidecar, Some(edit_id), &ui_state.rename_buffer) {
+                    Ok(valid) => {
+                        let unchanged = sidecar
+                            .edits
+                            .iter()
+                            .find(|e| e.id == edit_id)
+                            .is_some_and(|e| e.name == valid);
+                        ui_state.cancel_rename();
+                        if !unchanged {
+                            action = Some(VirtualEditAction::Rename {
+                                id: edit_id,
+                                name: valid,
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        ui_state.cancel_rename();
+                    }
                 }
             }
-            Err(_) => {
+            InlineEditTarget::CreateBlank | InlineEditTarget::DuplicateActive => {
+                // Clicking away without confirming cancels pending creation so
+                // no stray Virtual Edit is ever created unintentionally.
                 ui_state.cancel_rename();
             }
         }
@@ -581,19 +655,33 @@ fn show_inline_rename_row(
     }
 
     if try_commit {
-        match validate_rename(sidecar, edit_id, &ui_state.rename_buffer) {
+        let excluding = match target {
+            InlineEditTarget::Rename(id) => Some(id),
+            InlineEditTarget::CreateBlank | InlineEditTarget::DuplicateActive => None,
+        };
+        match validate_edit_name(sidecar, excluding, &ui_state.rename_buffer) {
             Ok(valid) => {
-                let unchanged = sidecar
-                    .edits
-                    .iter()
-                    .find(|e| e.id == edit_id)
-                    .is_some_and(|e| e.name == valid);
                 ui_state.cancel_rename();
-                if !unchanged {
-                    action = Some(VirtualEditAction::Rename {
-                        id: edit_id,
-                        name: valid,
-                    });
+                match target {
+                    InlineEditTarget::Rename(edit_id) => {
+                        let unchanged = sidecar
+                            .edits
+                            .iter()
+                            .find(|e| e.id == edit_id)
+                            .is_some_and(|e| e.name == valid);
+                        if !unchanged {
+                            action = Some(VirtualEditAction::Rename {
+                                id: edit_id,
+                                name: valid,
+                            });
+                        }
+                    }
+                    InlineEditTarget::CreateBlank => {
+                        action = Some(VirtualEditAction::CreateBlank { name: valid });
+                    }
+                    InlineEditTarget::DuplicateActive => {
+                        action = Some(VirtualEditAction::DuplicateActive { name: valid });
+                    }
                 }
             }
             Err(err) => {
@@ -868,7 +956,7 @@ mod tests {
         assert_eq!(run(Vec::new(), &mut ui_state).0, None);
         let (got, panel_rect, row_rect) = run(Vec::new(), &mut ui_state);
         assert_eq!(got, None);
-        assert_eq!(ui_state.renaming_edit_id, Some(edit2));
+        assert_eq!(ui_state.inline_edit, Some(InlineEditTarget::Rename(edit2)));
 
         // Rightmost 24×24 button is Cancel, immediately to its left (gap 4) is Save.
         let row_y = row_rect.center().y;
@@ -909,7 +997,7 @@ mod tests {
                 name: "Warm Look".to_string(),
             })
         );
-        assert_eq!(ui_state.renaming_edit_id, None);
+        assert_eq!(ui_state.inline_edit, None);
 
         // Now start rename again, change text, and click Cancel -> must discard without emitting Rename.
         ui_state.begin_rename(edit2, "Should Be Discarded");
@@ -919,6 +1007,111 @@ mod tests {
         let cancel_up = run(release(cancel_center), &mut ui_state).0;
         assert_eq!(cancel_down, None);
         assert_eq!(cancel_up, None);
-        assert_eq!(ui_state.renaming_edit_id, None);
+        assert_eq!(ui_state.inline_edit, None);
+    }
+
+    #[test]
+    fn inline_create_cancel_creates_nothing_and_save_emits_named_create() {
+        let sc = ImageSidecar::new();
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        ctx.all_styles_mut(|style| {
+            style.spacing.button_padding = egui::vec2(16.0, 8.0);
+        });
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut ui_state = VirtualEditUiState::default();
+
+        let run = |events: Vec<egui::Event>,
+                   state: &mut VirtualEditUiState|
+         -> (Option<VirtualEditAction>, egui::Rect) {
+            let mut got = None;
+            let mut row_rect = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::right("sidebar-right")
+                        .default_size(310.0)
+                        .min_size(240.0)
+                        .resizable(true)
+                        .show(ui, |ui| {
+                            let inner = ui.scope(|ui| {
+                                got = show_develop_bar(ui, Some(&sc), false, None, state);
+                            });
+                            row_rect = inner.response.rect;
+                        });
+                    egui::CentralPanel::default().show(ui, |_| {});
+                },
+            );
+            output.textures_delta.clear();
+            (got, row_rect)
+        };
+
+        let click = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let release = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // 1. Begin CreateBlank and click Cancel (×) -> emits None, creates nothing.
+        ui_state.begin_create(InlineEditTarget::CreateBlank, "Edit 2");
+        assert_eq!(run(Vec::new(), &mut ui_state).0, None);
+        let (_, row_rect) = run(Vec::new(), &mut ui_state);
+        let row_y = row_rect.center().y;
+        let cancel_center = egui::pos2(row_rect.max.x - 12.0, row_y);
+        let save_center = egui::pos2(row_rect.max.x - 24.0 - 4.0 - 12.0, row_y);
+
+        assert_eq!(run(click(cancel_center), &mut ui_state).0, None);
+        assert_eq!(run(release(cancel_center), &mut ui_state).0, None);
+        assert_eq!(ui_state.inline_edit, None);
+        assert_eq!(sc.edits.len(), 1);
+
+        // 2. Begin CreateBlank and click Save (✓) -> emits CreateBlank { name }.
+        ui_state.begin_create(InlineEditTarget::CreateBlank, "Moody B&W");
+        assert_eq!(run(Vec::new(), &mut ui_state).0, None);
+        assert_eq!(run(Vec::new(), &mut ui_state).0, None);
+        let got_down = run(click(save_center), &mut ui_state).0;
+        let got_up = run(release(save_center), &mut ui_state).0;
+        assert_eq!(
+            got_down.or(got_up),
+            Some(VirtualEditAction::CreateBlank {
+                name: "Moody B&W".to_string(),
+            })
+        );
+        assert_eq!(ui_state.inline_edit, None);
+
+        // 3. Begin DuplicateActive and press Escape -> emits None, creates nothing.
+        ui_state.begin_create(InlineEditTarget::DuplicateActive, "Default copy");
+        assert_eq!(run(Vec::new(), &mut ui_state).0, None);
+        assert_eq!(run(Vec::new(), &mut ui_state).0, None);
+        let esc = vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        assert_eq!(run(esc, &mut ui_state).0, None);
+        assert_eq!(ui_state.inline_edit, None);
     }
 }

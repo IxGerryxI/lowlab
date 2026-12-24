@@ -332,23 +332,23 @@ pub fn render_preview_into(
     )
 }
 
+/// Final encoded sRGB pixel payload produced for export (8-bit or 16-bit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportPixels {
+    Rgb8(Vec<u8>),
+    Rgb16(Vec<u16>),
+}
+
 /// Renders a full-resolution camera-linear RAW buffer through all 5 pipeline
-/// stages (`1 -> 2 -> 3 -> 4 -> 5 -> optional linear downscale -> sRGB`) for
-/// export, taking ownership of `image` so intermediate buffers are dropped
-/// immediately and peak RAM stays minimal on 45–60 MP sensors.
+/// stages (`1 -> 2 -> 3 -> 4 -> 5 -> optional linear downscale`) into working
+/// linear Rec.709/sRGB (`f32`), taking ownership of `image` so intermediate
+/// buffers are dropped immediately and peak RAM stays minimal on 45–60 MP
+/// sensors.
 ///
-/// Explicit color-space transitions:
-/// `camera-linear RGB (f32)`
-///   -> Step 1 (`Technical`: lens, blemish, crop/straighten in camera-linear RGB)
-///   -> Step 2 (`Normalization`: WB + color matrix -> working linear Rec.709/sRGB,
-///      exposure, dehaze, tone shaping, clarity/texture)
-///   -> Step 3 (`Color Grading`: preset ⊕ user in working linear Rec.709/sRGB)
-///   -> Step 4 (`Masks`: local adjustments in working linear Rec.709/sRGB)
-///   -> Step 5 (`Effects`: preset ⊕ user in working linear Rec.709/sRGB)
-///   -> Optional linear-light downscale (`max_long_edge`, never upscales)
-///   -> 8-bit sRGB output (`Vec<u8>`, `[width, height]`).
+/// Used by multi-format export so each Virtual Edit runs the 5-step pipeline
+/// once and can emit both 16-bit and 8-bit outputs from the same render.
 #[allow(clippy::too_many_arguments)]
-pub fn render_full_export_srgb(
+pub fn render_full_export_linear(
     mut image: LinearRgbImage,
     camera_wb: [f32; 3],
     color_matrix: &ColorMatrix,
@@ -356,7 +356,7 @@ pub fn render_full_export_srgb(
     adjustments: &AdjustmentState,
     max_long_edge: Option<u32>,
     sensor_clip: Option<[f32; 3]>,
-) -> (Vec<u8>, [usize; 2]) {
+) -> LinearRgbImage {
     if let Some(corrected) =
         apply_lens_correction(&image, &adjustments.technical.lens, lens_profile)
     {
@@ -391,10 +391,69 @@ pub fn render_full_export_srgb(
         }
     }
 
-    let size = [image.width, image.height];
-    let rgb8 = encode_srgb_preview(&image);
-    drop(image);
-    (rgb8, size)
+    image
+}
+
+/// Renders a full-resolution camera-linear RAW buffer through all 5 pipeline
+/// stages (`1 -> 2 -> 3 -> 4 -> 5 -> optional linear downscale -> sRGB`) for
+/// single-format export.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn render_full_export(
+    image: LinearRgbImage,
+    camera_wb: [f32; 3],
+    color_matrix: &ColorMatrix,
+    lens_profile: Option<&ResolvedLensProfile>,
+    adjustments: &AdjustmentState,
+    max_long_edge: Option<u32>,
+    sensor_clip: Option<[f32; 3]>,
+    output_16bit: bool,
+) -> (ExportPixels, [usize; 2]) {
+    let linear = render_full_export_linear(
+        image,
+        camera_wb,
+        color_matrix,
+        lens_profile,
+        adjustments,
+        max_long_edge,
+        sensor_clip,
+    );
+    let size = [linear.width, linear.height];
+    let pixels = if output_16bit {
+        ExportPixels::Rgb16(encode_srgb_u16(&linear))
+    } else {
+        ExportPixels::Rgb8(encode_srgb_preview(&linear))
+    };
+    drop(linear);
+    (pixels, size)
+}
+
+/// Convenience wrapper rendering a full-resolution export directly to 8-bit sRGB.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn render_full_export_srgb(
+    image: LinearRgbImage,
+    camera_wb: [f32; 3],
+    color_matrix: &ColorMatrix,
+    lens_profile: Option<&ResolvedLensProfile>,
+    adjustments: &AdjustmentState,
+    max_long_edge: Option<u32>,
+    sensor_clip: Option<[f32; 3]>,
+) -> (Vec<u8>, [usize; 2]) {
+    let (pixels, size) = render_full_export(
+        image,
+        camera_wb,
+        color_matrix,
+        lens_profile,
+        adjustments,
+        max_long_edge,
+        sensor_clip,
+        false,
+    );
+    match pixels {
+        ExportPixels::Rgb8(rgb8) => (rgb8, size),
+        ExportPixels::Rgb16(_) => unreachable!("output_16bit=false always returns Rgb8"),
+    }
 }
 
 /// Builds the shared post-Step-2 linear preview base (`<= PRESET_THUMB_MAX_EDGE`)
@@ -588,6 +647,49 @@ pub fn encode_srgb_preview(image: &LinearRgbImage) -> Vec<u8> {
     output
 }
 
+/// High-bit-depth export conversion: encodes a linear Rec.709/sRGB buffer
+/// directly to 16-bit sRGB (`0..=65535`, RGB packed, row-major) using the exact
+/// IEC 61966-2-1 transfer function without 8-bit quantization.
+pub fn encode_srgb_u16(image: &LinearRgbImage) -> Vec<u16> {
+    let width = image.width;
+    let height = image.height;
+    let row_stride = width * 3;
+    let mut output = vec![0u16; image.data.len()];
+    let src = &image.data;
+
+    for_each_row_band_mut(&mut output, height, row_stride, |start_row, band| {
+        let src_start = start_row * row_stride;
+        let src_band = &src[src_start..src_start + band.len()];
+        for (dst, &linear) in band.iter_mut().zip(src_band.iter()) {
+            *dst = linear_to_srgb_u16_component(linear);
+        }
+    });
+    output
+}
+
+/// Quantizes an already sRGB-encoded 16-bit buffer (`0..=65535`) down to 8-bit
+/// sRGB (`0..=255`) using exact rounding. Used by multi-format export so the
+/// large `f32` linear buffer can be dropped right after 16-bit encoding without
+/// ever holding `f32`, `u16`, and `u8` simultaneously.
+pub fn quantize_srgb_u16_to_u8(rgb16: &[u16], width: usize, height: usize) -> Vec<u8> {
+    let row_stride = width * 3;
+    let mut output = vec![0u8; rgb16.len()];
+    if width == 0 || height == 0 || rgb16.len() != height * row_stride {
+        for (dst, &v) in output.iter_mut().zip(rgb16.iter()) {
+            *dst = ((u32::from(v) * 255 + 32767) / 65535) as u8;
+        }
+        return output;
+    }
+    for_each_row_band_mut(&mut output, height, row_stride, |start_row, band| {
+        let src_start = start_row * row_stride;
+        let src_band = &rgb16[src_start..src_start + band.len()];
+        for (dst, &v) in band.iter_mut().zip(src_band.iter()) {
+            *dst = ((u32::from(v) * 255 + 32767) / 65535) as u8;
+        }
+    });
+    output
+}
+
 fn srgb_lut() -> &'static [u8; SRGB_LUT_STEPS + 1] {
     static LUT: OnceLock<[u8; SRGB_LUT_STEPS + 1]> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -600,16 +702,31 @@ fn srgb_lut() -> &'static [u8; SRGB_LUT_STEPS + 1] {
     })
 }
 
-/// Linear-light `[0, 1]` value to 8-bit sRGB, using the standard sRGB
-/// transfer function (IEC 61966-2-1).
-fn linear_to_srgb_component(linear: f32) -> u8 {
-    let clamped = linear.clamp(0.0, 1.0);
-    let encoded = if clamped <= 0.0031308 {
+/// Linear-light `[0, 1]` value to `[0, 1]` sRGB via IEC 61966-2-1 transfer.
+#[inline]
+fn linear_to_srgb_unit(linear: f32) -> f32 {
+    let clamped = if linear.is_finite() {
+        linear.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if clamped <= 0.0031308 {
         clamped * 12.92
     } else {
         1.055 * clamped.powf(1.0 / 2.4) - 0.055
-    };
-    (encoded * 255.0 + 0.5) as u8
+    }
+}
+
+/// Linear-light `[0, 1]` value to 8-bit sRGB, using the standard sRGB
+/// transfer function (IEC 61966-2-1).
+fn linear_to_srgb_component(linear: f32) -> u8 {
+    (linear_to_srgb_unit(linear) * 255.0 + 0.5) as u8
+}
+
+/// Linear-light `[0, 1]` value to 16-bit sRGB (`0..=65535`).
+#[inline]
+fn linear_to_srgb_u16_component(linear: f32) -> u16 {
+    (linear_to_srgb_unit(linear) * 65535.0 + 0.5) as u16
 }
 
 #[cfg(test)]
@@ -1005,5 +1122,102 @@ mod tests {
             Some([1.0; 3]),
         );
         assert!(sepia_rgb[0] > sepia_rgb[2], "expected warm sepia tint after collapse");
+    }
+
+    #[test]
+    fn encode_srgb_u16_preserves_endpoints_monotonicity_and_shadow_precision() {
+        assert_eq!(linear_to_srgb_u16_component(0.0), 0);
+        assert_eq!(linear_to_srgb_u16_component(1.0), 65535);
+        assert_eq!(linear_to_srgb_u16_component(-0.2), 0);
+        assert_eq!(linear_to_srgb_u16_component(2.5), 65535);
+        assert_eq!(linear_to_srgb_u16_component(f32::NAN), 0);
+
+        // Continuity across the piecewise boundary.
+        let below = linear_to_srgb_u16_component(0.0031308);
+        let above = linear_to_srgb_u16_component(0.0031309);
+        assert!(above >= below);
+        assert!(above - below <= 3);
+
+        // Distinct linear shadow steps that collapse to the same 8-bit code remain distinct in 16-bit.
+        let shadow_a = 0.0005f32;
+        let shadow_b = 0.0006f32;
+        assert_eq!(
+            linear_to_srgb_component(shadow_a),
+            linear_to_srgb_component(shadow_b)
+        );
+        assert!(linear_to_srgb_u16_component(shadow_b) > linear_to_srgb_u16_component(shadow_a));
+
+        let ramp = LinearRgbImage::new(
+            4,
+            1,
+            vec![0.0, 0.01, 0.18, 0.18, 0.5, 1.0, -0.1, 0.25, 1.5, 0.0, 0.5, 1.0],
+        )
+        .unwrap();
+        let u16_buf = encode_srgb_u16(&ramp);
+        let u8_buf = encode_srgb_preview(&ramp);
+        assert_eq!(u16_buf.len(), 12);
+        assert_eq!(u16_buf[0], 0);
+        assert_eq!(u16_buf[5], 65535);
+        // 16-bit quantized to 8-bit agrees within 1 LSB with 8-bit preview encoding.
+        for (&v16, &v8) in u16_buf.iter().zip(u8_buf.iter()) {
+            let quantized = ((u32::from(v16) * 255 + 32767) / 65535) as u8;
+            assert!(quantized.abs_diff(v8) <= 1);
+        }
+    }
+
+    #[test]
+    fn render_full_export_supports_both_8bit_and_16bit_outputs() {
+        let source = LinearRgbImage::new(
+            8,
+            6,
+            (0..(8 * 6 * 3))
+                .map(|i| (i as f32) / ((8 * 6 * 3) as f32))
+                .collect(),
+        )
+        .unwrap();
+        let adjustments = AdjustmentState::default();
+        let (p8, s8) = render_full_export(
+            source.clone(),
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            None,
+            &adjustments,
+            Some(4),
+            Some([1.0; 3]),
+            false,
+        );
+        let (p16, s16) = render_full_export(
+            source,
+            [1.0; 3],
+            &ColorMatrix::IDENTITY,
+            None,
+            &adjustments,
+            Some(4),
+            Some([1.0; 3]),
+            true,
+        );
+        assert_eq!(s8, [4, 3]);
+        assert_eq!(s16, [4, 3]);
+        match (p8, p16) {
+            (ExportPixels::Rgb8(b8), ExportPixels::Rgb16(b16)) => {
+                assert_eq!(b8.len(), 4 * 3 * 3);
+                assert_eq!(b16.len(), 4 * 3 * 3);
+                let q8 = quantize_srgb_u16_to_u8(&b16, 4, 3);
+                assert_eq!(q8.len(), b8.len());
+                for (&q, &direct) in q8.iter().zip(b8.iter()) {
+                    assert!(q.abs_diff(direct) <= 1);
+                }
+            }
+            _ => panic!("unexpected ExportPixels variants"),
+        }
+    }
+
+    #[test]
+    fn quantize_srgb_u16_to_u8_preserves_endpoints_and_monotonicity() {
+        let samples = vec![0u16, 128, 257, 32768, 65278, 65535];
+        let q = quantize_srgb_u16_to_u8(&samples, 2, 1);
+        assert_eq!(q[0], 0);
+        assert_eq!(q[5], 255);
+        assert!(q.windows(2).all(|w| w[1] >= w[0]));
     }
 }

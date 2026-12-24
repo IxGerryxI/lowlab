@@ -33,6 +33,7 @@ const MASK_OP_SUBTRACT: &[u8] = include_bytes!("../../assets/icons/mask-op-subtr
 const MASK_OP_INTERSECT: &[u8] = include_bytes!("../../assets/icons/mask-op-intersect.svg");
 const MAP_PIN: &[u8] = include_bytes!("../../assets/icons/map-pin.svg");
 const EDITED: &[u8] = include_bytes!("../../assets/icons/edited.svg");
+const TAG: &[u8] = include_bytes!("../../assets/icons/tag.svg");
 const ARROW_UP: &[u8] = include_bytes!("../../assets/icons/arrow-up.svg");
 const ARROW_DOWN: &[u8] = include_bytes!("../../assets/icons/arrow-down.svg");
 
@@ -190,16 +191,39 @@ pub fn close_button(ui: &mut egui::Ui) -> egui::Response {
 /// Highlighted forward stage-handoff button (`[ Cull → ]`, `[ Develop → ]`)
 /// shared across embedded stage bottom bars.
 pub fn handoff_button(ui: &mut egui::Ui, label: &str, enabled: bool, tooltip: &str) -> bool {
+    handoff_button_sized(ui, label, enabled, tooltip, 30.0, 15.0, 6.0, 14.0, 112.0)
+}
+
+/// Compact `24 px`-tall stage-handoff button with a crisp SVG right-chevron
+/// for the Library Readiness Strip (aligned with readiness pills and 3-dot menu).
+pub fn readiness_handoff_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    handoff_button_sized(ui, label, enabled, tooltip, 24.0, 13.0, 5.0, 10.0, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handoff_button_sized(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    tooltip: &str,
+    height: f32,
+    icon_size: f32,
+    gap: f32,
+    pad_x: f32,
+    min_width: f32,
+) -> bool {
     let font_id = egui::TextStyle::Button.resolve(ui.style());
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font_id, egui::Color32::WHITE);
-    let icon_size = 15.0;
-    let gap = 6.0;
-    let pad_x = 14.0;
     let size = egui::vec2(
-        (galley.size().x + gap + icon_size + pad_x * 2.0).max(112.0),
-        30.0,
+        (galley.size().x + gap + icon_size + pad_x * 2.0).max(min_width),
+        height,
     );
     let sense = if enabled {
         egui::Sense::click()
@@ -638,6 +662,26 @@ pub fn paint_edited_badge(ui: &mut egui::Ui, thumb_rect: egui::Rect) {
     svg_image("bytes://edited.svg", EDITED, egui::vec2(12.0, 12.0), tint).paint_at(ui, icon_rect);
 }
 
+/// Paints a compact, icon-only tag badge in the bottom-left badge cluster of a
+/// thumbnail rect at `left_x`, returning its `Rect` for optional hover tooltips.
+pub fn paint_tag_badge(ui: &mut egui::Ui, thumb_rect: egui::Rect, left_x: f32) -> egui::Rect {
+    let badge_size = 18.0;
+    let inset = 4.0;
+    let badge_rect = egui::Rect::from_min_size(
+        egui::pos2(left_x, thumb_rect.bottom() - badge_size - inset),
+        egui::vec2(badge_size, badge_size),
+    );
+    let fill = egui::Color32::from_rgba_unmultiplied(26, 18, 36, 210);
+    let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(175, 135, 235));
+    let tint = egui::Color32::from_rgb(205, 175, 250);
+    let painter = ui.painter();
+    painter.rect_filled(badge_rect, 4.0, fill);
+    painter.rect_stroke(badge_rect, 4.0, stroke, egui::StrokeKind::Inside);
+    let icon_rect = egui::Rect::from_center_size(badge_rect.center(), egui::vec2(12.0, 12.0));
+    svg_image("bytes://tag.svg", TAG, egui::vec2(12.0, 12.0), tint).paint_at(ui, icon_rect);
+    badge_rect
+}
+
 /// Paints a compact star-rating badge (`"4★"`) in the bottom-left corner of a
 /// thumbnail rect (opposite the bottom-right GPS pin badge). No-op for `0` or
 /// out-of-range ratings.
@@ -734,6 +778,21 @@ pub fn inline_close_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
         ui,
         "bytes://close.svg",
         CLOSE,
+        13.0,
+        egui::vec2(24.0, 24.0),
+        tint,
+        tooltip,
+    )
+}
+
+/// Compact `24×24` SVG plus button for inline add actions (zero `button_padding`
+/// inflation so sidebar rows never push resizable panels wider).
+pub fn inline_add_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let tint = ui.visuals().text_color();
+    compact_icon_button(
+        ui,
+        "bytes://mask-op-add.svg",
+        MASK_OP_ADD,
         13.0,
         egui::vec2(24.0, 24.0),
         tint,

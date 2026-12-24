@@ -99,6 +99,14 @@ impl PresetWorker {
         })
     }
 
+    /// Reloads all user Creative Presets, Export Presets, and IR Profiles from
+    /// disk off the UI thread.
+    pub fn reload(&self) {
+        let _ = self.requests.send(Request::LoadAll);
+        let _ = self.requests.send(Request::LoadExportPresets);
+        let _ = self.requests.send(Request::LoadIrProfiles);
+    }
+
     pub fn save(&self, name: String, color: ColorGradingState, effects: EffectsState) {
         let _ = self.requests.send(Request::Save {
             name,
@@ -251,5 +259,39 @@ fn worker_loop(requests: mpsc::Receiver<Request>, updates: mpsc::Sender<PresetUp
                 let _ = updates.send(PresetUpdate::IrProfileDeleted { id, result });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reload_emits_fresh_preset_snapshots() {
+        let worker = PresetWorker::spawn().expect("spawn preset worker");
+        let drain_cycle = |w: &PresetWorker| {
+            let mut got_creative = false;
+            let mut got_export = false;
+            let mut got_ir = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !(got_creative && got_export && got_ir) {
+                for upd in w.drain_updates() {
+                    match upd {
+                        PresetUpdate::Loaded { .. } => got_creative = true,
+                        PresetUpdate::ExportPresetsLoaded { .. } => got_export = true,
+                        PresetUpdate::IrProfilesLoaded { .. } => got_ir = true,
+                        _ => {}
+                    }
+                }
+                assert!(Instant::now() < deadline, "preset worker cycle timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Drain initial startup cycle, then trigger reload() and verify a second full cycle.
+        drain_cycle(&worker);
+        worker.reload();
+        drain_cycle(&worker);
     }
 }

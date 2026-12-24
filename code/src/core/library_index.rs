@@ -10,7 +10,7 @@
 //! - Corrupt or schema-mismatched cache DBs are automatically deleted and
 //!   recreated cleanly.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -23,16 +23,20 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, OptionalExtension};
 use uuid::Uuid;
 
+use crate::core::collections::CollectionRelocation;
+use crate::core::fingerprint::{self, ContentFingerprint};
 use crate::core::gps::GpsCoordinates;
 use crate::core::library_query::{
-    CullFlagFilter, EditedFilter, FileTypeFilter, GpsFilter, IndexScope, LibraryFilter,
+    unix_secs_to_ymd, CullFlagFilter, EditedFilter, FileTypeFilter, GpsFilter, IndexScope,
+    LibraryFilter, TagChoice, TagFilter, TagMatchMode, TimelineMonth, TimelineScope,
+    TimelineSummary, TimelineYear,
 };
 use crate::core::loader::{self, ImageMetadata};
 use crate::core::settings::{path_from_bytes, path_to_bytes, LibrarySort};
 use crate::core::sidecar::{self, CullFlag, GpsOverride, ImageSidecar, VirtualEditSummary};
 use crate::core::thumb_worker::{self, FileThumbData, ThumbImage};
 
-pub const INDEX_SCHEMA_VERSION: i64 = 3;
+pub const INDEX_SCHEMA_VERSION: i64 = 4;
 pub const DEFAULT_THUMB_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const THUMB_EVICT_WATERMARK_NUM: u64 = 85;
 const THUMB_EVICT_WATERMARK_DEN: u64 = 100;
@@ -52,6 +56,7 @@ CREATE TABLE images (
     filename_lower TEXT NOT NULL,
     file_size INTEGER NOT NULL,
     file_mtime_ns INTEGER NOT NULL,
+    content_hash BLOB,
     sidecar_size INTEGER,
     sidecar_mtime_ns INTEGER,
     is_raw INTEGER NOT NULL,
@@ -92,6 +97,16 @@ CREATE INDEX idx_images_sort_ts ON images (sort_timestamp DESC);
 CREATE INDEX idx_images_facets
     ON images (cull_flag, has_edits, edit_count, has_gps, effective_rating, is_raw);
 CREATE INDEX idx_images_camera_lens ON images (model, lens_name);
+CREATE INDEX idx_images_fingerprint ON images (file_size, content_hash);
+
+CREATE TABLE image_tags (
+    path BLOB NOT NULL REFERENCES images(path) ON DELETE CASCADE,
+    tag_lower TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (path, tag_lower)
+);
+
+CREATE INDEX idx_image_tags_lower ON image_tags (tag_lower, path);
 
 CREATE TABLE image_edits (
     path BLOB NOT NULL REFERENCES images(path) ON DELETE CASCADE,
@@ -201,6 +216,7 @@ pub struct SidecarIndexSummary {
     pub gps_override: Option<GpsOverride>,
     pub group_id: Option<Uuid>,
     pub group_cover: bool,
+    pub tags: Vec<String>,
 }
 
 impl SidecarIndexSummary {
@@ -217,6 +233,7 @@ impl SidecarIndexSummary {
             gps_override: sc.metadata.gps_override.clone(),
             group_id: sc.metadata.group_id,
             group_cover: sc.metadata.group_cover,
+            tags: sc.metadata.tags.clone(),
         }
     }
 
@@ -255,12 +272,28 @@ pub enum ActiveThumbLookup {
     Base(Option<ThumbImage>),
 }
 
+/// Input item for background static-Collection auto-healing & fingerprint backfill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionHealItem {
+    pub collection_id: i64,
+    pub path: PathBuf,
+    pub fingerprint: Option<ContentFingerprint>,
+}
+
+/// Output of `LibraryIndex::heal_collections`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CollectionHealOutcome {
+    pub relocations: Vec<CollectionRelocation>,
+    pub backfills: Vec<(PathBuf, ContentFingerprint)>,
+}
+
 /// Full indexed row written to `images`.
 #[derive(Clone, Debug)]
 pub struct IndexedImageWrite {
     pub path: PathBuf,
     pub root_path: PathBuf,
     pub file_stat: FileStat,
+    pub fingerprint: Option<ContentFingerprint>,
     pub sidecar_stat: Option<FileStat>,
     pub is_raw: bool,
     pub metadata: ImageMetadata,
@@ -286,6 +319,7 @@ pub struct IndexedImageRow {
     pub gps_override: Option<GpsOverride>,
     pub group_id: Option<Uuid>,
     pub group_cover: bool,
+    pub tags: Vec<String>,
     pub has_gps: bool,
     pub is_offline: bool,
 }
@@ -320,6 +354,7 @@ pub struct IndexQueryResult {
     pub readiness: IndexReadinessCounts,
     pub camera_choices: BTreeSet<String>,
     pub lens_choices: BTreeSet<String>,
+    pub tag_choices: Vec<TagChoice>,
     pub total_indexed_count: usize,
 }
 
@@ -329,6 +364,10 @@ pub struct IndexStats {
     pub indexed_photos: usize,
     pub cached_thumbnails: usize,
     pub thumb_bytes: u64,
+    pub base_thumbnails: usize,
+    pub base_thumb_bytes: u64,
+    pub edit_thumbnails: usize,
+    pub edit_thumb_bytes: u64,
     pub thumb_cap_bytes: u64,
     pub db_bytes: u64,
     pub db_path: Option<PathBuf>,
@@ -401,12 +440,15 @@ pub fn extract_for_index(
         gps_override: sidecar.gps_override.flatten(),
         group_id: sidecar.group_id.flatten(),
         group_cover: sidecar.group_cover.unwrap_or(false),
+        tags: sidecar.tags.unwrap_or_default(),
     };
+    let fingerprint = fingerprint::compute_partial_fingerprint(path).ok();
     let encoded_thumb = image.as_ref().and_then(encode_thumb_jpeg);
     let write = IndexedImageWrite {
         path: path.to_path_buf(),
         root_path: root_path.to_path_buf(),
         file_stat,
+        fingerprint,
         sidecar_stat,
         is_raw: loader::is_raw_path(path),
         metadata: meta,
@@ -514,8 +556,15 @@ impl LibraryIndex {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_thumb_cap_bytes(&mut self, max_bytes: u64) {
-        self.thumb_cap_bytes = max_bytes;
+    pub fn set_thumb_cap_bytes(&mut self, max_bytes: u64) {
+        self.thumb_cap_bytes = max_bytes.max(1);
+    }
+
+    /// Updates the thumbnail cache cap and immediately evicts excess LRU
+    /// thumbnails if current usage exceeds the new cap.
+    pub fn set_thumb_cap_and_evict(&mut self, max_bytes: u64) -> Result<usize, IndexError> {
+        self.thumb_cap_bytes = max_bytes.max(1);
+        self.evict_thumbnails_if_needed()
     }
 
     fn try_open_existing_or_create(path: &Path) -> Result<Connection, IndexError> {
@@ -534,6 +583,7 @@ impl LibraryIndex {
         // Quick structural sanity check on required tables.
         let _: i64 = conn.query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
         let _: i64 = conn.query_row("SELECT COUNT(*) FROM image_edits", [], |row| row.get(0))?;
+        let _: i64 = conn.query_row("SELECT COUNT(*) FROM image_tags", [], |row| row.get(0))?;
         let _: i64 = conn.query_row("SELECT COUNT(*) FROM thumbnails", [], |row| row.get(0))?;
         let _: i64 = conn.query_row("SELECT COUNT(*) FROM edit_thumbnails", [], |row| row.get(0))?;
         let _: i64 = conn.query_row("SELECT COUNT(*) FROM roots", [], |row| row.get(0))?;
@@ -697,7 +747,7 @@ impl LibraryIndex {
             let mut upsert_img = tx.prepare(
                 "INSERT INTO images (
                     path, root_path, parent_dir, filename_lower,
-                    file_size, file_mtime_ns, sidecar_size, sidecar_mtime_ns,
+                    file_size, file_mtime_ns, content_hash, sidecar_size, sidecar_mtime_ns,
                     is_raw, make, model, lens_make, lens_name, lens_spec,
                     captured_at, sort_timestamp, capture_tz_offset_secs,
                     embedded_rating, embedded_lat, embedded_lon, embedded_alt,
@@ -707,14 +757,14 @@ impl LibraryIndex {
                     effective_rating, has_gps, group_id, group_cover, indexed_at
                 ) VALUES (
                     ?1, ?2, ?3, ?4,
-                    ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13, ?14,
-                    ?15, ?16, ?17,
-                    ?18, ?19, ?20, ?21,
-                    ?22, ?23, ?24, ?25, ?26,
-                    ?27, ?28, ?29,
-                    ?30, ?31, ?32, ?33,
-                    ?34, ?35, ?36, ?37, ?38
+                    ?5, ?6, ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18,
+                    ?19, ?20, ?21, ?22,
+                    ?23, ?24, ?25, ?26, ?27,
+                    ?28, ?29, ?30,
+                    ?31, ?32, ?33, ?34,
+                    ?35, ?36, ?37, ?38, ?39
                 )
                 ON CONFLICT(path) DO UPDATE SET
                     root_path = excluded.root_path,
@@ -722,6 +772,7 @@ impl LibraryIndex {
                     filename_lower = excluded.filename_lower,
                     file_size = excluded.file_size,
                     file_mtime_ns = excluded.file_mtime_ns,
+                    content_hash = excluded.content_hash,
                     sidecar_size = excluded.sidecar_size,
                     sidecar_mtime_ns = excluded.sidecar_mtime_ns,
                     is_raw = excluded.is_raw,
@@ -759,6 +810,11 @@ impl LibraryIndex {
             let mut ins_edit = tx.prepare(
                 "INSERT INTO image_edits (path, edit_id, name, sort_order, is_active, is_edited)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let mut del_tags = tx.prepare("DELETE FROM image_tags WHERE path = ?1")?;
+            let mut ins_tag = tx.prepare(
+                "INSERT OR IGNORE INTO image_tags (path, tag_lower, tag)
+                 VALUES (?1, ?2, ?3)",
             )?;
             let mut upsert_thumb = tx.prepare(
                 "INSERT INTO thumbnails (path, width, height, jpeg, byte_len, last_accessed)
@@ -801,6 +857,7 @@ impl LibraryIndex {
                 let edit_count = item.sidecar.edit_count() as i64;
                 let active_edit_name = item.sidecar.active_edit_name();
                 let active_edit_id = item.sidecar.active_edit_id.map(|id| id.to_string());
+                let content_hash = item.fingerprint.map(|fp| fp.hash.as_slice().to_vec());
                 upsert_img.execute(params![
                     &path_bytes,
                     &root_bytes,
@@ -808,6 +865,7 @@ impl LibraryIndex {
                     &filename_lower,
                     item.file_stat.size,
                     item.file_stat.mtime_ns,
+                    content_hash.as_deref(),
                     item.sidecar_stat.map(|s| s.size),
                     item.sidecar_stat.map(|s| s.mtime_ns),
                     i64::from(item.is_raw),
@@ -853,6 +911,11 @@ impl LibraryIndex {
                             i64::from(edit.is_edited),
                         ])?;
                     }
+                }
+                del_tags.execute(params![&path_bytes])?;
+                for tag in &item.sidecar.tags {
+                    let lower = tag.to_lowercase();
+                    ins_tag.execute(params![&path_bytes, &lower, tag])?;
                 }
                 prune_deleted_edit_thumbs(&tx, &path_bytes, &item.sidecar.edits)?;
                 if let Some(t) = thumb {
@@ -991,6 +1054,17 @@ impl LibraryIndex {
                         i64::from(edit.is_active),
                         i64::from(edit.is_edited),
                     ])?;
+                }
+            }
+            tx.execute("DELETE FROM image_tags WHERE path = ?1", params![&path_bytes])?;
+            if !summary.tags.is_empty() {
+                let mut ins_tag = tx.prepare(
+                    "INSERT OR IGNORE INTO image_tags (path, tag_lower, tag)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                for tag in &summary.tags {
+                    let lower = tag.to_lowercase();
+                    ins_tag.execute(params![&path_bytes, &lower, tag])?;
                 }
             }
             prune_deleted_edit_thumbs(&tx, &path_bytes, &summary.edits)?;
@@ -1304,9 +1378,12 @@ impl LibraryIndex {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let cached_thumbnails =
-            (base_cnt.max(0) as usize).saturating_add(edit_cnt.max(0) as usize);
-        let thumb_bytes = (base_bytes.max(0) as u64).saturating_add(edit_bytes.max(0) as u64);
+        let base_thumbnails = base_cnt.max(0) as usize;
+        let base_thumb_bytes = base_bytes.max(0) as u64;
+        let edit_thumbnails = edit_cnt.max(0) as usize;
+        let edit_thumb_bytes = edit_bytes.max(0) as u64;
+        let cached_thumbnails = base_thumbnails.saturating_add(edit_thumbnails);
+        let thumb_bytes = base_thumb_bytes.saturating_add(edit_thumb_bytes);
         let db_bytes = self
             .db_path
             .as_deref()
@@ -1316,6 +1393,10 @@ impl LibraryIndex {
             indexed_photos,
             cached_thumbnails,
             thumb_bytes,
+            base_thumbnails,
+            base_thumb_bytes,
+            edit_thumbnails,
+            edit_thumb_bytes,
             thumb_cap_bytes: self.thumb_cap_bytes,
             db_bytes,
             db_path: self.db_path.clone(),
@@ -1323,16 +1404,243 @@ impl LibraryIndex {
         })
     }
 
+    /// Clears only cached base and rendered-edit thumbnails while preserving
+    /// indexed EXIF metadata, sidecar summaries, tags, edits, and roots.
+    pub fn clear_thumbnails(&mut self) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM edit_thumbnails", [])?;
+        tx.execute("DELETE FROM thumbnails", [])?;
+        tx.commit()?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
     pub fn clear_all(&mut self) -> Result<(), IndexError> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM edit_thumbnails", [])?;
         tx.execute("DELETE FROM thumbnails", [])?;
+        tx.execute("DELETE FROM image_tags", [])?;
         tx.execute("DELETE FROM image_edits", [])?;
         tx.execute("DELETE FROM images", [])?;
         tx.execute("UPDATE roots SET last_scanned_at = NULL", [])?;
         tx.commit()?;
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
+    }
+
+    /// Returns all distinct tags across the entire Library Index sorted by
+    /// frequency descending, then alphabetically (for global autocomplete).
+    pub fn list_all_tags(&self) -> Result<Vec<TagChoice>, IndexError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tag_lower, MIN(tag), COUNT(*) AS cnt
+             FROM image_tags
+             GROUP BY tag_lower
+             ORDER BY cnt DESC, tag_lower ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(TagChoice {
+                    tag_lower: row.get(0)?,
+                    tag: row.get(1)?,
+                    count: row.get::<_, i64>(2)?.max(0) as usize,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Computes Year -> Month (+ Undated) photo counts across all indexed photos
+    /// using local capture timestamps (`sort_timestamp + capture_tz_offset_secs`).
+    pub fn timeline_summary(&self) -> Result<TimelineSummary, IndexError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT sort_timestamp, capture_tz_offset_secs FROM images")?;
+        let mut year_months: BTreeMap<i32, BTreeMap<u32, usize>> = BTreeMap::new();
+        let mut undated_count = 0usize;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let ts: Option<i64> = row.get(0)?;
+            let tz: Option<i64> = row.get(1)?;
+            let Some(ts) = ts else {
+                undated_count += 1;
+                continue;
+            };
+            let local_ts = ts.saturating_add(tz.unwrap_or(0));
+            let (year, month, _) = unix_secs_to_ymd(local_ts);
+            *year_months
+                .entry(year)
+                .or_default()
+                .entry(month)
+                .or_insert(0) += 1;
+        }
+        let years = year_months
+            .into_iter()
+            .rev()
+            .map(|(year, months_map)| {
+                let months: Vec<TimelineMonth> = months_map
+                    .into_iter()
+                    .rev()
+                    .map(|(month, count)| TimelineMonth { month, count })
+                    .collect();
+                let count = months.iter().map(|m| m.count).sum();
+                TimelineYear {
+                    year,
+                    count,
+                    months,
+                }
+            })
+            .collect();
+        Ok(TimelineSummary {
+            years,
+            undated_count,
+        })
+    }
+
+    /// Looks up candidate `(source_path, fingerprint)` pairs against indexed
+    /// photos, returning `(source_path, existing_library_path)` for each match.
+    pub fn lookup_fingerprints(
+        &self,
+        items: &[(PathBuf, ContentFingerprint)],
+    ) -> Result<Vec<(PathBuf, PathBuf)>, IndexError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM images
+             WHERE file_size = ?1 AND content_hash = ?2
+             LIMIT 1",
+        )?;
+        let mut matches = Vec::new();
+        for (source, fp) in items {
+            let existing: Option<Vec<u8>> = stmt
+                .query_row(params![fp.file_size, fp.hash.as_slice()], |row| row.get(0))
+                .optional()?;
+            if let Some(existing_bytes) = existing {
+                let existing_path = path_from_bytes(existing_bytes);
+                if existing_path != *source {
+                    matches.push((source.clone(), existing_path));
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Returns the full set of indexed `(file_size, content_hash)` fingerprints
+    /// for race-free Import worker duplicate skipping.
+    pub fn all_fingerprints(&self) -> Result<HashSet<ContentFingerprint>, IndexError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_size, content_hash FROM images WHERE content_hash IS NOT NULL",
+        )?;
+        let mut set = HashSet::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let size: i64 = row.get(0)?;
+            let hash_blob: Vec<u8> = row.get(1)?;
+            if let Some(fp) = ContentFingerprint::from_db(Some(size), Some(&hash_blob)) {
+                set.insert(fp);
+            }
+        }
+        Ok(set)
+    }
+
+    /// Inspects static Collection entries against the Library Index to:
+    /// 1. Backfill missing `(file_size, content_hash)` fingerprints for online
+    ///    indexed paths.
+    /// 2. Relocate missing paths when an online unique fingerprint match exists
+    ///    (tie-breaking on identical filename when multiple copies exist; never
+    ///    touching paths under offline roots or genuinely ambiguous copies).
+    pub fn heal_collections(
+        &self,
+        items: &[CollectionHealItem],
+    ) -> Result<CollectionHealOutcome, IndexError> {
+        if items.is_empty() {
+            return Ok(CollectionHealOutcome::default());
+        }
+        let offline_roots = self.offline_roots()?;
+        let mut path_lookup = self.conn.prepare(
+            "SELECT file_size, content_hash FROM images WHERE path = ?1",
+        )?;
+        let mut fp_lookup = self.conn.prepare(
+            "SELECT i.path
+             FROM images i
+             LEFT JOIN roots r ON r.path = i.root_path
+             WHERE i.file_size = ?1
+               AND i.content_hash = ?2
+               AND COALESCE(r.is_online, 1) != 0",
+        )?;
+
+        let mut outcome = CollectionHealOutcome::default();
+        let mut backfilled_paths = HashSet::new();
+
+        for item in items {
+            let existing: Option<(i64, Option<Vec<u8>>)> = path_lookup
+                .query_row(params![path_to_bytes(&item.path)], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+
+            if let Some((size, hash_blob)) = existing {
+                if item.fingerprint.is_none() {
+                    if let Some(fp) = ContentFingerprint::from_db(Some(size), hash_blob.as_deref())
+                    {
+                        if backfilled_paths.insert(item.path.clone()) {
+                            outcome.backfills.push((item.path.clone(), fp));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Never relocate a path belonging to a currently offline root.
+            if offline_roots.iter().any(|root| item.path.starts_with(root)) {
+                continue;
+            }
+            // If the file still exists on disk (e.g. outside roots or not crawled yet), leave it alone.
+            if item.path.is_file() {
+                continue;
+            }
+
+            let Some(fp) = item.fingerprint else {
+                continue;
+            };
+
+            let candidates: Vec<PathBuf> = fp_lookup
+                .query_map(params![fp.file_size, fp.hash.as_slice()], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })?
+                .map(|res| res.map(path_from_bytes))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let chosen = if candidates.len() == 1 {
+                Some(candidates[0].clone())
+            } else if candidates.len() > 1 {
+                let target_name = item.path.file_name();
+                let mut name_matches: Vec<PathBuf> = candidates
+                    .into_iter()
+                    .filter(|c| c.file_name() == target_name && target_name.is_some())
+                    .collect();
+                if name_matches.len() == 1 {
+                    name_matches.pop()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(new_path) = chosen {
+                if new_path != item.path {
+                    outcome.relocations.push(CollectionRelocation {
+                        collection_id: item.collection_id,
+                        old_path: item.path.clone(),
+                        new_path,
+                        fingerprint: fp,
+                    });
+                }
+            }
+        }
+
+        Ok(outcome)
     }
 
     /// Evaluates `scope` + `filter` + `sort` against SQLite, also returning
@@ -1395,6 +1703,20 @@ impl LibraryIndex {
                     );
                 }
             }
+            IndexScope::Timeline(timeline) => match timeline {
+                TimelineScope::Undated => {
+                    scope_clauses.push("i.sort_timestamp IS NULL".to_string());
+                }
+                TimelineScope::Year(_) | TimelineScope::Month { .. } => {
+                    if let Some((min_ts, max_ts)) = timeline.resolve_bounds() {
+                        scope_clauses.push(
+                            "i.sort_timestamp IS NOT NULL AND (i.sort_timestamp + COALESCE(i.capture_tz_offset_secs, 0)) >= ? AND (i.sort_timestamp + COALESCE(i.capture_tz_offset_secs, 0)) <= ?".to_string(),
+                        );
+                        scope_params.push(SqlValue::Integer(min_ts));
+                        scope_params.push(SqlValue::Integer(max_ts));
+                    }
+                }
+            },
         }
 
         let scope_where = if scope_clauses.is_empty() {
@@ -1467,6 +1789,27 @@ impl LibraryIndex {
             }
         }
 
+        let mut tag_choices = Vec::new();
+        {
+            let tag_sql = format!(
+                "SELECT t.tag_lower, MIN(t.tag), COUNT(*) AS cnt
+                 FROM image_tags t
+                 INNER JOIN images i ON i.path = t.path
+                 WHERE {scope_where}
+                 GROUP BY t.tag_lower
+                 ORDER BY cnt DESC, t.tag_lower ASC"
+            );
+            let mut stmt = self.conn.prepare(&tag_sql)?;
+            let mut rows = stmt.query(params_from_iter(scope_params.iter()))?;
+            while let Some(row) = rows.next()? {
+                tag_choices.push(TagChoice {
+                    tag_lower: row.get(0)?,
+                    tag: row.get(1)?,
+                    count: row.get::<_, i64>(2)?.max(0) as usize,
+                });
+            }
+        }
+
         // 3. Filtered + sorted rows.
         let mut where_clauses = scope_clauses;
         let mut query_params = scope_params;
@@ -1531,6 +1874,7 @@ impl LibraryIndex {
         drop(db_rows);
         drop(stmt);
         self.hydrate_multi_edits(&mut rows)?;
+        self.hydrate_tags(&mut rows)?;
 
         Ok(IndexQueryResult {
             rows,
@@ -1538,8 +1882,43 @@ impl LibraryIndex {
             readiness,
             camera_choices,
             lens_choices,
+            tag_choices,
             total_indexed_count,
         })
+    }
+
+    /// Loads `image_tags` rows in batched SQL queries for returned rows.
+    fn hydrate_tags(&self, rows: &mut [IndexedImageRow]) -> Result<(), IndexError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut tags_by_path: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for chunk in rows.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT path, tag
+                 FROM image_tags
+                 WHERE path IN ({placeholders})
+                 ORDER BY path ASC, rowid ASC"
+            );
+            let params: Vec<SqlValue> = chunk
+                .iter()
+                .map(|r| SqlValue::Blob(path_to_bytes(&r.path)))
+                .collect();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut db_rows = stmt.query(params_from_iter(params.iter()))?;
+            while let Some(row) = db_rows.next()? {
+                let path = path_from_bytes(row.get::<_, Vec<u8>>(0)?);
+                let tag: String = row.get(1)?;
+                tags_by_path.entry(path).or_default().push(tag);
+            }
+        }
+        for row in rows {
+            if let Some(tags) = tags_by_path.remove(&row.path) {
+                row.tags = tags;
+            }
+        }
+        Ok(())
     }
 
     /// Loads `image_edits` rows in batched SQL queries only for returned rows
@@ -1610,6 +1989,7 @@ impl LibraryIndex {
         let mut readiness = IndexReadinessCounts::default();
         let mut camera_choices = BTreeSet::new();
         let mut lens_choices = BTreeSet::new();
+        let mut tag_map: HashMap<String, (String, usize)> = HashMap::new();
         let mut offline_paths = HashSet::new();
         for chunk in paths.chunks(900) {
             let partial = self.query_scope(
@@ -1629,9 +2009,28 @@ impl LibraryIndex {
             readiness.with_gps += partial.readiness.with_gps;
             camera_choices.extend(partial.camera_choices);
             lens_choices.extend(partial.lens_choices);
+            for tc in partial.tag_choices {
+                tag_map
+                    .entry(tc.tag_lower)
+                    .and_modify(|(_, count)| *count += tc.count)
+                    .or_insert((tc.tag, tc.count));
+            }
             offline_paths.extend(partial.offline_paths);
             all_rows.extend(partial.rows);
         }
+        let mut tag_choices: Vec<TagChoice> = tag_map
+            .into_iter()
+            .map(|(tag_lower, (tag, count))| TagChoice {
+                tag,
+                tag_lower,
+                count,
+            })
+            .collect();
+        tag_choices.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.tag_lower.cmp(&b.tag_lower))
+        });
         sort_rows_in_memory(&mut all_rows, sort, sort_asc);
         Ok(IndexQueryResult {
             rows: all_rows,
@@ -1639,6 +2038,7 @@ impl LibraryIndex {
             readiness,
             camera_choices,
             lens_choices,
+            tag_choices,
             total_indexed_count,
         })
     }
@@ -1736,8 +2136,12 @@ fn append_filter_clauses(
 ) {
     if let Some(query) = filter.normalized_filename_query() {
         let escaped = escape_like_pattern(&query);
-        clauses.push("i.filename_lower LIKE ? ESCAPE '\\'".to_string());
-        params.push(SqlValue::Text(format!("%{escaped}%")));
+        let pattern = format!("%{escaped}%");
+        clauses.push(
+            "(i.filename_lower LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM image_tags t WHERE t.path = i.path AND t.tag_lower LIKE ? ESCAPE '\\'))".to_string(),
+        );
+        params.push(SqlValue::Text(pattern.clone()));
+        params.push(SqlValue::Text(pattern));
     }
     match filter.file_type {
         FileTypeFilter::Any => {}
@@ -1769,6 +2173,10 @@ fn append_filter_clauses(
         clauses.push("i.effective_rating IS NOT NULL AND i.effective_rating >= ?".to_string());
         params.push(SqlValue::Integer(i64::from(min_rating)));
     }
+    if let Some(max_rating) = filter.maximum_rating {
+        clauses.push("COALESCE(i.effective_rating, 0) <= ?".to_string());
+        params.push(SqlValue::Integer(i64::from(max_rating)));
+    }
     let (min_ts, max_ts) = filter.date_range.resolve_bounds(now_secs);
     if let Some(min) = min_ts {
         clauses.push("i.sort_timestamp IS NOT NULL AND i.sort_timestamp >= ?".to_string());
@@ -1777,6 +2185,38 @@ fn append_filter_clauses(
     if let Some(max) = max_ts {
         clauses.push("i.sort_timestamp IS NOT NULL AND i.sort_timestamp <= ?".to_string());
         params.push(SqlValue::Integer(max));
+    }
+    match &filter.tag_filter {
+        TagFilter::Any => {}
+        TagFilter::Untagged => {
+            clauses.push(
+                "NOT EXISTS (SELECT 1 FROM image_tags t WHERE t.path = i.path)".to_string(),
+            );
+        }
+        TagFilter::Tags { mode, .. } => {
+            let wanted = filter.tag_filter.normalized_tags_lower();
+            if !wanted.is_empty() {
+                match mode {
+                    TagMatchMode::All => {
+                        for tag_lower in wanted {
+                            clauses.push(
+                                "EXISTS (SELECT 1 FROM image_tags t WHERE t.path = i.path AND t.tag_lower = ?)".to_string(),
+                            );
+                            params.push(SqlValue::Text(tag_lower));
+                        }
+                    }
+                    TagMatchMode::Any => {
+                        let placeholders = vec!["?"; wanted.len()].join(", ");
+                        clauses.push(format!(
+                            "EXISTS (SELECT 1 FROM image_tags t WHERE t.path = i.path AND t.tag_lower IN ({placeholders}))"
+                        ));
+                        for tag_lower in wanted {
+                            params.push(SqlValue::Text(tag_lower));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1929,6 +2369,7 @@ fn decode_indexed_row(row: &rusqlite::Row<'_>) -> Result<IndexedImageRow, rusqli
         gps_override,
         group_id,
         group_cover,
+        tags: Vec::new(),
         has_gps,
         is_offline: !is_online,
     })
@@ -2063,6 +2504,7 @@ mod tests {
                 size: 1024,
                 mtime_ns: 100,
             },
+            fingerprint: None,
             sidecar_stat: None,
             is_raw,
             metadata: ImageMetadata {
@@ -2089,6 +2531,7 @@ mod tests {
                 gps_override: None,
                 group_id: None,
                 group_cover: false,
+                tags: Vec::new(),
             },
             indexed_at: 1_700_000_000,
         }
@@ -2229,10 +2672,12 @@ mod tests {
                     camera: Some("Nikon Z 8".to_string()),
                     lens: Some("35mm f/1.8".to_string()),
                     minimum_rating: Some(4),
+                    maximum_rating: Some(5),
                     date_range: DateRangeFilter::Custom {
                         from: Some("2026-01-01".to_string()),
                         to: Some("2026-05-01".to_string()),
                     },
+                    tag_filter: TagFilter::Any,
                 },
                 LibrarySort::Rating,
                 false,
@@ -2244,6 +2689,140 @@ mod tests {
         // Readiness counts stay unfiltered over the full AllPhotos scope!
         assert_eq!(filtered.readiness.total_images, 3);
         assert_eq!(filtered.total_indexed_count, 3);
+    }
+
+    #[test]
+    fn maximum_rating_and_rating_range_queries_work() {
+        let mut idx = LibraryIndex::open_in_memory().unwrap();
+        idx.sync_roots(&[PathBuf::from("/photos")]).unwrap();
+        let now = ymd_to_unix_secs(2026, 12, 21).unwrap();
+        idx.upsert_batch(&[
+            (
+                sample_write(
+                    "/photos/unrated.nef",
+                    "/photos",
+                    true,
+                    "Z 8",
+                    "35mm",
+                    Some(now),
+                    CullFlag::None,
+                    None,
+                    false,
+                    None,
+                ),
+                None,
+            ),
+            (
+                sample_write(
+                    "/photos/one.nef",
+                    "/photos",
+                    true,
+                    "Z 8",
+                    "35mm",
+                    Some(now),
+                    CullFlag::None,
+                    Some(1),
+                    false,
+                    None,
+                ),
+                None,
+            ),
+            (
+                sample_write(
+                    "/photos/three.nef",
+                    "/photos",
+                    true,
+                    "Z 8",
+                    "35mm",
+                    Some(now),
+                    CullFlag::None,
+                    Some(3),
+                    false,
+                    None,
+                ),
+                None,
+            ),
+            (
+                sample_write(
+                    "/photos/five.nef",
+                    "/photos",
+                    true,
+                    "Z 8",
+                    "35mm",
+                    Some(now),
+                    CullFlag::None,
+                    Some(5),
+                    false,
+                    None,
+                ),
+                None,
+            ),
+        ])
+        .unwrap();
+
+        // Max rating = 0 matches unrated photos only.
+        let unrated_only = idx
+            .query_scope(
+                &IndexScope::AllPhotos,
+                &LibraryFilter {
+                    maximum_rating: Some(0),
+                    ..LibraryFilter::default()
+                },
+                LibrarySort::Filename,
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(unrated_only.rows.len(), 1);
+        assert_eq!(unrated_only.rows[0].path, PathBuf::from("/photos/unrated.nef"));
+
+        // Max rating = 3 includes unrated + 1★ + 3★ (excludes 5★).
+        let up_to_three = idx
+            .query_scope(
+                &IndexScope::AllPhotos,
+                &LibraryFilter {
+                    maximum_rating: Some(3),
+                    ..LibraryFilter::default()
+                },
+                LibrarySort::Filename,
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(up_to_three.rows.len(), 3);
+
+        // Min 1 + Max 3 excludes unrated and 5★ (matches 1★ and 3★).
+        let one_to_three = idx
+            .query_scope(
+                &IndexScope::AllPhotos,
+                &LibraryFilter {
+                    minimum_rating: Some(1),
+                    maximum_rating: Some(3),
+                    ..LibraryFilter::default()
+                },
+                LibrarySort::Filename,
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(one_to_three.rows.len(), 2);
+
+        // Min 3 + Max 3 matches exact 3★ only.
+        let exact_three = idx
+            .query_scope(
+                &IndexScope::AllPhotos,
+                &LibraryFilter {
+                    minimum_rating: Some(3),
+                    maximum_rating: Some(3),
+                    ..LibraryFilter::default()
+                },
+                LibrarySort::Filename,
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(exact_three.rows.len(), 1);
+        assert_eq!(exact_three.rows[0].path, PathBuf::from("/photos/three.nef"));
     }
 
     #[test]
@@ -2290,6 +2869,7 @@ mod tests {
                     }),
                     group_id: None,
                     group_cover: false,
+                    tags: Vec::new(),
                 },
             )
             .unwrap();
@@ -2651,5 +3231,298 @@ mod tests {
             idx.load_active_thumbnail(&p, 1006).unwrap(),
             ActiveThumbLookup::Base(Some(_))
         ));
+    }
+
+    #[test]
+    fn tags_timeline_fingerprints_and_collection_healing_work_end_to_end() {
+        let mut idx = LibraryIndex::open_in_memory().unwrap();
+        let root_a = PathBuf::from("/photos/root_a");
+        let root_offline = PathBuf::from("/photos/offline_usb");
+        idx.sync_roots(&[root_a.clone(), root_offline.clone()]).unwrap();
+        idx.set_root_online(&root_a, true, Some(1000)).unwrap();
+        idx.set_root_online(&root_offline, false, Some(1000)).unwrap();
+
+        let fp1 = ContentFingerprint {
+            file_size: 4096,
+            hash: [0x11; 32],
+        };
+        let fp2 = ContentFingerprint {
+            file_size: 8192,
+            hash: [0x22; 32],
+        };
+        let fp_dup = ContentFingerprint {
+            file_size: 2048,
+            hash: [0x33; 32],
+        };
+
+        // 2026-12-31 23:30 UTC + 2h TZ offset -> 2027-01-01 local!
+        let mut w1 = sample_write(
+            "/photos/root_a/moved/DSC_0001.NEF",
+            "/photos/root_a",
+            true,
+            "Z 8",
+            "35mm",
+            Some(ymd_to_unix_secs(2026, 12, 31).unwrap() + 23 * 3600 + 1800),
+            CullFlag::Green,
+            Some(5),
+            false,
+            None,
+        );
+        w1.metadata.capture_tz_offset_secs = Some(7200);
+        w1.file_stat.size = fp1.file_size;
+        w1.fingerprint = Some(fp1);
+        w1.sidecar.tags = vec!["Infrared".to_string(), "720nm".to_string()];
+
+        let mut w2 = sample_write(
+            "/photos/root_a/DSC_0002.NEF",
+            "/photos/root_a",
+            true,
+            "Z 8",
+            "35mm",
+            Some(ymd_to_unix_secs(2026, 6, 15).unwrap() + 3600),
+            CullFlag::None,
+            None,
+            false,
+            None,
+        );
+        w2.file_stat.size = fp2.file_size;
+        w2.fingerprint = Some(fp2);
+        w2.sidecar.tags = vec!["infrared".to_string()];
+
+        let mut w3 = sample_write(
+            "/photos/root_a/undated.jpg",
+            "/photos/root_a",
+            false,
+            "Z 8",
+            "35mm",
+            None,
+            CullFlag::None,
+            None,
+            false,
+            None,
+        );
+        w3.file_stat.size = fp_dup.file_size;
+        w3.fingerprint = Some(fp_dup);
+
+        let mut w4 = sample_write(
+            "/photos/root_a/copy/same_name.jpg",
+            "/photos/root_a",
+            false,
+            "Z 8",
+            "35mm",
+            None,
+            CullFlag::None,
+            None,
+            false,
+            None,
+        );
+        w4.file_stat.size = fp_dup.file_size;
+        w4.fingerprint = Some(fp_dup);
+
+        idx.upsert_batch(&[(w1, None), (w2, None), (w3, None), (w4, None)])
+            .unwrap();
+
+        // 1. Tag filtering (All / Any / Untagged) + unified search + choices.
+        let all_tags = idx.list_all_tags().unwrap();
+        assert_eq!(all_tags.len(), 2);
+        assert_eq!(all_tags[0].tag_lower, "infrared");
+        assert_eq!(all_tags[0].count, 2);
+
+        let q_all = idx
+            .query_scope(
+                &IndexScope::AllPhotos,
+                &LibraryFilter {
+                    tag_filter: TagFilter::Tags {
+                        mode: TagMatchMode::All,
+                        tags: vec!["infrared".to_string(), "720nm".to_string()],
+                    },
+                    ..LibraryFilter::default()
+                },
+                LibrarySort::Filename,
+                true,
+                1_800_000_000,
+            )
+            .unwrap();
+        assert_eq!(q_all.rows.len(), 1);
+        assert_eq!(q_all.rows[0].tags, vec!["Infrared", "720nm"]);
+
+        let q_untagged = idx
+            .query_scope(
+                &IndexScope::AllPhotos,
+                &LibraryFilter {
+                    tag_filter: TagFilter::Untagged,
+                    ..LibraryFilter::default()
+                },
+                LibrarySort::Filename,
+                true,
+                1_800_000_000,
+            )
+            .unwrap();
+        assert_eq!(q_untagged.rows.len(), 2);
+
+        let q_search_tag = idx
+            .query_scope(
+                &IndexScope::AllPhotos,
+                &LibraryFilter {
+                    filename_query: "720nm".to_string(),
+                    ..LibraryFilter::default()
+                },
+                LibrarySort::Filename,
+                true,
+                1_800_000_000,
+            )
+            .unwrap();
+        assert_eq!(q_search_tag.rows.len(), 1);
+
+        // 2. Timeline summary (respects local TZ offset + Undated bucket).
+        let timeline = idx.timeline_summary().unwrap();
+        assert_eq!(timeline.undated_count, 2);
+        assert_eq!(timeline.years.len(), 2);
+        assert_eq!(timeline.years[0].year, 2027);
+        assert_eq!(timeline.years[0].months, vec![TimelineMonth { month: 1, count: 1 }]);
+        assert_eq!(timeline.years[1].year, 2026);
+        assert_eq!(timeline.years[1].months, vec![TimelineMonth { month: 6, count: 1 }]);
+
+        let q_jan2027 = idx
+            .query_scope(
+                &IndexScope::Timeline(TimelineScope::Month { year: 2027, month: 1 }),
+                &LibraryFilter::default(),
+                LibrarySort::Filename,
+                true,
+                1_800_000_000,
+            )
+            .unwrap();
+        assert_eq!(q_jan2027.rows.len(), 1);
+
+        let q_undated = idx
+            .query_scope(
+                &IndexScope::Timeline(TimelineScope::Undated),
+                &LibraryFilter::default(),
+                LibrarySort::Filename,
+                true,
+                1_800_000_000,
+            )
+            .unwrap();
+        assert_eq!(q_undated.rows.len(), 2);
+
+        // 3. Fingerprint lookup + Collection auto-healing.
+        let matches = idx
+            .lookup_fingerprints(&[(PathBuf::from("/media/sd/DSC_0001.NEF"), fp1)])
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].1, PathBuf::from("/photos/root_a/moved/DSC_0001.NEF"));
+
+        let heal = idx
+            .heal_collections(&[
+                // Unique match -> auto-heal
+                CollectionHealItem {
+                    collection_id: 1,
+                    path: PathBuf::from("/photos/root_a/old/DSC_0001.NEF"),
+                    fingerprint: Some(fp1),
+                },
+                // Existing online photo lacking stored fingerprint -> backfill
+                CollectionHealItem {
+                    collection_id: 1,
+                    path: PathBuf::from("/photos/root_a/DSC_0002.NEF"),
+                    fingerprint: None,
+                },
+                // Multiple copies, filename tie-break resolves uniquely -> auto-heal
+                CollectionHealItem {
+                    collection_id: 2,
+                    path: PathBuf::from("/photos/root_a/old/same_name.jpg"),
+                    fingerprint: Some(fp_dup),
+                },
+                // Multiple copies, different filename -> ambiguous, do not guess
+                CollectionHealItem {
+                    collection_id: 2,
+                    path: PathBuf::from("/photos/root_a/old/other_name.jpg"),
+                    fingerprint: Some(fp_dup),
+                },
+                // Offline root path -> never relocate
+                CollectionHealItem {
+                    collection_id: 3,
+                    path: PathBuf::from("/photos/offline_usb/DSC_0001.NEF"),
+                    fingerprint: Some(fp1),
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(heal.backfills, vec![(PathBuf::from("/photos/root_a/DSC_0002.NEF"), fp2)]);
+        assert_eq!(heal.relocations.len(), 2);
+        assert_eq!(heal.relocations[0].new_path, PathBuf::from("/photos/root_a/moved/DSC_0001.NEF"));
+        assert_eq!(heal.relocations[1].new_path, PathBuf::from("/photos/root_a/copy/same_name.jpg"));
+    }
+
+    #[test]
+    fn stats_breakdown_dynamic_cap_eviction_and_clear_thumbnails_preserve_index() {
+        let mut idx = LibraryIndex::open_in_memory().unwrap();
+        let root = PathBuf::from("/photos");
+        idx.sync_roots(std::slice::from_ref(&root)).unwrap();
+
+        let thumb = ThumbImage {
+            rgb8: vec![120u8; 16 * 16 * 3],
+            size: [16, 16],
+        };
+        let encoded = encode_thumb_jpeg(&thumb).unwrap();
+        let edit_id = Uuid::new_v4();
+
+        for i in 0..3 {
+            let path = format!("/photos/p{i}.NEF");
+            let mut w = sample_write(
+                &path,
+                "/photos",
+                true,
+                "Z 8",
+                "35mm",
+                Some(100 + i),
+                CullFlag::None,
+                Some(4),
+                true,
+                None,
+            );
+            w.sidecar.tags = vec!["Landscape".to_string()];
+            w.sidecar.active_edit_id = Some(edit_id);
+            w.sidecar.active_edit_is_edited = true;
+            w.sidecar.active_edit_hash = 42;
+            w.sidecar.edits = vec![VirtualEditSummary {
+                id: edit_id,
+                name: "Default".to_string(),
+                is_active: true,
+                is_edited: true,
+            }];
+            idx.upsert_batch(&[(w, Some(encoded.clone()))]).unwrap();
+            idx.store_edit_thumbnail(Path::new(&path), edit_id, 42, &encoded, 2000 + i)
+                .unwrap();
+        }
+
+        let stats = idx.stats().unwrap();
+        assert_eq!(stats.indexed_photos, 3);
+        assert_eq!(stats.base_thumbnails, 3);
+        assert_eq!(stats.edit_thumbnails, 3);
+        assert_eq!(stats.cached_thumbnails, 6);
+        assert_eq!(
+            stats.thumb_bytes,
+            stats.base_thumb_bytes + stats.edit_thumb_bytes
+        );
+        assert!(stats.base_thumb_bytes > 0 && stats.edit_thumb_bytes > 0);
+
+        // Lowering cap evicts excess LRU thumbnails immediately.
+        let one_thumb_bytes = encoded.jpeg.len() as u64;
+        let evicted = idx
+            .set_thumb_cap_and_evict(one_thumb_bytes * 2 + 8)
+            .unwrap();
+        assert!(evicted >= 4, "expected >=4 LRU evictions, got {evicted}");
+        let after_cap = idx.stats().unwrap();
+        assert!(after_cap.cached_thumbnails <= 2);
+
+        // Clearing thumbnails drops both thumbnail tables but keeps images, tags, and edits.
+        idx.clear_thumbnails().unwrap();
+        let cleared = idx.stats().unwrap();
+        assert_eq!(cleared.indexed_photos, 3);
+        assert_eq!(cleared.cached_thumbnails, 0);
+        assert_eq!(cleared.base_thumbnails, 0);
+        assert_eq!(cleared.edit_thumbnails, 0);
+        assert_eq!(cleared.thumb_bytes, 0);
+        assert_eq!(idx.list_all_tags().unwrap().len(), 1);
     }
 }

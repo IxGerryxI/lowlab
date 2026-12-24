@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::core::fingerprint::ContentFingerprint;
 use crate::core::fs_watch::MountWatcher;
 use crate::core::import::{self, ImportMode, ImportSettings};
+use crate::core::index_worker::IndexHandle;
 use crate::core::loader;
 use crate::core::thumb_worker::{ListingOptions, ThumbResponse, ThumbWorker};
 use crate::ui::folder_tree::{self, FolderTreeAction, TreeKind, TreeSelection, TreeState};
@@ -115,10 +117,19 @@ pub struct ImportWorkspace {
     include_subfolders: bool,
     /// Whether the source grid restricts to camera RAW files only.
     raw_only: bool,
+    /// Whether cross-folder duplicates already in the Library Index are
+    /// excluded from "Select all" and skipped during import.
+    skip_duplicates: bool,
     /// Selected files across visited folders.
     selected: HashSet<PathBuf>,
     /// Session thumbnail cache: path -> texture (`None` = no preview possible).
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// Detected cross-folder Library duplicates (`source_path -> existing_library_path`).
+    duplicate_matches: HashMap<PathBuf, PathBuf>,
+    /// Fingerprints computed by `ThumbWorker` awaiting batched lookup on `IndexWorker`.
+    pending_fp_lookups: Vec<(PathBuf, ContentFingerprint)>,
+    /// Optional handle to `IndexWorker` for fingerprint duplicate lookups.
+    index: Option<IndexHandle>,
     /// Configured Library roots (snapshotted on entering Import).
     roots: Vec<PathBuf>,
     dest_root: Option<PathBuf>,
@@ -139,6 +150,8 @@ impl ImportWorkspace {
         mode: ImportMode,
         include_subfolders: bool,
         raw_only: bool,
+        skip_duplicates: bool,
+        index: Option<IndexHandle>,
         ctx: egui::Context,
     ) -> Self {
         let worker = match ThumbWorker::spawn() {
@@ -171,8 +184,12 @@ impl ImportWorkspace {
             files: Vec::new(),
             include_subfolders,
             raw_only,
+            skip_duplicates,
             selected: HashSet::new(),
             thumbs: HashMap::new(),
+            duplicate_matches: HashMap::new(),
+            pending_fp_lookups: Vec::new(),
+            index,
             dest_root,
             dest_folder,
             destination_tree,
@@ -211,6 +228,32 @@ impl ImportWorkspace {
                 ctx.request_repaint();
             }
         }
+        if !self.pending_fp_lookups.is_empty() {
+            if let Some(index) = self.index.as_ref() {
+                let batch = std::mem::take(&mut self.pending_fp_lookups);
+                index.lookup_fingerprints(self.listing_generation, batch);
+            } else {
+                self.pending_fp_lookups.clear();
+            }
+        }
+    }
+
+    /// Applies cross-folder duplicate lookup results emitted by `IndexWorker`.
+    pub fn apply_fingerprint_matches(
+        &mut self,
+        generation: u64,
+        matches: Vec<(PathBuf, PathBuf)>,
+    ) {
+        if generation != self.listing_generation {
+            return;
+        }
+        for (source, existing) in matches {
+            self.duplicate_matches.insert(source, existing);
+        }
+    }
+
+    pub fn skip_duplicates(&self) -> bool {
+        self.skip_duplicates
     }
 
     pub fn is_loading(&self) -> bool {
@@ -253,6 +296,20 @@ impl ImportWorkspace {
         }
     }
 
+    /// Applies updated Import defaults from Settings while the Import stage is open.
+    pub fn apply_default_preferences(
+        &mut self,
+        mode: ImportMode,
+        include_subfolders: bool,
+        raw_only: bool,
+        skip_duplicates: bool,
+    ) {
+        self.mode = mode;
+        self.skip_duplicates = skip_duplicates;
+        self.set_include_subfolders(include_subfolders);
+        self.set_raw_only(raw_only);
+    }
+
     /// Called by `LowLabApp` when a background import finishes while the user
     /// is on the Import stage: stays on Import with a completion summary and
     /// `[ Cull → ]` handoff.
@@ -271,6 +328,9 @@ impl ImportWorkspace {
 
     pub fn select_all_in_folder(&mut self) {
         for file in &self.files {
+            if self.skip_duplicates && self.duplicate_matches.contains_key(file) {
+                continue;
+            }
             self.selected.insert(file.clone());
         }
     }
@@ -308,9 +368,15 @@ impl ImportWorkspace {
                 generation,
                 path,
                 image,
+                fingerprint,
             } => {
                 if generation != self.listing_generation {
                     return;
+                }
+                if let Some(fp) = fingerprint {
+                    if !self.duplicate_matches.contains_key(&path) {
+                        self.pending_fp_lookups.push((path.clone(), fp));
+                    }
                 }
                 if self.thumbs.contains_key(&path) {
                     return; // navigation revisit; keep the existing texture
@@ -332,6 +398,7 @@ impl ImportWorkspace {
         self.listing_generation = self.listing_generation.wrapping_add(1);
         self.current_folder = Some(folder.clone());
         self.files.clear();
+        self.pending_fp_lookups.clear();
         self.listing_state = ListingState::Loading;
         if let Some(worker) = self.worker.as_ref() {
             worker.request_with_options(
@@ -361,6 +428,7 @@ impl ImportWorkspace {
         for mount in removed_mounts {
             self.selected.retain(|path| !path.starts_with(&mount));
             self.thumbs.retain(|path, _| !path.starts_with(&mount));
+            self.duplicate_matches.retain(|path, _| !path.starts_with(&mount));
             self.tree.forget_below(&mount);
             if self
                 .current_folder
@@ -392,6 +460,7 @@ impl ImportWorkspace {
             dest_root: dest_root.clone(),
             subfolder,
             mode: self.mode,
+            skip_duplicates: self.skip_duplicates,
         })
     }
 
@@ -488,8 +557,24 @@ pub fn show_grid(ui: &mut egui::Ui, ws: &mut ImportWorkspace) {
                     ws.deselect_folder();
                 }
 
-                let can_select_all = !ws.files.is_empty() && folder_selected_count < ws.files.len();
-                let select_all_tip = if ws.include_subfolders {
+                let selectable_in_folder = ws
+                    .files
+                    .iter()
+                    .filter(|file| !(ws.skip_duplicates && ws.duplicate_matches.contains_key(*file)))
+                    .count();
+                let selectable_selected_in_folder = ws
+                    .files
+                    .iter()
+                    .filter(|file| {
+                        ws.selected.contains(*file)
+                            && !(ws.skip_duplicates && ws.duplicate_matches.contains_key(*file))
+                    })
+                    .count();
+                let can_select_all =
+                    selectable_in_folder > 0 && selectable_selected_in_folder < selectable_in_folder;
+                let select_all_tip = if ws.skip_duplicates {
+                    "Select every new (not already in Library) image in this view"
+                } else if ws.include_subfolders {
                     "Select every visible image in this folder and its subfolders"
                 } else {
                     "Select every visible image in this folder"
@@ -648,6 +733,36 @@ fn grid_cell(
                 ui.visuals().weak_text_color(),
             );
         }
+        let duplicate_existing = ws.duplicate_matches.get(file);
+        if duplicate_existing.is_some() && ws.skip_duplicates {
+            painter.rect_filled(
+                rect,
+                2.0,
+                egui::Color32::from_rgba_unmultiplied(18, 20, 24, 96),
+            );
+        }
+        if let Some(existing) = duplicate_existing {
+            let badge_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
+                egui::vec2(64.0, 16.0),
+            );
+            painter.rect_filled(
+                badge_rect,
+                3.0,
+                egui::Color32::from_rgba_unmultiplied(180, 128, 36, 228),
+            );
+            painter.text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "In Library",
+                egui::FontId::proportional(10.0),
+                egui::Color32::from_rgb(20, 16, 8),
+            );
+            let _ = response.clone().on_hover_text(format!(
+                "Already in Library:\n{}",
+                existing.display()
+            ));
+        }
         if response.hovered() && !selected {
             let hover_color = ui.visuals().widgets.hovered.bg_stroke.color;
             painter.rect_stroke(
@@ -697,6 +812,11 @@ pub fn show_destination(ui: &mut egui::Ui, ws: &mut ImportWorkspace) -> bool {
             ui.label(egui::RichText::new("Import mode").small().strong());
             ui.radio_value(&mut ws.mode, ImportMode::Move, "Move files");
             ui.radio_value(&mut ws.mode, ImportMode::Copy, "Copy files");
+            ui.add_space(4.0);
+            ui.checkbox(&mut ws.skip_duplicates, "Skip already imported")
+                .on_hover_text(
+                    "Detect identical photos already indexed in your Library across any folder and skip importing duplicates",
+                );
             ui.add_space(4.0);
 
             if ws.roots.is_empty() {
@@ -819,13 +939,21 @@ pub fn show_footer(
                 .filter(|file| ws.selected.contains(*file))
                 .count();
             let selected_total = ws.selected.len();
-            let status = if ws.current_folder.is_none() {
+            let dups_in_folder = ws
+                .files
+                .iter()
+                .filter(|file| ws.duplicate_matches.contains_key(*file))
+                .count();
+            let mut status = if ws.current_folder.is_none() {
                 format!("{selected_total} selected")
             } else if selected_total > in_folder {
                 format!("{in_folder} of {total} in folder · {selected_total} total selected")
             } else {
                 format!("{in_folder} of {total} selected")
             };
+            if dups_in_folder > 0 {
+                status.push_str(&format!(" · {dups_in_folder} already in Library"));
+            }
             ui.label(egui::RichText::new(status).weak());
         }
 
@@ -1034,6 +1162,8 @@ mod tests {
             ImportMode::Copy,
             false,
             false,
+            true,
+            None,
             test_ctx(),
         );
         let a = PathBuf::from("/card/a.nef");
@@ -1063,6 +1193,8 @@ mod tests {
             ImportMode::Copy,
             false,
             false,
+            true,
+            None,
             test_ctx(),
         );
         assert!(!ws.include_subfolders());
@@ -1089,6 +1221,8 @@ mod tests {
             ImportMode::Copy,
             false,
             false,
+            true,
+            None,
             test_ctx(),
         );
         ws.selected.insert(PathBuf::from("/card/a.nef"));
@@ -1200,6 +1334,8 @@ mod tests {
             ImportMode::Copy,
             false,
             false,
+            true,
+            None,
             ctx.clone(),
         );
         ws.selected.insert(PathBuf::from("/card/a.nef"));

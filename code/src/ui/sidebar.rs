@@ -22,6 +22,7 @@ use eframe::egui;
 
 use crate::core::collections::{self, CollectionRecord, SmartCollectionRecord};
 use crate::core::fs_watch::RootWatcher;
+use crate::core::library_query::{month_name, TimelineScope, TimelineSummary};
 use crate::ui::folder_tree::{
     self, FolderTreeAction, RootStatusHints, TreeKind, TreeSelection, TreeState,
 };
@@ -34,6 +35,7 @@ pub enum SidebarAction {
     NavigateAllPhotos,
     NavigateFolder(PathBuf),
     NavigateRecentImports,
+    NavigateTimeline(TimelineScope),
     NavigateCollection(i64),
     NavigateSmartCollection(i64),
     CreateCollection(String),
@@ -94,6 +96,10 @@ pub struct SidebarState {
     folders_open: bool,
     recent_imports_count: usize,
     recent_imports_selected: bool,
+    timeline_open: bool,
+    timeline: TimelineSummary,
+    expanded_years: HashSet<i32>,
+    selected_timeline: Option<TimelineScope>,
     collections_open: bool,
     collections: Vec<CollectionRecord>,
     smart_collections: Vec<SmartCollectionRecord>,
@@ -149,6 +155,10 @@ impl SidebarState {
             folders_open: true,
             recent_imports_count: 0,
             recent_imports_selected: false,
+            timeline_open: false,
+            timeline: TimelineSummary::default(),
+            expanded_years: HashSet::new(),
+            selected_timeline: None,
             collections_open: true,
             collections: Vec::new(),
             smart_collections: Vec::new(),
@@ -177,6 +187,15 @@ impl SidebarState {
         self.recent_imports_count = count;
     }
 
+    pub fn set_timeline(&mut self, timeline: TimelineSummary) {
+        if self.expanded_years.is_empty() {
+            if let Some(newest) = timeline.years.first() {
+                self.expanded_years.insert(newest.year);
+            }
+        }
+        self.timeline = timeline;
+    }
+
     pub fn set_collections(&mut self, collections: Vec<CollectionRecord>) {
         if let Some(active) = self.selected_collection {
             if !collections.iter().any(|c| c.id == active) {
@@ -199,6 +218,7 @@ impl SidebarState {
         self.selected_folder = None;
         self.selected_collection = None;
         self.selected_smart_collection = None;
+        self.selected_timeline = None;
         self.recent_imports_selected = false;
         self.all_photos_selected = true;
     }
@@ -207,13 +227,24 @@ impl SidebarState {
         self.selected_folder = None;
         self.selected_collection = None;
         self.selected_smart_collection = None;
+        self.selected_timeline = None;
         self.all_photos_selected = false;
         self.recent_imports_selected = true;
+    }
+
+    pub fn select_timeline(&mut self, scope: TimelineScope) {
+        self.selected_folder = None;
+        self.selected_collection = None;
+        self.selected_smart_collection = None;
+        self.recent_imports_selected = false;
+        self.all_photos_selected = false;
+        self.selected_timeline = Some(scope);
     }
 
     pub fn select_collection(&mut self, id: i64) {
         self.selected_folder = None;
         self.selected_smart_collection = None;
+        self.selected_timeline = None;
         self.recent_imports_selected = false;
         self.all_photos_selected = false;
         self.selected_collection = Some(id);
@@ -222,6 +253,7 @@ impl SidebarState {
     pub fn select_smart_collection(&mut self, id: i64) {
         self.selected_folder = None;
         self.selected_collection = None;
+        self.selected_timeline = None;
         self.recent_imports_selected = false;
         self.all_photos_selected = false;
         self.selected_smart_collection = Some(id);
@@ -234,6 +266,10 @@ impl SidebarState {
 
     pub fn folders_only(&self) -> bool {
         self.folders_only
+    }
+
+    pub fn set_folders_only(&mut self, folders_only: bool) {
+        self.folders_only = folders_only;
     }
 
     pub fn selected_folder(&self) -> Option<&Path> {
@@ -293,6 +329,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAction
             if recent_imports_row(ui, state) {
                 state.select_recent_imports();
                 scrolled_action = scrolled_action.or(Some(SidebarAction::NavigateRecentImports));
+            }
+
+            ui.separator();
+
+            timeline_header(ui, state);
+            if state.timeline_open {
+                let body = ui.indent(egui::Id::new("sidebar-timeline-body"), |ui| {
+                    timeline_body(ui, state)
+                });
+                scrolled_action = scrolled_action.or(body.inner);
             }
 
             ui.separator();
@@ -402,6 +448,107 @@ fn recent_imports_row(ui: &mut egui::Ui, state: &SidebarState) -> bool {
         }
     });
     clicked
+}
+
+fn timeline_header(ui: &mut egui::Ui, state: &mut SidebarState) {
+    ui.horizontal(|ui| {
+        if folder_tree::chevron(ui, state.timeline_open).clicked() {
+            state.timeline_open = !state.timeline_open;
+        }
+        ui.label(egui::RichText::new("Timeline").strong());
+    });
+}
+
+fn timeline_body(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<SidebarAction> {
+    if state.timeline.is_empty() {
+        ui.label(egui::RichText::new("No indexed photos yet.").weak().small());
+        return None;
+    }
+    let mut action = None;
+    let years = state.timeline.years.clone();
+    for year in years {
+        let expanded = state.expanded_years.contains(&year.year);
+        let year_scope = TimelineScope::Year(year.year);
+        let year_selected = state.selected_timeline == Some(year_scope);
+        ui.horizontal(|ui| {
+            if folder_tree::chevron(ui, expanded).clicked() {
+                if expanded {
+                    state.expanded_years.remove(&year.year);
+                } else {
+                    state.expanded_years.insert(year.year);
+                }
+            }
+            let row = ui
+                .add(
+                    egui::Button::selectable(year_selected, year.year.to_string()).truncate(),
+                )
+                .on_hover_text(format!("{} photos in {}", year.count, year.year));
+            if row.clicked() {
+                state.select_timeline(year_scope);
+                action = Some(SidebarAction::NavigateTimeline(year_scope));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(year.count.to_string()).weak().small());
+            });
+        });
+
+        if state.expanded_years.contains(&year.year) {
+            ui.indent(egui::Id::new(("sidebar-timeline-year", year.year)), |ui| {
+                for m in &year.months {
+                    let m_scope = TimelineScope::Month {
+                        year: year.year,
+                        month: m.month,
+                    };
+                    let m_selected = state.selected_timeline == Some(m_scope);
+                    ui.horizontal(|ui| {
+                        let row = ui
+                            .add(
+                                egui::Button::selectable(m_selected, month_name(m.month))
+                                    .truncate(),
+                            )
+                            .on_hover_text(format!(
+                                "{} photos in {} {}",
+                                m.count,
+                                month_name(m.month),
+                                year.year
+                            ));
+                        if row.clicked() {
+                            state.select_timeline(m_scope);
+                            action = Some(SidebarAction::NavigateTimeline(m_scope));
+                        }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(egui::RichText::new(m.count.to_string()).weak().small());
+                            },
+                        );
+                    });
+                }
+            });
+        }
+    }
+
+    if state.timeline.undated_count > 0 {
+        let undated_selected = state.selected_timeline == Some(TimelineScope::Undated);
+        ui.horizontal(|ui| {
+            let row = ui
+                .add(egui::Button::selectable(undated_selected, "Undated").truncate())
+                .on_hover_text("Photos without a recorded capture date");
+            if row.clicked() {
+                state.select_timeline(TimelineScope::Undated);
+                action = Some(SidebarAction::NavigateTimeline(TimelineScope::Undated));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(state.timeline.undated_count.to_string())
+                        .weak()
+                        .small(),
+                );
+            });
+        });
+    }
+
+    action
 }
 
 fn panel_header(ui: &mut egui::Ui, title: &str, open: &mut bool, plus_enabled: bool) -> bool {
@@ -889,6 +1036,7 @@ mod tests {
             id: 42,
             name: "Portfolio".to_string(),
             paths: vec![PathBuf::from("/p/a.nef"), PathBuf::from("/p/b.nef")],
+            fingerprints: std::collections::HashMap::new(),
         }]);
         state.select_collection(42);
         assert_eq!(state.selected_collection, Some(42));

@@ -1,5 +1,6 @@
 //! Global preferences persisted in a small SQLite database.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,18 +10,136 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use crate::core::collections::{self, CollectionRecord, SmartCollectionRecord};
-use crate::core::export::{
-    ExportCollisionPolicy, DEFAULT_JPEG_QUALITY, MAX_EXPORT_DPI, MAX_JPEG_QUALITY,
-    MAX_MAX_LONG_EDGE, MIN_EXPORT_DPI, MIN_JPEG_QUALITY, MIN_MAX_LONG_EDGE,
+use crate::core::collections::{
+    self, CollectionRecord, CollectionRelocation, SmartCollectionRecord,
 };
+use crate::core::export::{
+    ExportBitDepth, ExportCollisionPolicy, ExportFormats, TiffCompression, DEFAULT_JPEG_QUALITY,
+    DEFAULT_PNG_BIT_DEPTH, DEFAULT_TIFF_BIT_DEPTH, DEFAULT_WEBP_QUALITY, MAX_EXPORT_DPI,
+    MAX_JPEG_QUALITY, MAX_MAX_LONG_EDGE, MAX_WEBP_QUALITY, MIN_EXPORT_DPI, MIN_JPEG_QUALITY,
+    MIN_MAX_LONG_EDGE, MIN_WEBP_QUALITY,
+};
+use crate::core::fingerprint::ContentFingerprint;
 use crate::core::import::ImportMode;
 use crate::core::import_history::{current_unix_secs, ImportHistoryEntry, RECENT_WINDOW_SECS};
 use crate::core::library_query::SmartCollectionQuery;
+use crate::core::map_tiles::{
+    normalize_tile_ttl_days, MapTilePolicy, TileProvider, DEFAULT_TILE_TTL_DAYS,
+};
 use crate::core::sidecar::{ColorProfile, WbRange};
 
-const DATABASE_SCHEMA_VERSION: i64 = 9;
+const DATABASE_SCHEMA_VERSION: i64 = 12;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Allowed Develop preview resolution caps (longest edge in pixels).
+pub const ALLOWED_PREVIEW_MAX_LONG_EDGES: [u32; 3] = [1600, 2048, 3072];
+pub const DEFAULT_PREVIEW_MAX_LONG_EDGE: u32 = 2048;
+
+/// Allowed Library Index thumbnail cache size limits (in MiB).
+pub const ALLOWED_THUMB_CACHE_MAX_MIB: [u32; 4] = [256, 512, 1024, 2048];
+pub const DEFAULT_THUMB_CACHE_MAX_MIB: u32 = 512;
+
+/// Normalizes a persisted Develop preview resolution cap to a supported value.
+pub fn normalize_preview_max_long_edge(px: u32) -> u32 {
+    if ALLOWED_PREVIEW_MAX_LONG_EDGES.contains(&px) {
+        return px;
+    }
+    if px == 0 {
+        return DEFAULT_PREVIEW_MAX_LONG_EDGE;
+    }
+    *ALLOWED_PREVIEW_MAX_LONG_EDGES
+        .iter()
+        .min_by_key(|&&allowed| allowed.abs_diff(px))
+        .unwrap_or(&DEFAULT_PREVIEW_MAX_LONG_EDGE)
+}
+
+/// Normalizes a persisted Library thumbnail cache cap (MiB) to a supported value.
+pub fn normalize_thumb_cache_max_mib(mib: u32) -> u32 {
+    if ALLOWED_THUMB_CACHE_MAX_MIB.contains(&mib) {
+        return mib;
+    }
+    if mib == 0 {
+        return DEFAULT_THUMB_CACHE_MAX_MIB;
+    }
+    *ALLOWED_THUMB_CACHE_MAX_MIB
+        .iter()
+        .min_by_key(|&&allowed| allowed.abs_diff(mib))
+        .unwrap_or(&DEFAULT_THUMB_CACHE_MAX_MIB)
+}
+
+/// Which Develop step LowLab lands on when entering Develop or advancing via
+/// Step 5 `Next photo`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DevelopLandingStep {
+    #[default]
+    Technical,
+    ExposureWb,
+    RememberLast,
+}
+
+impl DevelopLandingStep {
+    pub const ALL: [Self; 3] = [Self::Technical, Self::ExposureWb, Self::RememberLast];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Technical => "1. Technical Corrections",
+            Self::ExposureWb => "2. Exposure & WB",
+            Self::RememberLast => "Remember last step",
+        }
+    }
+
+    pub const fn as_db_value(self) -> &'static str {
+        match self {
+            Self::Technical => "technical",
+            Self::ExposureWb => "exposure_wb",
+            Self::RememberLast => "remember_last",
+        }
+    }
+
+    pub fn parse_db_value(value: &str) -> Option<Self> {
+        match value {
+            "technical" => Some(Self::Technical),
+            "exposure_wb" => Some(Self::ExposureWb),
+            "remember_last" => Some(Self::RememberLast),
+            _ => None,
+        }
+    }
+}
+
+/// Core-layer persistence mirror of `ui::workflow_bar::DevelopStep` (keeps
+/// `core` decoupled from `ui`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PersistedDevelopStep {
+    #[default]
+    Technical,
+    ExposureWb,
+    ColorGrading,
+    Masks,
+    Effects,
+}
+
+impl PersistedDevelopStep {
+    pub const fn as_db_value(self) -> &'static str {
+        match self {
+            Self::Technical => "technical",
+            Self::ExposureWb => "exposure_wb",
+            Self::ColorGrading => "color_grading",
+            Self::Masks => "masks",
+            Self::Effects => "effects",
+        }
+    }
+
+    pub fn parse_db_value(value: &str) -> Option<Self> {
+        match value {
+            "technical" => Some(Self::Technical),
+            "exposure_wb" => Some(Self::ExposureWb),
+            "color_grading" => Some(Self::ColorGrading),
+            "masks" => Some(Self::Masks),
+            "effects" => Some(Self::Effects),
+            _ => None,
+        }
+    }
+}
 const CAMERA_DEFAULTS_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS camera_defaults (
         make TEXT NOT NULL,
         model TEXT NOT NULL,
@@ -45,6 +164,8 @@ const COLLECTIONS_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS collections (
         collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
         path BLOB NOT NULL,
         added_at INTEGER NOT NULL,
+        file_size INTEGER,
+        content_hash BLOB,
         PRIMARY KEY (collection_id, path)
     );
     CREATE INDEX IF NOT EXISTS idx_collection_items_path
@@ -98,6 +219,7 @@ pub struct AppPreferences {
     pub import_mode: ImportMode,
     pub import_include_subfolders: bool,
     pub import_raw_only: bool,
+    pub import_skip_duplicates: bool,
     pub library_sort: LibrarySort,
     pub library_sort_asc: bool,
     /// Optional user directory containing additional Lensfun XML profile files.
@@ -106,8 +228,20 @@ pub struct AppPreferences {
     pub export_dir: Option<PathBuf>,
     /// Whether the Export dialog targets each image's original folder.
     pub export_same_as_original: bool,
+    /// Last output format(s) selected in the Export stage.
+    pub export_formats: ExportFormats,
     /// Last JPEG quality (`1..=100`) used in the Export dialog.
     pub export_quality: u8,
+    /// Last TIFF bit depth used in Export.
+    pub export_tiff_bit_depth: ExportBitDepth,
+    /// Last TIFF compression used in Export.
+    pub export_tiff_compression: TiffCompression,
+    /// Last PNG bit depth used in Export.
+    pub export_png_bit_depth: ExportBitDepth,
+    /// Last WebP lossless flag used in Export.
+    pub export_webp_lossless: bool,
+    /// Last WebP lossy quality (`1..=100`) used in Export.
+    pub export_webp_quality: u8,
     /// Last optional resize cap (max long edge in pixels) used in Export.
     pub export_max_long_edge: Option<u32>,
     /// Last optional DPI written on Export.
@@ -118,6 +252,47 @@ pub struct AppPreferences {
     pub export_remove_gps: bool,
     /// Last filename collision policy used in the Export dialog.
     pub export_collision: ExportCollisionPolicy,
+    /// Which Develop step to land on when entering Develop or advancing photos.
+    pub develop_landing_step: DevelopLandingStep,
+    /// Last active Develop step (persisted for `DevelopLandingStep::RememberLast`).
+    pub last_develop_step: PersistedDevelopStep,
+    /// Develop preview linear cache cap (longest edge in pixels).
+    pub preview_max_long_edge: u32,
+    /// Library Index thumbnail cache cap (in MiB).
+    pub thumb_cache_max_mib: u32,
+    /// Default slippy-map tile provider shared across GPS and Library Map views.
+    pub map_tile_provider: TileProvider,
+    /// When true, `MapTileWorker` serves cached tiles only and makes no HTTP requests.
+    pub map_offline_mode: bool,
+    /// Map tile disk-cache freshness TTL in days.
+    pub map_tile_ttl_days: u16,
+}
+
+impl AppPreferences {
+    /// Returns factory-default preferences while preserving machine-specific
+    /// folder paths (`library_roots`, `lensfun_dir`). Collections, Smart
+    /// Collections, Import History, and Camera Defaults live in separate tables
+    /// and are unaffected.
+    pub fn reset_to_defaults_preserving_paths(&self) -> Self {
+        Self {
+            library_roots: self.library_roots.clone(),
+            lensfun_dir: self.lensfun_dir.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns the active map tile network/TTL policy.
+    pub fn map_tile_policy(&self) -> MapTilePolicy {
+        MapTilePolicy {
+            offline_only: self.map_offline_mode,
+            ttl_days: normalize_tile_ttl_days(self.map_tile_ttl_days),
+        }
+    }
+
+    /// Returns the Library Index thumbnail cache cap in bytes.
+    pub fn thumb_cache_max_bytes(&self) -> u64 {
+        u64::from(normalize_thumb_cache_max_mib(self.thumb_cache_max_mib)) * 1024 * 1024
+    }
 }
 
 impl Default for AppPreferences {
@@ -131,17 +306,31 @@ impl Default for AppPreferences {
             import_mode: ImportMode::Move,
             import_include_subfolders: false,
             import_raw_only: false,
+            import_skip_duplicates: true,
             library_sort: LibrarySort::CaptureDate,
             library_sort_asc: false,
             lensfun_dir: None,
             export_dir: None,
             export_same_as_original: false,
+            export_formats: ExportFormats::default(),
             export_quality: DEFAULT_JPEG_QUALITY,
+            export_tiff_bit_depth: DEFAULT_TIFF_BIT_DEPTH,
+            export_tiff_compression: TiffCompression::default(),
+            export_png_bit_depth: DEFAULT_PNG_BIT_DEPTH,
+            export_webp_lossless: false,
+            export_webp_quality: DEFAULT_WEBP_QUALITY,
             export_max_long_edge: None,
             export_dpi: None,
             export_remove_metadata: false,
             export_remove_gps: false,
             export_collision: ExportCollisionPolicy::default(),
+            develop_landing_step: DevelopLandingStep::default(),
+            last_develop_step: PersistedDevelopStep::default(),
+            preview_max_long_edge: DEFAULT_PREVIEW_MAX_LONG_EDGE,
+            thumb_cache_max_mib: DEFAULT_THUMB_CACHE_MAX_MIB,
+            map_tile_provider: TileProvider::default(),
+            map_offline_mode: false,
+            map_tile_ttl_days: DEFAULT_TILE_TTL_DAYS,
         }
     }
 }
@@ -230,6 +419,8 @@ enum Request {
         id: i64,
         paths: Vec<PathBuf>,
     },
+    BackfillCollectionFingerprints(Vec<(PathBuf, ContentFingerprint)>),
+    RelocateCollectionPaths(Vec<CollectionRelocation>),
     CreateSmartCollection {
         name: String,
         query: SmartCollectionQuery,
@@ -396,6 +587,24 @@ impl SettingsWorker {
             .send(Request::RemoveFromCollection { id, paths });
     }
 
+    pub fn backfill_collection_fingerprints(&self, backfills: Vec<(PathBuf, ContentFingerprint)>) {
+        if backfills.is_empty() {
+            return;
+        }
+        let _ = self
+            .requests
+            .send(Request::BackfillCollectionFingerprints(backfills));
+    }
+
+    pub fn relocate_collection_paths(&self, relocations: Vec<CollectionRelocation>) {
+        if relocations.is_empty() {
+            return;
+        }
+        let _ = self
+            .requests
+            .send(Request::RelocateCollectionPaths(relocations));
+    }
+
     pub fn create_smart_collection(&self, name: String, query: SmartCollectionQuery) {
         let _ = self.requests.send(Request::CreateSmartCollection {
             name,
@@ -510,17 +719,31 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
                 import_mode TEXT NOT NULL,
                 import_include_subfolders INTEGER NOT NULL DEFAULT 0,
                 import_raw_only INTEGER NOT NULL DEFAULT 0,
+                import_skip_duplicates INTEGER NOT NULL DEFAULT 1,
                 library_sort TEXT NOT NULL,
                 library_sort_asc INTEGER NOT NULL DEFAULT 0,
                 lensfun_dir BLOB,
                 export_dir BLOB,
                 export_same_as_original INTEGER NOT NULL DEFAULT 0,
+                export_format TEXT NOT NULL DEFAULT 'jpeg',
                 export_quality INTEGER NOT NULL DEFAULT 90,
+                export_tiff_bit_depth TEXT NOT NULL DEFAULT '16_bit',
+                export_tiff_compression TEXT NOT NULL DEFAULT 'deflate',
+                export_png_bit_depth TEXT NOT NULL DEFAULT '8_bit',
+                export_webp_lossless INTEGER NOT NULL DEFAULT 0,
+                export_webp_quality INTEGER NOT NULL DEFAULT 85,
                 export_max_long_edge INTEGER,
                 export_dpi INTEGER,
                 export_remove_metadata INTEGER NOT NULL DEFAULT 0,
                 export_remove_gps INTEGER NOT NULL DEFAULT 0,
-                export_collision TEXT NOT NULL DEFAULT 'auto_rename'
+                export_collision TEXT NOT NULL DEFAULT 'auto_rename',
+                develop_landing_step TEXT NOT NULL DEFAULT 'technical',
+                last_develop_step TEXT NOT NULL DEFAULT 'technical',
+                preview_max_long_edge INTEGER NOT NULL DEFAULT 2048,
+                thumb_cache_max_mib INTEGER NOT NULL DEFAULT 512,
+                map_tile_provider TEXT NOT NULL DEFAULT 'osm',
+                map_offline_mode INTEGER NOT NULL DEFAULT 0,
+                map_tile_ttl_days INTEGER NOT NULL DEFAULT 14
             );
             CREATE TABLE IF NOT EXISTS library_roots (
                 position INTEGER PRIMARY KEY,
@@ -531,7 +754,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
         transaction.execute_batch(COLLECTIONS_SCHEMA_SQL)?;
         transaction.execute_batch(SMART_COLLECTIONS_SCHEMA_SQL)?;
         transaction.execute_batch(CAMERA_DEFAULTS_SCHEMA_SQL)?;
-        transaction.execute_batch("PRAGMA user_version = 9;")?;
+        transaction.execute_batch("PRAGMA user_version = 12;")?;
     } else {
         if version < 2 {
             transaction.execute_batch("ALTER TABLE app_preferences ADD COLUMN lensfun_dir BLOB;")?;
@@ -573,10 +796,90 @@ fn initialize_schema(connection: &Connection) -> Result<(), SettingsError> {
         if version < 9 {
             transaction.execute_batch(CAMERA_DEFAULTS_SCHEMA_SQL)?;
         }
-        transaction.execute_batch("PRAGMA user_version = 9;")?;
+        if version < 10 {
+            transaction.execute_batch(
+                "ALTER TABLE app_preferences ADD COLUMN export_format TEXT NOT NULL DEFAULT 'jpeg';
+                ALTER TABLE app_preferences ADD COLUMN export_tiff_bit_depth TEXT NOT NULL DEFAULT '16_bit';
+                ALTER TABLE app_preferences ADD COLUMN export_tiff_compression TEXT NOT NULL DEFAULT 'deflate';
+                ALTER TABLE app_preferences ADD COLUMN export_png_bit_depth TEXT NOT NULL DEFAULT '8_bit';
+                ALTER TABLE app_preferences ADD COLUMN export_webp_lossless INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE app_preferences ADD COLUMN export_webp_quality INTEGER NOT NULL DEFAULT 85;",
+            )?;
+        }
+        if version < 11 {
+            if !table_has_column(&transaction, "app_preferences", "import_skip_duplicates")? {
+                transaction.execute_batch(
+                    "ALTER TABLE app_preferences ADD COLUMN import_skip_duplicates INTEGER NOT NULL DEFAULT 1;",
+                )?;
+            }
+            if !table_has_column(&transaction, "collection_items", "file_size")? {
+                transaction.execute_batch(
+                    "ALTER TABLE collection_items ADD COLUMN file_size INTEGER;",
+                )?;
+            }
+            if !table_has_column(&transaction, "collection_items", "content_hash")? {
+                transaction.execute_batch(
+                    "ALTER TABLE collection_items ADD COLUMN content_hash BLOB;",
+                )?;
+            }
+        }
+        if version < 12 {
+            if !table_has_column(&transaction, "app_preferences", "develop_landing_step")? {
+                transaction.execute_batch(
+                    "ALTER TABLE app_preferences ADD COLUMN develop_landing_step TEXT NOT NULL DEFAULT 'technical';",
+                )?;
+            }
+            if !table_has_column(&transaction, "app_preferences", "last_develop_step")? {
+                transaction.execute_batch(
+                    "ALTER TABLE app_preferences ADD COLUMN last_develop_step TEXT NOT NULL DEFAULT 'technical';",
+                )?;
+            }
+            if !table_has_column(&transaction, "app_preferences", "preview_max_long_edge")? {
+                transaction.execute_batch(
+                    "ALTER TABLE app_preferences ADD COLUMN preview_max_long_edge INTEGER NOT NULL DEFAULT 2048;",
+                )?;
+            }
+            if !table_has_column(&transaction, "app_preferences", "thumb_cache_max_mib")? {
+                transaction.execute_batch(
+                    "ALTER TABLE app_preferences ADD COLUMN thumb_cache_max_mib INTEGER NOT NULL DEFAULT 512;",
+                )?;
+            }
+            if !table_has_column(&transaction, "app_preferences", "map_tile_provider")? {
+                transaction.execute_batch(
+                    "ALTER TABLE app_preferences ADD COLUMN map_tile_provider TEXT NOT NULL DEFAULT 'osm';",
+                )?;
+            }
+            if !table_has_column(&transaction, "app_preferences", "map_offline_mode")? {
+                transaction.execute_batch(
+                    "ALTER TABLE app_preferences ADD COLUMN map_offline_mode INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !table_has_column(&transaction, "app_preferences", "map_tile_ttl_days")? {
+                transaction.execute_batch(
+                    "ALTER TABLE app_preferences ADD COLUMN map_tile_ttl_days INTEGER NOT NULL DEFAULT 14;",
+                )?;
+            }
+        }
+        transaction.execute_batch("PRAGMA user_version = 12;")?;
     }
     transaction.commit()?;
     Ok(())
+}
+
+fn table_has_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, rusqlite::Error> {
+    let mut stmt = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn color_profile_to_db(profile: ColorProfile) -> &'static str {
@@ -783,21 +1086,33 @@ fn load_collections(connection: &Connection) -> Result<Vec<CollectionRecord>, Se
                 id: row.get(0)?,
                 name: row.get(1)?,
                 paths: Vec::new(),
+                fingerprints: HashMap::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut item_stmt = connection.prepare(
-        "SELECT path FROM collection_items
+        "SELECT path, file_size, content_hash FROM collection_items
          WHERE collection_id = ?1
          ORDER BY added_at ASC, rowid ASC",
     )?;
     for record in &mut records {
-        let paths = item_stmt
-            .query_map(params![record.id], |row| row.get::<_, Vec<u8>>(0))?
-            .map(|res| res.map(path_from_bytes))
+        let rows = item_stmt
+            .query_map(params![record.id], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        record.paths = paths;
+        for (path_bytes, file_size, hash_blob) in rows {
+            let path = path_from_bytes(path_bytes);
+            if let Some(fp) = ContentFingerprint::from_db(file_size, hash_blob.as_deref()) {
+                record.fingerprints.insert(path.clone(), fp);
+            }
+            record.paths.push(path);
+        }
     }
     Ok(records)
 }
@@ -908,6 +1223,71 @@ fn remove_from_collection_tx(
     }
     transaction.commit()?;
     load_collections(connection)
+}
+
+fn backfill_collection_fingerprints_tx(
+    connection: &mut Connection,
+    backfills: &[(PathBuf, ContentFingerprint)],
+) -> Result<bool, SettingsError> {
+    let transaction = connection.transaction()?;
+    let mut updated_any = false;
+    {
+        let mut stmt = transaction.prepare(
+            "UPDATE collection_items
+             SET file_size = ?2, content_hash = ?3
+             WHERE path = ?1 AND content_hash IS NULL",
+        )?;
+        for (path, fp) in backfills {
+            if stmt.execute(params![path_to_bytes(path), fp.file_size, fp.hash.as_slice()])? > 0 {
+                updated_any = true;
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok(updated_any)
+}
+
+fn relocate_collection_paths_tx(
+    connection: &mut Connection,
+    relocations: &[CollectionRelocation],
+) -> Result<(bool, Vec<CollectionRecord>), SettingsError> {
+    let transaction = connection.transaction()?;
+    let mut changed = false;
+    {
+        let mut lookup_added_at = transaction.prepare(
+            "SELECT added_at FROM collection_items WHERE collection_id = ?1 AND path = ?2",
+        )?;
+        let mut insert_new = transaction.prepare(
+            "INSERT OR IGNORE INTO collection_items
+                (collection_id, path, added_at, file_size, content_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut delete_old = transaction.prepare(
+            "DELETE FROM collection_items WHERE collection_id = ?1 AND path = ?2",
+        )?;
+        for reloc in relocations {
+            let old_bytes = path_to_bytes(&reloc.old_path);
+            let new_bytes = path_to_bytes(&reloc.new_path);
+            let added_at: Option<i64> = lookup_added_at
+                .query_row(params![reloc.collection_id, &old_bytes], |row| row.get(0))
+                .optional()?;
+            let Some(added_at) = added_at else {
+                continue;
+            };
+            insert_new.execute(params![
+                reloc.collection_id,
+                &new_bytes,
+                added_at,
+                reloc.fingerprint.file_size,
+                reloc.fingerprint.hash.as_slice(),
+            ])?;
+            if delete_old.execute(params![reloc.collection_id, &old_bytes])? > 0 {
+                changed = true;
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok((changed, load_collections(connection)?))
 }
 
 fn load_smart_collections(
@@ -1024,27 +1404,45 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         mode: String,
         import_include_subfolders: bool,
         import_raw_only: bool,
+        import_skip_duplicates: bool,
         sort: String,
         sort_asc: bool,
         lensfun_dir_bytes: Option<Vec<u8>>,
         export_dir_bytes: Option<Vec<u8>>,
         export_same_as_original: bool,
+        export_format_raw: String,
         export_quality_raw: i64,
+        export_tiff_bit_depth_raw: String,
+        export_tiff_compression_raw: String,
+        export_png_bit_depth_raw: String,
+        export_webp_lossless: bool,
+        export_webp_quality_raw: i64,
         export_max_long_edge_raw: Option<i64>,
         export_dpi_raw: Option<i64>,
         export_remove_metadata: bool,
         export_remove_gps: bool,
         export_collision_raw: String,
+        develop_landing_step_raw: String,
+        last_develop_step_raw: String,
+        preview_max_long_edge_raw: i64,
+        thumb_cache_max_mib_raw: i64,
+        map_tile_provider_raw: String,
+        map_offline_mode: bool,
+        map_tile_ttl_days_raw: i64,
     }
 
     let stored = connection
         .query_row(
             "SELECT folders_only, include_subfolders, separate_by_folder,
                     show_only_images, import_mode, import_include_subfolders,
-                    import_raw_only, library_sort, library_sort_asc, lensfun_dir,
-                    export_dir, export_same_as_original, export_quality,
+                    import_raw_only, import_skip_duplicates, library_sort, library_sort_asc,
+                    lensfun_dir, export_dir, export_same_as_original, export_format, export_quality,
+                    export_tiff_bit_depth, export_tiff_compression, export_png_bit_depth,
+                    export_webp_lossless, export_webp_quality,
                     export_max_long_edge, export_dpi, export_remove_metadata,
-                    export_remove_gps, export_collision
+                    export_remove_gps, export_collision,
+                    develop_landing_step, last_develop_step, preview_max_long_edge,
+                    thumb_cache_max_mib, map_tile_provider, map_offline_mode, map_tile_ttl_days
              FROM app_preferences WHERE singleton = 1",
             [],
             |row| {
@@ -1056,17 +1454,31 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
                     mode: row.get(4)?,
                     import_include_subfolders: row.get(5)?,
                     import_raw_only: row.get(6)?,
-                    sort: row.get(7)?,
-                    sort_asc: row.get(8)?,
-                    lensfun_dir_bytes: row.get(9)?,
-                    export_dir_bytes: row.get(10)?,
-                    export_same_as_original: row.get(11)?,
-                    export_quality_raw: row.get(12)?,
-                    export_max_long_edge_raw: row.get(13)?,
-                    export_dpi_raw: row.get(14)?,
-                    export_remove_metadata: row.get(15)?,
-                    export_remove_gps: row.get(16)?,
-                    export_collision_raw: row.get(17)?,
+                    import_skip_duplicates: row.get(7)?,
+                    sort: row.get(8)?,
+                    sort_asc: row.get(9)?,
+                    lensfun_dir_bytes: row.get(10)?,
+                    export_dir_bytes: row.get(11)?,
+                    export_same_as_original: row.get(12)?,
+                    export_format_raw: row.get(13)?,
+                    export_quality_raw: row.get(14)?,
+                    export_tiff_bit_depth_raw: row.get(15)?,
+                    export_tiff_compression_raw: row.get(16)?,
+                    export_png_bit_depth_raw: row.get(17)?,
+                    export_webp_lossless: row.get(18)?,
+                    export_webp_quality_raw: row.get(19)?,
+                    export_max_long_edge_raw: row.get(20)?,
+                    export_dpi_raw: row.get(21)?,
+                    export_remove_metadata: row.get(22)?,
+                    export_remove_gps: row.get(23)?,
+                    export_collision_raw: row.get(24)?,
+                    develop_landing_step_raw: row.get(25)?,
+                    last_develop_step_raw: row.get(26)?,
+                    preview_max_long_edge_raw: row.get(27)?,
+                    thumb_cache_max_mib_raw: row.get(28)?,
+                    map_tile_provider_raw: row.get(29)?,
+                    map_offline_mode: row.get(30)?,
+                    map_tile_ttl_days_raw: row.get(31)?,
                 })
             },
         )
@@ -1090,6 +1502,21 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
             )))
         }
     };
+    let export_formats = ExportFormats::parse_db_value(&stored.export_format_raw)
+        .unwrap_or_default();
+    let export_tiff_bit_depth =
+        ExportBitDepth::parse_db_value(&stored.export_tiff_bit_depth_raw)
+            .unwrap_or(DEFAULT_TIFF_BIT_DEPTH);
+    let export_tiff_compression =
+        TiffCompression::parse_db_value(&stored.export_tiff_compression_raw)
+            .unwrap_or_default();
+    let export_png_bit_depth =
+        ExportBitDepth::parse_db_value(&stored.export_png_bit_depth_raw)
+            .unwrap_or(DEFAULT_PNG_BIT_DEPTH);
+    let export_webp_quality = stored
+        .export_webp_quality_raw
+        .clamp(i64::from(MIN_WEBP_QUALITY), i64::from(MAX_WEBP_QUALITY))
+        as u8;
     let export_collision = ExportCollisionPolicy::parse_db_value(&stored.export_collision_raw)
         .ok_or_else(|| {
             SettingsError::Invalid(format!(
@@ -1107,6 +1534,18 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
     let export_dpi = stored
         .export_dpi_raw
         .map(|raw| raw.clamp(i64::from(MIN_EXPORT_DPI), i64::from(MAX_EXPORT_DPI)) as u16);
+    let develop_landing_step =
+        DevelopLandingStep::parse_db_value(&stored.develop_landing_step_raw).unwrap_or_default();
+    let last_develop_step =
+        PersistedDevelopStep::parse_db_value(&stored.last_develop_step_raw).unwrap_or_default();
+    let preview_max_long_edge =
+        normalize_preview_max_long_edge(stored.preview_max_long_edge_raw.max(0) as u32);
+    let thumb_cache_max_mib =
+        normalize_thumb_cache_max_mib(stored.thumb_cache_max_mib_raw.max(0) as u32);
+    let map_tile_provider =
+        TileProvider::parse_db_value(&stored.map_tile_provider_raw).unwrap_or_default();
+    let map_tile_ttl_days =
+        normalize_tile_ttl_days(stored.map_tile_ttl_days_raw.clamp(0, i64::from(u16::MAX)) as u16);
     Ok(AppPreferences {
         library_roots: roots,
         folders_only: stored.folders_only,
@@ -1116,17 +1555,31 @@ fn load_preferences(connection: &Connection) -> Result<AppPreferences, SettingsE
         import_mode,
         import_include_subfolders: stored.import_include_subfolders,
         import_raw_only: stored.import_raw_only,
+        import_skip_duplicates: stored.import_skip_duplicates,
         library_sort: LibrarySort::parse(&stored.sort)?,
         library_sort_asc: stored.sort_asc,
         lensfun_dir: stored.lensfun_dir_bytes.map(path_from_bytes),
         export_dir: stored.export_dir_bytes.map(path_from_bytes),
         export_same_as_original: stored.export_same_as_original,
+        export_formats,
         export_quality,
+        export_tiff_bit_depth,
+        export_tiff_compression,
+        export_png_bit_depth,
+        export_webp_lossless: stored.export_webp_lossless,
+        export_webp_quality,
         export_max_long_edge,
         export_dpi,
         export_remove_metadata: stored.export_remove_metadata,
         export_remove_gps: stored.export_remove_gps,
         export_collision,
+        develop_landing_step,
+        last_develop_step,
+        preview_max_long_edge,
+        thumb_cache_max_mib,
+        map_tile_provider,
+        map_offline_mode: stored.map_offline_mode,
+        map_tile_ttl_days,
     })
 }
 
@@ -1151,21 +1604,35 @@ fn write_preferences_transaction(
             .export_quality
             .clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
     );
+    let export_webp_quality = i64::from(
+        preferences
+            .export_webp_quality
+            .clamp(MIN_WEBP_QUALITY, MAX_WEBP_QUALITY),
+    );
     let export_max_long_edge = preferences
         .export_max_long_edge
         .map(|px| i64::from(px.clamp(MIN_MAX_LONG_EDGE, MAX_MAX_LONG_EDGE)));
     let export_dpi = preferences
         .export_dpi
         .map(|d| i64::from(d.clamp(MIN_EXPORT_DPI, MAX_EXPORT_DPI)));
+    let preview_max_long_edge =
+        i64::from(normalize_preview_max_long_edge(preferences.preview_max_long_edge));
+    let thumb_cache_max_mib =
+        i64::from(normalize_thumb_cache_max_mib(preferences.thumb_cache_max_mib));
+    let map_tile_ttl_days = i64::from(normalize_tile_ttl_days(preferences.map_tile_ttl_days));
     transaction.execute(
         "INSERT INTO app_preferences
             (singleton, folders_only, include_subfolders, separate_by_folder,
              show_only_images, import_mode, import_include_subfolders,
-             import_raw_only, library_sort, library_sort_asc, lensfun_dir,
-             export_dir, export_same_as_original, export_quality,
+             import_raw_only, import_skip_duplicates, library_sort, library_sort_asc, lensfun_dir,
+             export_dir, export_same_as_original, export_format, export_quality,
+             export_tiff_bit_depth, export_tiff_compression, export_png_bit_depth,
+             export_webp_lossless, export_webp_quality,
              export_max_long_edge, export_dpi, export_remove_metadata,
-             export_remove_gps, export_collision)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             export_remove_gps, export_collision,
+             develop_landing_step, last_develop_step, preview_max_long_edge,
+             thumb_cache_max_mib, map_tile_provider, map_offline_mode, map_tile_ttl_days)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
          ON CONFLICT(singleton) DO UPDATE SET
             folders_only=excluded.folders_only,
             include_subfolders=excluded.include_subfolders,
@@ -1174,17 +1641,31 @@ fn write_preferences_transaction(
             import_mode=excluded.import_mode,
             import_include_subfolders=excluded.import_include_subfolders,
             import_raw_only=excluded.import_raw_only,
+            import_skip_duplicates=excluded.import_skip_duplicates,
             library_sort=excluded.library_sort,
             library_sort_asc=excluded.library_sort_asc,
             lensfun_dir=excluded.lensfun_dir,
             export_dir=excluded.export_dir,
             export_same_as_original=excluded.export_same_as_original,
+            export_format=excluded.export_format,
             export_quality=excluded.export_quality,
+            export_tiff_bit_depth=excluded.export_tiff_bit_depth,
+            export_tiff_compression=excluded.export_tiff_compression,
+            export_png_bit_depth=excluded.export_png_bit_depth,
+            export_webp_lossless=excluded.export_webp_lossless,
+            export_webp_quality=excluded.export_webp_quality,
             export_max_long_edge=excluded.export_max_long_edge,
             export_dpi=excluded.export_dpi,
             export_remove_metadata=excluded.export_remove_metadata,
             export_remove_gps=excluded.export_remove_gps,
-            export_collision=excluded.export_collision",
+            export_collision=excluded.export_collision,
+            develop_landing_step=excluded.develop_landing_step,
+            last_develop_step=excluded.last_develop_step,
+            preview_max_long_edge=excluded.preview_max_long_edge,
+            thumb_cache_max_mib=excluded.thumb_cache_max_mib,
+            map_tile_provider=excluded.map_tile_provider,
+            map_offline_mode=excluded.map_offline_mode,
+            map_tile_ttl_days=excluded.map_tile_ttl_days",
         params![
             preferences.folders_only,
             preferences.include_subfolders,
@@ -1196,17 +1677,31 @@ fn write_preferences_transaction(
             },
             preferences.import_include_subfolders,
             preferences.import_raw_only,
+            preferences.import_skip_duplicates,
             preferences.library_sort.as_db_value(),
             preferences.library_sort_asc,
             lensfun_dir_bytes,
             export_dir_bytes,
             preferences.export_same_as_original,
+            preferences.export_formats.as_db_value(),
             export_quality,
+            preferences.export_tiff_bit_depth.as_db_value(),
+            preferences.export_tiff_compression.as_db_value(),
+            preferences.export_png_bit_depth.as_db_value(),
+            preferences.export_webp_lossless,
+            export_webp_quality,
             export_max_long_edge,
             export_dpi,
             preferences.export_remove_metadata,
             preferences.export_remove_gps,
             preferences.export_collision.as_db_value(),
+            preferences.develop_landing_step.as_db_value(),
+            preferences.last_develop_step.as_db_value(),
+            preview_max_long_edge,
+            thumb_cache_max_mib,
+            preferences.map_tile_provider.as_db_value(),
+            preferences.map_offline_mode,
+            map_tile_ttl_days,
         ],
     )?;
     transaction.execute("DELETE FROM library_roots", [])?;
@@ -1348,6 +1843,30 @@ fn settings_worker(
                             created_id: None,
                         });
                     }
+                    Err(error) => {
+                        let _ = updates.send(SettingsUpdate::CollectionError(error.to_string()));
+                    }
+                }
+            }
+            Request::BackfillCollectionFingerprints(backfills) => {
+                if let Ok(true) = backfill_collection_fingerprints_tx(&mut connection, &backfills) {
+                    if let Ok(collections) = load_collections(&connection) {
+                        let _ = updates.send(SettingsUpdate::CollectionsUpdated {
+                            collections,
+                            created_id: None,
+                        });
+                    }
+                }
+            }
+            Request::RelocateCollectionPaths(relocations) => {
+                match relocate_collection_paths_tx(&mut connection, &relocations) {
+                    Ok((true, collections)) => {
+                        let _ = updates.send(SettingsUpdate::CollectionsUpdated {
+                            collections,
+                            created_id: None,
+                        });
+                    }
+                    Ok((false, _)) => {}
                     Err(error) => {
                         let _ = updates.send(SettingsUpdate::CollectionError(error.to_string()));
                     }
@@ -1509,17 +2028,34 @@ mod tests {
             import_mode: ImportMode::Copy,
             import_include_subfolders: true,
             import_raw_only: true,
+            import_skip_duplicates: false,
             library_sort: LibrarySort::Filename,
             library_sort_asc: true,
             lensfun_dir: Some(PathBuf::from("/custom/lensfun")),
             export_dir: Some(PathBuf::from("/exports/web")),
             export_same_as_original: true,
+            export_formats: ExportFormats::from_iter_or_default([
+                crate::core::export::ExportFormat::Jpeg,
+                crate::core::export::ExportFormat::Tiff,
+            ]),
             export_quality: 82,
+            export_tiff_bit_depth: ExportBitDepth::Bit8,
+            export_tiff_compression: TiffCompression::Lzw,
+            export_png_bit_depth: ExportBitDepth::Bit16,
+            export_webp_lossless: true,
+            export_webp_quality: 77,
             export_max_long_edge: Some(2048),
             export_dpi: Some(72),
             export_remove_metadata: false,
             export_remove_gps: true,
             export_collision: ExportCollisionPolicy::Overwrite,
+            develop_landing_step: DevelopLandingStep::ExposureWb,
+            last_develop_step: PersistedDevelopStep::Masks,
+            preview_max_long_edge: 3072,
+            thumb_cache_max_mib: 1024,
+            map_tile_provider: TileProvider::OpenTopoMap,
+            map_offline_mode: true,
+            map_tile_ttl_days: 90,
         };
         worker.save(preferences.clone());
         drop(worker); // shutdown flushes the latest snapshot
@@ -2085,6 +2621,240 @@ mod tests {
         let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
         assert!(loaded.camera_defaults.is_empty());
         drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_v9_database_to_v10_with_export_format_defaults() {
+        let path = temporary_database();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        import_include_subfolders INTEGER NOT NULL DEFAULT 0,
+                        import_raw_only INTEGER NOT NULL DEFAULT 0,
+                        library_sort TEXT NOT NULL,
+                        library_sort_asc INTEGER NOT NULL DEFAULT 0,
+                        lensfun_dir BLOB,
+                        export_dir BLOB,
+                        export_same_as_original INTEGER NOT NULL DEFAULT 0,
+                        export_quality INTEGER NOT NULL DEFAULT 90,
+                        export_max_long_edge INTEGER,
+                        export_dpi INTEGER,
+                        export_remove_metadata INTEGER NOT NULL DEFAULT 0,
+                        export_remove_gps INTEGER NOT NULL DEFAULT 0,
+                        export_collision TEXT NOT NULL DEFAULT 'auto_rename'
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    INSERT INTO app_preferences VALUES (
+                        1, 0, 1, 1, 1, 'move', 0, 0, 'capture_date', 0, NULL, X'2F6F7574', 0, 88, 2048, 72, 0, 1, 'skip'
+                    );
+                    PRAGMA user_version = 9;",
+                )
+                .unwrap();
+            connection.execute_batch(IMPORT_HISTORY_SCHEMA_SQL).unwrap();
+            connection.execute_batch(COLLECTIONS_SCHEMA_SQL).unwrap();
+            connection.execute_batch(SMART_COLLECTIONS_SCHEMA_SQL).unwrap();
+            connection.execute_batch(CAMERA_DEFAULTS_SCHEMA_SQL).unwrap();
+        }
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.preferences.export_dir, Some(PathBuf::from("/out")));
+        assert_eq!(loaded.preferences.export_quality, 88);
+        assert_eq!(loaded.preferences.export_formats, ExportFormats::default());
+        assert_eq!(loaded.preferences.export_tiff_bit_depth, DEFAULT_TIFF_BIT_DEPTH);
+        assert_eq!(loaded.preferences.export_tiff_compression, TiffCompression::Deflate);
+        assert_eq!(loaded.preferences.export_png_bit_depth, DEFAULT_PNG_BIT_DEPTH);
+        assert!(!loaded.preferences.export_webp_lossless);
+        assert_eq!(loaded.preferences.export_webp_quality, DEFAULT_WEBP_QUALITY);
+        assert!(loaded.preferences.import_skip_duplicates);
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn collection_fingerprint_backfill_and_relocation_persist_and_deduplicate() {
+        let path = temporary_database();
+        let (worker, _) = SettingsWorker::open_at(&path).unwrap();
+        let old_p = PathBuf::from("/photos/old/a.NEF");
+        let new_p = PathBuf::from("/photos/new/a.NEF");
+        let dup_old = PathBuf::from("/photos/old/b.NEF");
+        let fp_a = ContentFingerprint {
+            file_size: 4096,
+            hash: [0xAA; 32],
+        };
+        let fp_b = ContentFingerprint {
+            file_size: 8192,
+            hash: [0xBB; 32],
+        };
+        worker.create_collection(
+            "Favorites".to_string(),
+            vec![old_p.clone(), dup_old.clone(), new_p.clone()],
+        );
+        // Wait for create + backfill + relocate by dropping and reopening.
+        let mut col_id = None;
+        for _ in 0..50 {
+            for upd in worker.drain_updates() {
+                if let SettingsUpdate::CollectionsUpdated { created_id, .. } = upd {
+                    col_id = created_id;
+                }
+            }
+            if col_id.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let col_id = col_id.expect("collection created");
+
+        worker.backfill_collection_fingerprints(vec![
+            (old_p.clone(), fp_a),
+            (dup_old.clone(), fp_b),
+        ]);
+        worker.relocate_collection_paths(vec![
+            // Relocating old_p -> new_p when new_p is already present deduplicates cleanly.
+            CollectionRelocation {
+                collection_id: col_id,
+                old_path: old_p.clone(),
+                new_path: new_p.clone(),
+                fingerprint: fp_a,
+            },
+            CollectionRelocation {
+                collection_id: col_id,
+                old_path: dup_old.clone(),
+                new_path: PathBuf::from("/photos/moved/b.NEF"),
+                fingerprint: fp_b,
+            },
+        ]);
+        drop(worker);
+
+        let (worker2, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.collections.len(), 1);
+        let col = &loaded.collections[0];
+        assert_eq!(
+            col.paths,
+            vec![new_p.clone(), PathBuf::from("/photos/moved/b.NEF")]
+        );
+        assert_eq!(
+            col.fingerprints.get(&PathBuf::from("/photos/moved/b.NEF")),
+            Some(&fp_b)
+        );
+        drop(worker2);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn migrates_v11_database_to_v12_with_settings_defaults() {
+        let path = temporary_database();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                        folders_only INTEGER NOT NULL,
+                        include_subfolders INTEGER NOT NULL,
+                        separate_by_folder INTEGER NOT NULL,
+                        show_only_images INTEGER NOT NULL,
+                        import_mode TEXT NOT NULL,
+                        import_include_subfolders INTEGER NOT NULL DEFAULT 0,
+                        import_raw_only INTEGER NOT NULL DEFAULT 0,
+                        import_skip_duplicates INTEGER NOT NULL DEFAULT 1,
+                        library_sort TEXT NOT NULL,
+                        library_sort_asc INTEGER NOT NULL DEFAULT 0,
+                        lensfun_dir BLOB,
+                        export_dir BLOB,
+                        export_same_as_original INTEGER NOT NULL DEFAULT 0,
+                        export_format TEXT NOT NULL DEFAULT 'jpeg',
+                        export_quality INTEGER NOT NULL DEFAULT 90,
+                        export_tiff_bit_depth TEXT NOT NULL DEFAULT '16_bit',
+                        export_tiff_compression TEXT NOT NULL DEFAULT 'deflate',
+                        export_png_bit_depth TEXT NOT NULL DEFAULT '8_bit',
+                        export_webp_lossless INTEGER NOT NULL DEFAULT 0,
+                        export_webp_quality INTEGER NOT NULL DEFAULT 85,
+                        export_max_long_edge INTEGER,
+                        export_dpi INTEGER,
+                        export_remove_metadata INTEGER NOT NULL DEFAULT 0,
+                        export_remove_gps INTEGER NOT NULL DEFAULT 0,
+                        export_collision TEXT NOT NULL DEFAULT 'auto_rename'
+                    );
+                    CREATE TABLE library_roots (
+                        position INTEGER PRIMARY KEY,
+                        path BLOB NOT NULL UNIQUE
+                    );
+                    INSERT INTO app_preferences VALUES (
+                        1, 0, 1, 1, 1, 'copy', 1, 1, 0, 'rating', 1, X'2F6C656E73', NULL, 0, 'jpeg', 92, '16_bit', 'deflate', '8_bit', 0, 85, NULL, NULL, 0, 0, 'auto_rename'
+                    );
+                    PRAGMA user_version = 11;",
+                )
+                .unwrap();
+            connection.execute_batch(IMPORT_HISTORY_SCHEMA_SQL).unwrap();
+            connection.execute_batch(COLLECTIONS_SCHEMA_SQL).unwrap();
+            connection.execute_batch(SMART_COLLECTIONS_SCHEMA_SQL).unwrap();
+            connection.execute_batch(CAMERA_DEFAULTS_SCHEMA_SQL).unwrap();
+        }
+
+        let (worker, loaded) = SettingsWorker::open_at(&path).unwrap();
+        let prefs = &loaded.preferences;
+        assert_eq!(prefs.lensfun_dir, Some(PathBuf::from("/lens")));
+        assert_eq!(prefs.develop_landing_step, DevelopLandingStep::Technical);
+        assert_eq!(prefs.last_develop_step, PersistedDevelopStep::Technical);
+        assert_eq!(prefs.preview_max_long_edge, DEFAULT_PREVIEW_MAX_LONG_EDGE);
+        assert_eq!(prefs.thumb_cache_max_mib, DEFAULT_THUMB_CACHE_MAX_MIB);
+        assert_eq!(prefs.map_tile_provider, TileProvider::OsmStandard);
+        assert!(!prefs.map_offline_mode);
+        assert_eq!(prefs.map_tile_ttl_days, DEFAULT_TILE_TTL_DAYS);
+        drop(worker);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn round_trips_v12_preferences_and_reset_preserves_paths() {
+        let path = temporary_database();
+        let (worker, _) = SettingsWorker::open_at(&path).unwrap();
+        let custom = AppPreferences {
+            library_roots: vec![PathBuf::from("/photos/2026")],
+            lensfun_dir: Some(PathBuf::from("/custom/lensfun")),
+            import_mode: ImportMode::Copy,
+            import_raw_only: true,
+            develop_landing_step: DevelopLandingStep::RememberLast,
+            last_develop_step: PersistedDevelopStep::ColorGrading,
+            preview_max_long_edge: 3072,
+            thumb_cache_max_mib: 1024,
+            map_tile_provider: TileProvider::OpenTopoMap,
+            map_offline_mode: true,
+            map_tile_ttl_days: 30,
+            ..AppPreferences::default()
+        };
+        worker.save(custom.clone());
+        drop(worker);
+
+        let (worker2, loaded) = SettingsWorker::open_at(&path).unwrap();
+        assert_eq!(loaded.preferences, custom);
+
+        let reset = loaded.preferences.reset_to_defaults_preserving_paths();
+        assert_eq!(reset.library_roots, vec![PathBuf::from("/photos/2026")]);
+        assert_eq!(reset.lensfun_dir, Some(PathBuf::from("/custom/lensfun")));
+        assert_eq!(reset.develop_landing_step, DevelopLandingStep::Technical);
+        assert_eq!(reset.preview_max_long_edge, DEFAULT_PREVIEW_MAX_LONG_EDGE);
+        assert_eq!(reset.thumb_cache_max_mib, DEFAULT_THUMB_CACHE_MAX_MIB);
+        assert_eq!(reset.map_tile_provider, TileProvider::OsmStandard);
+        assert!(!reset.map_offline_mode);
+        assert_eq!(reset.map_tile_ttl_days, DEFAULT_TILE_TTL_DAYS);
+        assert_eq!(reset.import_mode, ImportMode::Move);
+
+        drop(worker2);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

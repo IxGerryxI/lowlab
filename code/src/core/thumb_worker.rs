@@ -22,6 +22,7 @@ use std::thread;
 
 use uuid::Uuid;
 
+use crate::core::fingerprint::{self, ContentFingerprint};
 use crate::core::loader::{self, ImageMetadata};
 use crate::core::sidecar::{self, VirtualEditSummary};
 
@@ -55,6 +56,7 @@ pub struct ListingOptions {
     pub images_only: bool,
     pub raw_only: bool,
     pub include_metadata: bool,
+    pub compute_fingerprints: bool,
 }
 
 impl ListingOptions {
@@ -65,6 +67,7 @@ impl ListingOptions {
             images_only: true,
             raw_only: false,
             include_metadata: false,
+            compute_fingerprints: false,
         }
     }
 
@@ -74,6 +77,7 @@ impl ListingOptions {
             images_only: true,
             raw_only,
             include_metadata: false,
+            compute_fingerprints: true,
         }
     }
 }
@@ -99,6 +103,7 @@ pub enum ThumbResponse {
         generation: u64,
         path: PathBuf,
         image: Option<ThumbImage>,
+        fingerprint: Option<ContentFingerprint>,
     },
     /// Metadata and sidecar summary for `path`, sent after its `Thumb` when
     /// the request asked for metadata. Kept separate so thumbnails stream at
@@ -114,6 +119,7 @@ pub enum ThumbResponse {
         sidecar_gps_override: Option<Option<sidecar::GpsOverride>>,
         sidecar_group_id: Option<Option<Uuid>>,
         sidecar_group_cover: Option<bool>,
+        sidecar_tags: Option<Vec<String>>,
         has_gps: bool,
         sidecar_error: Option<String>,
     },
@@ -226,11 +232,17 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
                     Err(TryRecvError::Empty) => {}
                 }
                 let file_data = generate_file_data(&path, request.options.include_metadata);
+                let fingerprint = if request.options.compute_fingerprints {
+                    fingerprint::compute_partial_fingerprint(&path).ok()
+                } else {
+                    None
+                };
                 if responses
                     .send(ThumbResponse::Thumb {
                         generation: request.generation,
                         path: path.clone(),
                         image: file_data.image,
+                        fingerprint,
                     })
                     .is_err()
                 {
@@ -249,6 +261,7 @@ fn worker_loop(requests: mpsc::Receiver<Request>, responses: mpsc::Sender<ThumbR
                             sidecar_gps_override: file_data.sidecar.gps_override,
                             sidecar_group_id: file_data.sidecar.group_id,
                             sidecar_group_cover: file_data.sidecar.group_cover,
+                            sidecar_tags: file_data.sidecar.tags,
                             has_gps: file_data.has_gps,
                             sidecar_error: file_data.sidecar.error,
                         })
@@ -337,6 +350,7 @@ pub(crate) struct SidecarReadSummary {
     pub(crate) gps_override: Option<Option<sidecar::GpsOverride>>,
     pub(crate) group_id: Option<Option<Uuid>>,
     pub(crate) group_cover: Option<bool>,
+    pub(crate) tags: Option<Vec<String>>,
     pub(crate) error: Option<String>,
 }
 
@@ -415,6 +429,7 @@ fn read_sidecar_summary(path: &Path, include_metadata: bool) -> SidecarReadSumma
                 gps_override: Some(sidecar.metadata.gps_override),
                 group_id: Some(sidecar.metadata.group_id),
                 group_cover: Some(sidecar.metadata.group_cover),
+                tags: Some(sidecar.metadata.tags),
                 error: None,
             }
         }
@@ -429,6 +444,7 @@ fn read_sidecar_summary(path: &Path, include_metadata: bool) -> SidecarReadSumma
             gps_override: Some(None),
             group_id: Some(None),
             group_cover: Some(false),
+            tags: Some(Vec::new()),
             error: Some(error.to_string()),
         },
     }
@@ -641,6 +657,7 @@ mod tests {
                 images_only: true,
                 raw_only: false,
                 include_metadata: false,
+                compute_fingerprints: false,
             },
         )
         .unwrap();
@@ -668,6 +685,7 @@ mod tests {
                 images_only: false,
                 raw_only: false,
                 include_metadata: false,
+                compute_fingerprints: false,
             },
         )
         .unwrap();
@@ -717,6 +735,7 @@ mod tests {
                         generation,
                         path,
                         image,
+                        ..
                     } => {
                         assert_eq!(generation, 1);
                         assert_eq!(path, png);
@@ -761,6 +780,7 @@ mod tests {
                 images_only: true,
                 raw_only: false,
                 include_metadata: true,
+                compute_fingerprints: false,
             },
         );
 
@@ -827,6 +847,7 @@ mod tests {
                 images_only: true,
                 raw_only: false,
                 include_metadata: true,
+                compute_fingerprints: false,
             },
         );
 
@@ -856,6 +877,7 @@ mod tests {
                         generation,
                         path,
                         image,
+                        ..
                     } => {
                         assert_eq!(generation, 3);
                         assert_eq!(path, png);
@@ -942,6 +964,7 @@ mod tests {
                 images_only: true,
                 raw_only: false,
                 include_metadata: true,
+                compute_fingerprints: false,
             },
         );
 

@@ -13,7 +13,7 @@ use eframe::egui;
 use crate::core::gps::{
     self, GeoBounds, GpsCoordinates, GpxTrack, MAX_MERCATOR_LAT, MIN_MAP_ZOOM, TILE_SIZE,
 };
-use crate::core::map_tiles::{MapTileWorker, TileKey, TileProvider, TileResponse};
+use crate::core::map_tiles::{MapTilePolicy, MapTileWorker, TileKey, TileProvider, TileResponse};
 use crate::ui::filmstrip::GpsDragPayload;
 use crate::ui::icons;
 
@@ -40,6 +40,7 @@ pub struct MapOutcome {
     pub dropped_photos: Option<(Vec<PathBuf>, GpsCoordinates)>,
     pub moved_pin: Option<(Vec<PathBuf>, GpsCoordinates)>,
     pub clicked_paths: Option<Vec<PathBuf>>,
+    pub double_clicked_paths: Option<Vec<PathBuf>>,
 }
 
 struct DraggingPin {
@@ -61,6 +62,7 @@ pub struct GpsMapState {
     center_lon: f64,
     zoom: f64,
     provider: TileProvider,
+    policy: MapTilePolicy,
     worker: Option<MapTileWorker>,
     textures: HashMap<TileKey, (u64, egui::TextureHandle)>,
     failed_tiles: HashSet<TileKey>,
@@ -74,9 +76,18 @@ pub struct GpsMapState {
 }
 
 impl GpsMapState {
+    #[allow(dead_code)]
     pub fn new(ctx: egui::Context) -> Self {
+        Self::new_with_config(ctx, TileProvider::default(), MapTilePolicy::default())
+    }
+
+    pub fn new_with_config(
+        ctx: egui::Context,
+        provider: TileProvider,
+        policy: MapTilePolicy,
+    ) -> Self {
         let wake_ctx = ctx;
-        let worker = match MapTileWorker::spawn_with_wake(move || {
+        let worker = match MapTileWorker::spawn_with_wake_and_policy(policy, move || {
             wake_ctx.request_repaint();
         }) {
             Ok(worker) => Some(worker),
@@ -89,7 +100,8 @@ impl GpsMapState {
             center_lat: DEFAULT_CENTER_LAT,
             center_lon: DEFAULT_CENTER_LON,
             zoom: DEFAULT_ZOOM,
-            provider: TileProvider::OsmStandard,
+            provider,
+            policy,
             worker,
             textures: HashMap::new(),
             failed_tiles: HashSet::new(),
@@ -118,6 +130,25 @@ impl GpsMapState {
                 self.zoom = max_z;
             }
         }
+    }
+
+    pub fn set_policy(&mut self, policy: MapTilePolicy) {
+        if self.policy != policy {
+            self.policy = policy;
+            if let Some(worker) = self.worker.as_ref() {
+                worker.update_policy(policy);
+            }
+            self.failed_tiles.clear();
+            self.last_viewport_tiles.clear();
+            self.tile_error = None;
+        }
+    }
+
+    pub fn clear_tile_textures(&mut self) {
+        self.textures.clear();
+        self.failed_tiles.clear();
+        self.last_viewport_tiles.clear();
+        self.tile_error = None;
     }
 
     pub fn tile_error(&self) -> Option<&str> {
@@ -187,6 +218,9 @@ impl GpsMapState {
                     self.failed_tiles.remove(&key);
                     self.tile_error = None;
                 }
+                TileResponse::OfflineMiss { key } => {
+                    self.failed_tiles.insert(key);
+                }
                 TileResponse::Failed { key, message } => {
                     self.failed_tiles.insert(key);
                     self.tile_error = Some(message);
@@ -214,6 +248,23 @@ impl GpsMapState {
         }
     }
 
+    /// Returns the geographic bounding box currently visible on the map, or
+    /// `None` before the first rendered frame.
+    pub fn visible_bounds(&self) -> Option<GeoBounds> {
+        if self.last_map_size.x <= 1.0 || self.last_map_size.y <= 1.0 {
+            return None;
+        }
+        let map_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, self.last_map_size);
+        let (max_lat, min_lon) = self.screen_to_lat_lon(map_rect, map_rect.left_top());
+        let (min_lat, max_lon) = self.screen_to_lat_lon(map_rect, map_rect.right_bottom());
+        Some(GeoBounds {
+            min_lat: min_lat.min(max_lat),
+            max_lat: min_lat.max(max_lat),
+            min_lon: min_lon.min(max_lon),
+            max_lon: min_lon.max(max_lon),
+        })
+    }
+
     /// Renders the interactive slippy map inside `rect` (allocating the
     /// remaining available area of `ui`).
     pub fn show(
@@ -221,6 +272,19 @@ impl GpsMapState {
         ui: &mut egui::Ui,
         markers: &[MapMarker],
         gpx_track: Option<&GpxTrack>,
+    ) -> MapOutcome {
+        self.show_with_options(ui, markers, gpx_track, false)
+    }
+
+    /// Renders the interactive slippy map. When `read_only` is `true`, pin
+    /// dragging and filmstrip drops are disabled while click/double-click
+    /// inspection, zooming, and panning remain active.
+    pub fn show_with_options(
+        &mut self,
+        ui: &mut egui::Ui,
+        markers: &[MapMarker],
+        gpx_track: Option<&GpxTrack>,
+        read_only: bool,
     ) -> MapOutcome {
         let mut outcome = MapOutcome::default();
         let ctx = ui.ctx().clone();
@@ -242,8 +306,14 @@ impl GpsMapState {
             self.zoom = zoom;
         }
 
-        let active_filmstrip_drag: Option<GpsDragPayload> =
-            egui::DragAndDrop::payload::<GpsDragPayload>(&ctx).map(|p| (*p).clone());
+        let active_filmstrip_drag: Option<GpsDragPayload> = if read_only {
+            None
+        } else {
+            egui::DragAndDrop::payload::<GpsDragPayload>(&ctx).map(|p| (*p).clone())
+        };
+        if read_only {
+            self.dragging_pin = None;
+        }
 
         // Handle cursor-anchored mouse wheel zoom when hovering the map.
         if response.hovered() {
@@ -322,16 +392,24 @@ impl GpsMapState {
                 egui::vec2(PIN_HIT_RADIUS_PX * 2.0, PIN_HIT_RADIUS_PX * 2.0),
             );
             let pin_id = ui.make_persistent_id(("gps-map-pin", idx, cluster.paths.first()));
-            let pin_resp = ui.interact(hit_rect, pin_id, egui::Sense::click_and_drag());
+            let sense = if read_only {
+                egui::Sense::click()
+            } else {
+                egui::Sense::click_and_drag()
+            };
+            let pin_resp = ui.interact(hit_rect, pin_id, sense);
             let hovered = pin_resp.hovered() && active_filmstrip_drag.is_none();
             if hovered {
                 pin_hovered = true;
             }
-            let tip = format_cluster_tooltip(cluster);
+            let tip = format_cluster_tooltip(cluster, read_only);
+            let hover_cursor = if read_only {
+                egui::CursorIcon::PointingHand
+            } else {
+                egui::CursorIcon::Grab
+            };
             let pin_resp = if active_filmstrip_drag.is_none() {
-                pin_resp
-                    .on_hover_cursor(egui::CursorIcon::Grab)
-                    .on_hover_text(tip)
+                pin_resp.on_hover_cursor(hover_cursor).on_hover_text(tip)
             } else {
                 pin_resp
             };
@@ -339,12 +417,14 @@ impl GpsMapState {
             paint_cluster_pin(ui, &map_painter, cluster, hovered);
 
             if active_filmstrip_drag.is_none() && self.dragging_pin.is_none() {
-                if pin_resp.drag_started() {
+                if !read_only && pin_resp.drag_started() {
                     self.dragging_pin = Some(DraggingPin {
                         paths: cluster.paths.clone(),
                         coords: cluster.coords,
                     });
                     pin_consumed_drag = true;
+                } else if pin_resp.double_clicked() {
+                    outcome.double_clicked_paths = Some(cluster.paths.clone());
                 } else if pin_resp.clicked() {
                     outcome.clicked_paths = Some(cluster.paths.clone());
                 }
@@ -599,41 +679,13 @@ impl GpsMapState {
     }
 
     fn cluster_markers(&self, map_rect: egui::Rect, markers: &[MapMarker]) -> Vec<ScreenCluster> {
-        let mut clusters: Vec<ScreenCluster> = Vec::new();
-        let radius_sq = CLUSTER_RADIUS_PX * CLUSTER_RADIUS_PX;
-        let visible = map_rect.expand(32.0);
-
-        for marker in markers {
-            // Hide pins currently being dragged (painted separately as ghost).
-            if let Some(dragging) = self.dragging_pin.as_ref() {
-                if !marker.is_preview && dragging.paths.contains(&marker.path) {
-                    continue;
-                }
-            }
-            let pos =
-                self.lat_lon_to_screen(map_rect, marker.coords.latitude, marker.coords.longitude);
-            if !visible.contains(pos) {
-                continue;
-            }
-            if let Some(existing) = clusters
-                .iter_mut()
-                .find(|c| c.is_preview == marker.is_preview && c.screen_pos.distance_sq(pos) <= radius_sq)
-            {
-                existing.paths.push(marker.path.clone());
-                existing.any_selected |= marker.is_selected;
-                existing.any_primary |= marker.is_primary;
-            } else {
-                clusters.push(ScreenCluster {
-                    screen_pos: pos,
-                    coords: marker.coords,
-                    paths: vec![marker.path.clone()],
-                    any_selected: marker.is_selected,
-                    any_primary: marker.is_primary,
-                    is_preview: marker.is_preview,
-                });
-            }
-        }
-        clusters
+        let dragging_paths = self.dragging_pin.as_ref().map(|d| d.paths.as_slice());
+        cluster_markers_spatial(
+            map_rect,
+            markers,
+            dragging_paths,
+            |lat, lon| self.lat_lon_to_screen(map_rect, lat, lon),
+        )
     }
 
     fn show_zoom_buttons(&mut self, ui: &mut egui::Ui, map_rect: egui::Rect) {
@@ -671,11 +723,12 @@ impl GpsMapState {
         let text_color = egui::Color32::from_gray(225);
 
         // Bottom-right attribution (required by OSM / OpenTopoMap).
-        let attr_galley = painter.layout_no_wrap(
-            self.provider.attribution().to_string(),
-            font.clone(),
-            text_color,
-        );
+        let attr_text = if self.policy.offline_only {
+            format!("{}  ·  Offline", self.provider.attribution())
+        } else {
+            self.provider.attribution().to_string()
+        };
+        let attr_galley = painter.layout_no_wrap(attr_text, font.clone(), text_color);
         let attr_size = attr_galley.size() + egui::vec2(12.0, 6.0);
         let attr_rect = egui::Rect::from_min_size(
             egui::pos2(
@@ -888,7 +941,7 @@ fn paint_drop_crosshair(
     );
 }
 
-fn format_cluster_tooltip(cluster: &ScreenCluster) -> String {
+fn format_cluster_tooltip(cluster: &ScreenCluster, read_only: bool) -> String {
     let mut lines = Vec::new();
     if cluster.paths.len() == 1 {
         let name = cluster.paths[0]
@@ -911,6 +964,127 @@ fn format_cluster_tooltip(cluster: &ScreenCluster) -> String {
     if let Some(alt) = cluster.coords.altitude {
         lines.push(format!("Altitude: {}", gps::format_altitude(alt)));
     }
-    lines.push("Click to select · Drag pin to move".to_string());
+    if read_only {
+        if cluster.paths.len() == 1 {
+            lines.push("Click to select · Double-click to Develop".to_string());
+        } else {
+            lines.push("Click to browse cluster · Double-click to zoom in".to_string());
+        }
+    } else {
+        lines.push("Click to select · Drag pin to move".to_string());
+    }
     lines.join("\n")
+}
+
+/// O(N) 2D screen-grid spatial clustering for smooth 60 FPS global map rendering
+/// across tens of thousands of geotagged photos.
+fn cluster_markers_spatial<F>(
+    map_rect: egui::Rect,
+    markers: &[MapMarker],
+    dragging_paths: Option<&[PathBuf]>,
+    project: F,
+) -> Vec<ScreenCluster>
+where
+    F: Fn(f64, f64) -> egui::Pos2,
+{
+    let mut clusters: Vec<ScreenCluster> = Vec::new();
+    let mut grid: HashMap<(bool, i32, i32), Vec<usize>> = HashMap::new();
+    let radius_sq = CLUSTER_RADIUS_PX * CLUSTER_RADIUS_PX;
+    let inv_cell = 1.0 / CLUSTER_RADIUS_PX;
+    let visible = map_rect.expand(32.0);
+
+    for marker in markers {
+        if let Some(dragging) = dragging_paths {
+            if !marker.is_preview && dragging.contains(&marker.path) {
+                continue;
+            }
+        }
+        let pos = project(marker.coords.latitude, marker.coords.longitude);
+        if !visible.contains(pos) {
+            continue;
+        }
+        let cx = ((pos.x - map_rect.left()) * inv_cell).floor() as i32;
+        let cy = ((pos.y - map_rect.top()) * inv_cell).floor() as i32;
+
+        let mut matched_idx = None;
+        'search: for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(bucket) = grid.get(&(marker.is_preview, cx + dx, cy + dy)) {
+                    for &idx in bucket {
+                        if clusters[idx].screen_pos.distance_sq(pos) <= radius_sq {
+                            matched_idx = Some(idx);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(idx) = matched_idx {
+            let existing = &mut clusters[idx];
+            existing.paths.push(marker.path.clone());
+            existing.any_selected |= marker.is_selected;
+            existing.any_primary |= marker.is_primary;
+        } else {
+            let idx = clusters.len();
+            clusters.push(ScreenCluster {
+                screen_pos: pos,
+                coords: marker.coords,
+                paths: vec![marker.path.clone()],
+                any_selected: marker.is_selected,
+                any_primary: marker.is_primary,
+                is_preview: marker.is_preview,
+            });
+            grid.entry((marker.is_preview, cx, cy))
+                .or_default()
+                .push(idx);
+        }
+    }
+    clusters
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_clustering_merges_nearby_and_separates_distant_markers() {
+        let map_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let markers = vec![
+            MapMarker {
+                path: PathBuf::from("/a.nef"),
+                coords: GpsCoordinates::new(48.2082, 16.3738, None),
+                is_selected: false,
+                is_primary: false,
+                is_preview: false,
+            },
+            MapMarker {
+                path: PathBuf::from("/b.nef"),
+                coords: GpsCoordinates::new(48.2083, 16.3739, None),
+                is_selected: true,
+                is_primary: false,
+                is_preview: false,
+            },
+            MapMarker {
+                path: PathBuf::from("/c.nef"),
+                coords: GpsCoordinates::new(47.2692, 11.4041, None),
+                is_selected: false,
+                is_primary: true,
+                is_preview: false,
+            },
+        ];
+        // Project directly into deterministic screen coordinates.
+        let clusters = cluster_markers_spatial(map_rect, &markers, None, |lat, _lon| {
+            if lat > 48.0 {
+                egui::pos2(200.0 + ((lat - 48.2082) * 10000.0) as f32, 200.0)
+            } else {
+                egui::pos2(500.0, 300.0)
+            }
+        });
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].paths.len(), 2);
+        assert!(clusters[0].any_selected);
+        assert_eq!(clusters[1].paths.len(), 1);
+        assert!(clusters[1].any_primary);
+    }
 }

@@ -16,6 +16,16 @@ egui_extras = { version = "0.36", default-features = false, features = ["svg"] }
 # orientation). Already an indirect dependency of eframe/arboard; the codec
 # features only add small pure-Rust decoders.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff"] }
+# Direct PNG & TIFF encoder access (already direct dependencies of `image` in
+# Cargo.lock; zero new transitive crates) for 16-bit streaming PNG with pHYs/
+# sRGB/eXIf chunks and compressed TIFF (Deflate/LZW + Horizontal Predictor)
+# with native IFD0/ExifIFD/GPSIFD metadata.
+png = "0.18"
+tiff = "0.11"
+# Statically linked Google libwebp (BSD-3-Clause C compiled via `cc`, MIT/
+# Apache-2.0 Rust wrapper) for lossy (VP8) and lossless (VP8L) WebP export;
+# pure-Rust `image-webp` only supports lossless encoding.
+webp = { version = "0.3", default-features = false }
 # Embedded EXIF for capture dates and camera/lens metadata outside LibRaw.
 kamadak-exif = "0.6"
 # Pure-Rust read-only XML parser for Lensfun lens correction profiles.

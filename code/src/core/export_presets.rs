@@ -1,5 +1,5 @@
-//! Built-in (`Web`, `Print`) and user-saved export presets persisted as atomic
-//! TOML files under `$XDG_CONFIG_HOME/lowlab/export-presets/`.
+//! Built-in (`Web`, `Print`, `Archive`) and user-saved export presets
+//! persisted as atomic TOML files under `$XDG_CONFIG_HOME/lowlab/export-presets/`.
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -10,14 +10,33 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::core::export::{
-    ExportCollisionPolicy, ExportDestination, MAX_EXPORT_DPI, MAX_JPEG_QUALITY, MAX_MAX_LONG_EDGE,
-    MIN_EXPORT_DPI, MIN_JPEG_QUALITY, MIN_MAX_LONG_EDGE,
+    ExportBitDepth, ExportCollisionPolicy, ExportDestination, ExportFormat, ExportFormats,
+    TiffCompression, DEFAULT_JPEG_QUALITY, DEFAULT_PNG_BIT_DEPTH, DEFAULT_TIFF_BIT_DEPTH,
+    DEFAULT_WEBP_QUALITY, MAX_EXPORT_DPI, MAX_JPEG_QUALITY, MAX_MAX_LONG_EDGE, MAX_WEBP_QUALITY,
+    MIN_EXPORT_DPI, MIN_JPEG_QUALITY, MIN_MAX_LONG_EDGE, MIN_WEBP_QUALITY,
 };
 use crate::core::import::is_safe_subfolder;
 
 pub const EXPORT_PRESET_SCHEMA_VERSION: u32 = 1;
 pub const BUILTIN_WEB_ID: &str = "builtin:web";
 pub const BUILTIN_PRINT_ID: &str = "builtin:print";
+pub const BUILTIN_ARCHIVE_ID: &str = "builtin:archive";
+
+const fn default_jpeg_quality() -> u8 {
+    DEFAULT_JPEG_QUALITY
+}
+
+const fn default_tiff_bit_depth() -> ExportBitDepth {
+    DEFAULT_TIFF_BIT_DEPTH
+}
+
+const fn default_png_bit_depth() -> ExportBitDepth {
+    DEFAULT_PNG_BIT_DEPTH
+}
+
+const fn default_webp_quality() -> u8 {
+    DEFAULT_WEBP_QUALITY
+}
 
 /// Optional destination section stored inside a user export preset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,22 +49,22 @@ pub struct ExportPresetDestination {
 }
 
 /// Export settings captured inside a preset.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportPresetValues {
+    pub formats: ExportFormats,
     pub jpeg_quality: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiff_bit_depth: ExportBitDepth,
+    pub tiff_compression: TiffCompression,
+    pub png_bit_depth: ExportBitDepth,
+    pub webp_lossless: bool,
+    pub webp_quality: u8,
     pub max_long_edge: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpi: Option<u16>,
-    #[serde(default)]
     pub remove_metadata: bool,
-    #[serde(default)]
     pub remove_gps: bool,
-    #[serde(default)]
     pub collision: ExportCollisionPolicy,
     /// `None` on built-in presets (leaves user's current destination untouched).
     /// `Some(...)` on user presets (recalls destination mode & subfolder).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<ExportPresetDestination>,
 }
 
@@ -76,7 +95,13 @@ impl ExportPresetValues {
             None => None,
         };
         Ok(Self {
+            formats: self.formats,
             jpeg_quality: self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY),
+            tiff_bit_depth: self.tiff_bit_depth,
+            tiff_compression: self.tiff_compression,
+            png_bit_depth: self.png_bit_depth,
+            webp_lossless: self.webp_lossless,
+            webp_quality: self.webp_quality.clamp(MIN_WEBP_QUALITY, MAX_WEBP_QUALITY),
             max_long_edge: self
                 .max_long_edge
                 .map(|px| px.clamp(MIN_MAX_LONG_EDGE, MAX_MAX_LONG_EDGE)),
@@ -104,8 +129,88 @@ struct ExportPresetFile {
     schema_version: u32,
     id: String,
     name: String,
-    #[serde(flatten)]
-    values: ExportPresetValues,
+    /// Legacy Phase 7.3 single-format key read for backward compatibility.
+    #[serde(default, skip_serializing)]
+    format: Option<ExportFormat>,
+    /// Multi-format list written by current presets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    formats: Option<Vec<ExportFormat>>,
+    #[serde(default = "default_jpeg_quality")]
+    jpeg_quality: u8,
+    #[serde(default = "default_tiff_bit_depth")]
+    tiff_bit_depth: ExportBitDepth,
+    #[serde(default)]
+    tiff_compression: TiffCompression,
+    #[serde(default = "default_png_bit_depth")]
+    png_bit_depth: ExportBitDepth,
+    #[serde(default)]
+    webp_lossless: bool,
+    #[serde(default = "default_webp_quality")]
+    webp_quality: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_long_edge: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dpi: Option<u16>,
+    #[serde(default)]
+    remove_metadata: bool,
+    #[serde(default)]
+    remove_gps: bool,
+    #[serde(default)]
+    collision: ExportCollisionPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<ExportPresetDestination>,
+}
+
+impl ExportPresetFile {
+    fn from_values(id: String, name: String, values: &ExportPresetValues) -> Self {
+        Self {
+            schema_version: EXPORT_PRESET_SCHEMA_VERSION,
+            id,
+            name,
+            format: None,
+            formats: Some(values.formats.to_vec()),
+            jpeg_quality: values.jpeg_quality,
+            tiff_bit_depth: values.tiff_bit_depth,
+            tiff_compression: values.tiff_compression,
+            png_bit_depth: values.png_bit_depth,
+            webp_lossless: values.webp_lossless,
+            webp_quality: values.webp_quality,
+            max_long_edge: values.max_long_edge,
+            dpi: values.dpi,
+            remove_metadata: values.remove_metadata,
+            remove_gps: values.remove_gps,
+            collision: values.collision,
+            destination: values.destination.clone(),
+        }
+    }
+
+    fn into_values(self) -> Result<ExportPresetValues, ExportPresetError> {
+        let formats = match self.formats {
+            Some(list) => ExportFormats::try_from_slice(&list).ok_or_else(|| {
+                ExportPresetError::Invalid("export preset formats must not be empty".to_string())
+            })?,
+            None => match self.format {
+                Some(single) => ExportFormats::single(single),
+                None => ExportFormats::single(ExportFormat::Jpeg),
+            },
+        };
+        ExportPresetValues {
+            formats,
+            jpeg_quality: self.jpeg_quality,
+            tiff_bit_depth: self.tiff_bit_depth,
+            tiff_compression: self.tiff_compression,
+            png_bit_depth: self.png_bit_depth,
+            webp_lossless: self.webp_lossless,
+            webp_quality: self.webp_quality,
+            max_long_edge: self.max_long_edge,
+            dpi: self.dpi,
+            remove_metadata: self.remove_metadata,
+            remove_gps: self.remove_gps,
+            collision: self.collision,
+            destination: self.destination,
+        }
+        .normalized()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,7 +230,7 @@ impl std::fmt::Display for ExportPresetError {
 
 impl std::error::Error for ExportPresetError {}
 
-/// Built-in export presets compiled into LowLab (`Web` and `Print`).
+/// Built-in export presets compiled into LowLab (`Web`, `Print`, and `Archive`).
 pub fn builtin_export_presets() -> Vec<ExportPresetDefinition> {
     vec![
         ExportPresetDefinition {
@@ -134,7 +239,13 @@ pub fn builtin_export_presets() -> Vec<ExportPresetDefinition> {
             builtin: true,
             path: None,
             values: ExportPresetValues {
+                formats: ExportFormats::single(ExportFormat::Jpeg),
                 jpeg_quality: 82,
+                tiff_bit_depth: DEFAULT_TIFF_BIT_DEPTH,
+                tiff_compression: TiffCompression::Deflate,
+                png_bit_depth: DEFAULT_PNG_BIT_DEPTH,
+                webp_lossless: false,
+                webp_quality: DEFAULT_WEBP_QUALITY,
                 max_long_edge: Some(2048),
                 dpi: Some(72),
                 remove_metadata: false,
@@ -149,7 +260,34 @@ pub fn builtin_export_presets() -> Vec<ExportPresetDefinition> {
             builtin: true,
             path: None,
             values: ExportPresetValues {
+                formats: ExportFormats::single(ExportFormat::Jpeg),
                 jpeg_quality: 95,
+                tiff_bit_depth: DEFAULT_TIFF_BIT_DEPTH,
+                tiff_compression: TiffCompression::Deflate,
+                png_bit_depth: DEFAULT_PNG_BIT_DEPTH,
+                webp_lossless: false,
+                webp_quality: DEFAULT_WEBP_QUALITY,
+                max_long_edge: None,
+                dpi: Some(300),
+                remove_metadata: false,
+                remove_gps: false,
+                collision: ExportCollisionPolicy::AutoRename,
+                destination: None,
+            },
+        },
+        ExportPresetDefinition {
+            id: BUILTIN_ARCHIVE_ID.to_string(),
+            name: "Archive".to_string(),
+            builtin: true,
+            path: None,
+            values: ExportPresetValues {
+                formats: ExportFormats::single(ExportFormat::Tiff),
+                jpeg_quality: DEFAULT_JPEG_QUALITY,
+                tiff_bit_depth: ExportBitDepth::Bit16,
+                tiff_compression: TiffCompression::Deflate,
+                png_bit_depth: DEFAULT_PNG_BIT_DEPTH,
+                webp_lossless: false,
+                webp_quality: DEFAULT_WEBP_QUALITY,
                 max_long_edge: None,
                 dpi: Some(300),
                 remove_metadata: false,
@@ -243,10 +381,11 @@ fn read_export_preset_file(path: &Path) -> Result<ExportPresetDefinition, Export
             "export preset id must not be empty".to_string(),
         ));
     }
-    let values = parsed.values.normalized()?;
+    let id = parsed.id.clone();
+    let values = parsed.into_values()?;
 
     Ok(ExportPresetDefinition {
-        id: parsed.id,
+        id,
         name,
         builtin: false,
         path: Some(path.to_path_buf()),
@@ -288,12 +427,7 @@ pub fn save_user_export_preset_in(
         }
     };
 
-    let file = ExportPresetFile {
-        schema_version: EXPORT_PRESET_SCHEMA_VERSION,
-        id: id.clone(),
-        name: name.clone(),
-        values: values.clone(),
-    };
+    let file = ExportPresetFile::from_values(id.clone(), name.clone(), &values);
     let content =
         toml::to_string_pretty(&file).map_err(|e| ExportPresetError::Parse(e.to_string()))?;
 
@@ -411,13 +545,14 @@ mod tests {
     }
 
     #[test]
-    fn builtin_web_and_print_presets_have_expected_defaults() {
+    fn builtin_web_print_and_archive_presets_have_expected_defaults() {
         let presets = builtin_export_presets();
-        assert_eq!(presets.len(), 2);
+        assert_eq!(presets.len(), 3);
 
         let web = presets.iter().find(|p| p.id == BUILTIN_WEB_ID).unwrap();
         assert_eq!(web.name, "Web");
         assert!(web.builtin);
+        assert_eq!(web.values.formats, ExportFormats::single(ExportFormat::Jpeg));
         assert_eq!(web.values.jpeg_quality, 82);
         assert_eq!(web.values.max_long_edge, Some(2048));
         assert_eq!(web.values.dpi, Some(72));
@@ -429,6 +564,7 @@ mod tests {
         let print = presets.iter().find(|p| p.id == BUILTIN_PRINT_ID).unwrap();
         assert_eq!(print.name, "Print");
         assert!(print.builtin);
+        assert_eq!(print.values.formats, ExportFormats::single(ExportFormat::Jpeg));
         assert_eq!(print.values.jpeg_quality, 95);
         assert_eq!(print.values.max_long_edge, None);
         assert_eq!(print.values.dpi, Some(300));
@@ -436,6 +572,22 @@ mod tests {
         assert!(!print.values.remove_gps);
         assert_eq!(print.values.collision, ExportCollisionPolicy::AutoRename);
         assert_eq!(print.values.destination, None);
+
+        let archive = presets.iter().find(|p| p.id == BUILTIN_ARCHIVE_ID).unwrap();
+        assert_eq!(archive.name, "Archive");
+        assert!(archive.builtin);
+        assert_eq!(
+            archive.values.formats,
+            ExportFormats::single(ExportFormat::Tiff)
+        );
+        assert_eq!(archive.values.tiff_bit_depth, ExportBitDepth::Bit16);
+        assert_eq!(archive.values.tiff_compression, TiffCompression::Deflate);
+        assert_eq!(archive.values.max_long_edge, None);
+        assert_eq!(archive.values.dpi, Some(300));
+        assert!(!archive.values.remove_metadata);
+        assert!(!archive.values.remove_gps);
+        assert_eq!(archive.values.collision, ExportCollisionPolicy::AutoRename);
+        assert_eq!(archive.values.destination, None);
     }
 
     #[test]
@@ -443,7 +595,13 @@ mod tests {
         let dir = temp_presets_dir("roundtrip");
 
         let client_values = ExportPresetValues {
+            formats: ExportFormats::from_iter_or_default([ExportFormat::Jpeg, ExportFormat::Webp]),
             jpeg_quality: 88,
+            tiff_bit_depth: ExportBitDepth::Bit16,
+            tiff_compression: TiffCompression::Deflate,
+            png_bit_depth: ExportBitDepth::Bit8,
+            webp_lossless: false,
+            webp_quality: 84,
             max_long_edge: Some(3000),
             dpi: Some(150),
             remove_metadata: true,
@@ -461,9 +619,15 @@ mod tests {
         let saved_path = saved.path.clone().unwrap();
         assert!(saved_path.is_file());
 
-        // Second preset with explicit folder destination.
-        let archive_values = ExportPresetValues {
+        // Second preset with explicit folder destination and 16-bit PNG + TIFF.
+        let master_values = ExportPresetValues {
+            formats: ExportFormats::from_iter_or_default([ExportFormat::Tiff, ExportFormat::Png]),
             jpeg_quality: 98,
+            tiff_bit_depth: ExportBitDepth::Bit16,
+            tiff_compression: TiffCompression::Lzw,
+            png_bit_depth: ExportBitDepth::Bit16,
+            webp_lossless: true,
+            webp_quality: 90,
             max_long_edge: None,
             dpi: Some(300),
             remove_metadata: false,
@@ -471,13 +635,13 @@ mod tests {
             collision: ExportCollisionPolicy::Overwrite,
             destination: Some(ExportPresetDestination {
                 mode: ExportDestination::Folder {
-                    path: PathBuf::from("/exports/archive"),
+                    path: PathBuf::from("/exports/master"),
                 },
                 subfolder: None,
             }),
         };
-        let archive =
-            save_user_export_preset_in(&dir, "Archive", archive_values.clone(), None).unwrap();
+        let master =
+            save_user_export_preset_in(&dir, "Master PNG", master_values.clone(), None).unwrap();
 
         // Corrupt sibling TOML is skipped cleanly with a warning.
         fs::write(dir.join("broken.toml"), "not = [valid").unwrap();
@@ -485,14 +649,14 @@ mod tests {
         let (loaded, warnings) = load_user_export_presets_from(&dir);
         assert_eq!(warnings.len(), 1);
         assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].name, "Archive");
-        assert_eq!(loaded[0].values, archive_values);
-        assert_eq!(loaded[1].name, "Client Delivery");
-        assert_eq!(loaded[1].values, client_values);
+        assert_eq!(loaded[0].name, "Client Delivery");
+        assert_eq!(loaded[0].values, client_values);
+        assert_eq!(loaded[1].name, "Master PNG");
+        assert_eq!(loaded[1].values, master_values);
 
         // Update existing user preset in place.
         let updated_values = ExportPresetValues {
-            jpeg_quality: 75,
+            webp_quality: 75,
             ..client_values
         };
         let updated = save_user_export_preset_in(
@@ -510,8 +674,67 @@ mod tests {
         assert_eq!(found.values, updated_values);
 
         delete_user_export_preset(&saved_path).unwrap();
-        delete_user_export_preset(archive.path.as_deref().unwrap()).unwrap();
+        delete_user_export_preset(master.path.as_deref().unwrap()).unwrap();
         assert!(!saved_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_legacy_v1_jpeg_only_and_single_format_export_presets() {
+        let dir = temp_presets_dir("legacy-v1");
+        let legacy_path = dir.join("legacy-web.toml");
+        fs::write(
+            &legacy_path,
+            r#"
+schema_version = 1
+id = "user:legacy-1"
+name = "Legacy Web"
+jpeg_quality = 80
+max_long_edge = 1600
+dpi = 72
+remove_metadata = false
+remove_gps = true
+collision = "auto_rename"
+"#,
+        )
+        .unwrap();
+
+        let single_format_path = dir.join("single-tiff.toml");
+        fs::write(
+            &single_format_path,
+            r#"
+schema_version = 1
+id = "user:single-tiff"
+name = "Single TIFF"
+format = "tiff"
+tiff_bit_depth = "16_bit"
+tiff_compression = "lzw"
+"#,
+        )
+        .unwrap();
+
+        let (loaded, warnings) = load_user_export_presets_from(&dir);
+        assert!(warnings.is_empty());
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "Legacy Web");
+        assert_eq!(
+            loaded[0].values.formats,
+            ExportFormats::single(ExportFormat::Jpeg)
+        );
+        assert_eq!(loaded[0].values.jpeg_quality, 80);
+        assert_eq!(loaded[0].values.tiff_bit_depth, DEFAULT_TIFF_BIT_DEPTH);
+        assert_eq!(loaded[0].values.tiff_compression, TiffCompression::Deflate);
+        assert_eq!(loaded[0].values.png_bit_depth, DEFAULT_PNG_BIT_DEPTH);
+        assert!(!loaded[0].values.webp_lossless);
+        assert_eq!(loaded[0].values.webp_quality, DEFAULT_WEBP_QUALITY);
+
+        assert_eq!(loaded[1].name, "Single TIFF");
+        assert_eq!(
+            loaded[1].values.formats,
+            ExportFormats::single(ExportFormat::Tiff)
+        );
+        assert_eq!(loaded[1].values.tiff_compression, TiffCompression::Lzw);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -521,7 +744,7 @@ mod tests {
         let dir = temp_presets_dir("validate");
         let base_values = builtin_export_presets()[0].values.clone();
 
-        for bad_name in ["", "   ", "web", "WEB", "Print"] {
+        for bad_name in ["", "   ", "web", "WEB", "Print", "archive", "ARCHIVE"] {
             assert!(
                 save_user_export_preset_in(&dir, bad_name, base_values.clone(), None).is_err(),
                 "expected rejection for name {bad_name:?}"

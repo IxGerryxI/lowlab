@@ -15,7 +15,7 @@ use crate::core::gps::{
     self, GeoBounds, GpsCoordinates, GpxMatchStatus, GpxTrack,
 };
 use crate::core::loader::ImageMetadata;
-use crate::core::map_tiles::TileProvider;
+use crate::core::map_tiles::{MapTilePolicy, TileProvider};
 use crate::core::sidecar::GpsOverride;
 use crate::ui::filmstrip::{self, FilmstripPinState, FilmstripState};
 use crate::ui::gps_map::{GpsMapState, MapMarker};
@@ -190,6 +190,8 @@ impl GpsWorkspace {
     pub fn open(
         initial_selection: Option<PathBuf>,
         browse_dir: Option<PathBuf>,
+        map_provider: TileProvider,
+        map_policy: MapTilePolicy,
         ctx: egui::Context,
     ) -> Self {
         let mut selected = HashSet::new();
@@ -200,7 +202,7 @@ impl GpsWorkspace {
             .filter(|d| d.is_dir())
             .unwrap_or_else(default_browse_dir);
         Self {
-            map: GpsMapState::new(ctx),
+            map: GpsMapState::new_with_config(ctx, map_provider, map_policy),
             filmstrip: FilmstripState::new(),
             selected,
             primary: initial_selection,
@@ -234,6 +236,22 @@ impl GpsWorkspace {
 
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         self.map.poll(ctx)
+    }
+
+    pub fn map_provider(&self) -> TileProvider {
+        self.map.provider()
+    }
+
+    pub fn set_map_provider(&mut self, provider: TileProvider) {
+        self.map.set_provider(provider);
+    }
+
+    pub fn set_map_policy(&mut self, policy: MapTilePolicy) {
+        self.map.set_policy(policy);
+    }
+
+    pub fn clear_map_tile_textures(&mut self) {
+        self.map.clear_tile_textures();
     }
 
     /// Loads a `.gpx` track from disk (called from OS file drop or picker modal).

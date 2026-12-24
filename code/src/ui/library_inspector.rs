@@ -7,8 +7,10 @@
 use eframe::egui;
 
 use crate::core::collections::CollectionRecord;
+use crate::core::library_query::TagChoice;
 use crate::core::sidecar::CullFlag;
 use crate::core::stack_worker::StackMode;
+use crate::ui::tag_editor::{self, TagEditorAction, TagEditorState};
 
 const STAR_ACTIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xB4, 0x00);
 
@@ -25,6 +27,8 @@ pub struct MultiSelectionSummary<'a> {
     pub shared_cull: Option<CullFlag>,
     pub has_clipboard: bool,
     pub any_in_group: bool,
+    pub tag_counts: &'a [(String, usize)],
+    pub all_tags: &'a [TagChoice],
     pub collections: &'a [CollectionRecord],
     pub active_collection: Option<(i64, &'a str)>,
 }
@@ -34,6 +38,8 @@ pub struct MultiSelectionSummary<'a> {
 pub enum MultiSelectionAction {
     SetRating(u8),
     SetCullFlag(CullFlag),
+    AddTag(String),
+    RemoveTag(String),
     PasteAdjustments { open_picker: bool },
     OpenBatchPresetPicker,
     RequestResetEdits,
@@ -50,6 +56,7 @@ pub enum MultiSelectionAction {
 pub fn show(
     ui: &mut egui::Ui,
     summary: &MultiSelectionSummary<'_>,
+    tag_editor_state: &mut TagEditorState,
 ) -> Option<MultiSelectionAction> {
     let mut action = None;
 
@@ -140,6 +147,19 @@ pub fn show(
             }
         }
     });
+
+    if let Some(tag_action) = tag_editor::show_multi(
+        ui,
+        tag_editor_state,
+        summary.count,
+        summary.tag_counts,
+        summary.all_tags,
+    ) {
+        action = Some(match tag_action {
+            TagEditorAction::AddTag(tag) => MultiSelectionAction::AddTag(tag),
+            TagEditorAction::RemoveTag(tag) => MultiSelectionAction::RemoveTag(tag),
+        });
+    }
 
     ui.add_space(6.0);
     ui.separator();

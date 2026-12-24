@@ -97,6 +97,28 @@ pub const MASK_OPACITY_MAX: f32 = 100.0;
 pub const BRUSH_FLOW_MIN: f32 = 1.0;
 pub const BRUSH_FLOW_MAX: f32 = 100.0;
 
+pub const MAX_TAG_LEN: usize = 64;
+pub const MAX_TAGS_PER_IMAGE: usize = 64;
+
+/// Normalizes a raw user-entered tag: trims ends and collapses internal
+/// whitespace runs to a single ASCII space. Returns `Err` if empty or longer
+/// than `MAX_TAG_LEN` characters.
+pub fn normalize_tag(raw: &str) -> Result<String, SidecarError> {
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return Err(SidecarError::Invalid("tag cannot be empty".to_string()));
+    }
+    if collapsed.chars().count() > MAX_TAG_LEN {
+        return Err(SidecarError::Invalid(format!(
+            "tag must be at most {MAX_TAG_LEN} characters"
+        )));
+    }
+    Ok(collapsed)
+}
+
 fn default_true() -> bool {
     true
 }
@@ -2246,6 +2268,31 @@ pub struct SidecarMetadata {
     /// True when this image is the designated Group Cover for `group_id`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub group_cover: bool,
+    /// Flat, case-insensitively unique keywords/tags for this photo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+impl SidecarMetadata {
+    /// Normalizes whitespace, removes empty/overlong entries, deduplicates
+    /// case-insensitively (preserving first display casing), and caps length.
+    pub fn normalize_tags(&mut self) {
+        let mut seen = std::collections::HashSet::with_capacity(self.tags.len());
+        let mut clean = Vec::with_capacity(self.tags.len().min(MAX_TAGS_PER_IMAGE));
+        for raw in std::mem::take(&mut self.tags) {
+            let Ok(normalized) = normalize_tag(&raw) else {
+                continue;
+            };
+            let lower = normalized.to_lowercase();
+            if seen.insert(lower) {
+                clean.push(normalized);
+                if clean.len() >= MAX_TAGS_PER_IMAGE {
+                    break;
+                }
+            }
+        }
+        self.tags = clean;
+    }
 }
 
 fn is_default_cull(flag: &CullFlag) -> bool {
@@ -2545,6 +2592,42 @@ impl ImageSidecar {
         self.metadata.group_cover = group_id.is_some() && group_cover;
     }
 
+    /// Adds a normalized tag if not already present (case-insensitive).
+    /// Returns `Ok(true)` when added, `Ok(false)` when already present.
+    pub fn add_tag(&mut self, raw: &str) -> Result<bool, SidecarError> {
+        let normalized = normalize_tag(raw)?;
+        let lower = normalized.to_lowercase();
+        if self
+            .metadata
+            .tags
+            .iter()
+            .any(|existing| existing.to_lowercase() == lower)
+        {
+            return Ok(false);
+        }
+        if self.metadata.tags.len() >= MAX_TAGS_PER_IMAGE {
+            return Err(SidecarError::Invalid(format!(
+                "an image can have at most {MAX_TAGS_PER_IMAGE} tags"
+            )));
+        }
+        self.metadata.tags.push(normalized);
+        Ok(true)
+    }
+
+    /// Removes a tag matching `raw` case-insensitively. Returns `true` when
+    /// a tag was removed.
+    pub fn remove_tag(&mut self, raw: &str) -> bool {
+        let Ok(normalized) = normalize_tag(raw) else {
+            return false;
+        };
+        let lower = normalized.to_lowercase();
+        let before = self.metadata.tags.len();
+        self.metadata
+            .tags
+            .retain(|existing| existing.to_lowercase() != lower);
+        self.metadata.tags.len() != before
+    }
+
     /// Resets the active virtual edit's develop adjustments back to neutral
     /// while preserving global metadata (rating, cull flag, GPS, and group).
     pub fn reset_active_edits(&mut self) {
@@ -2578,6 +2661,25 @@ impl ImageSidecar {
             return Err(SidecarError::Invalid(
                 "group_cover cannot be true without group_id".to_string(),
             ));
+        }
+        if self.metadata.tags.len() > MAX_TAGS_PER_IMAGE {
+            return Err(SidecarError::Invalid(format!(
+                "an image can have at most {MAX_TAGS_PER_IMAGE} tags"
+            )));
+        }
+        let mut seen_tags = std::collections::HashSet::with_capacity(self.metadata.tags.len());
+        for tag in &self.metadata.tags {
+            let normalized = normalize_tag(tag)?;
+            if normalized != *tag {
+                return Err(SidecarError::Invalid(
+                    "tags must be trimmed and normalized".to_string(),
+                ));
+            }
+            if !seen_tags.insert(normalized.to_lowercase()) {
+                return Err(SidecarError::Invalid(
+                    "duplicate tag in sidecar metadata".to_string(),
+                ));
+            }
         }
         let mut ids = std::collections::HashSet::with_capacity(self.edits.len());
         for edit in &self.edits {
@@ -2660,6 +2762,7 @@ pub fn read_sidecar(path: &Path) -> Result<(ImageSidecar, bool), SidecarError> {
     if version < CURRENT_SCHEMA_VERSION {
         migrate(&mut sidecar)?;
     }
+    sidecar.metadata.normalize_tags();
     sidecar.validate()?;
     Ok((sidecar, true))
 }
@@ -3933,5 +4036,40 @@ mod tests {
         let (_, edited2, hash2) = sc.active_edit_fingerprint();
         assert!(edited2);
         assert_eq!(hash2, h1);
+    }
+
+    #[test]
+    fn metadata_tags_normalize_deduplicate_and_round_trip_v1() {
+        let mut sc = ImageSidecar::new();
+        let empty_toml = toml::to_string_pretty(&sc).expect("serialize empty");
+        assert!(!empty_toml.contains("tags"));
+
+        assert_eq!(sc.add_tag("  Night   Sky  "), Ok(true));
+        assert_eq!(sc.add_tag("night sky"), Ok(false));
+        assert_eq!(sc.add_tag("Österreich"), Ok(true));
+        assert_eq!(sc.add_tag("österreich"), Ok(false));
+        assert!(sc.add_tag("   ").is_err());
+        assert!(sc.add_tag(&"a".repeat(MAX_TAG_LEN + 1)).is_err());
+        assert_eq!(sc.metadata.tags, vec!["Night Sky", "Österreich"]);
+
+        let raw = toml::to_string_pretty(&sc).expect("serialize with tags");
+        let parsed: ImageSidecar = toml::from_str(&raw).expect("parse with tags");
+        assert_eq!(parsed.metadata.tags, vec!["Night Sky", "Österreich"]);
+        assert!(parsed.validate().is_ok());
+
+        assert!(sc.remove_tag("ÖSTERREICH"));
+        assert!(!sc.remove_tag("nonexistent"));
+        assert_eq!(sc.metadata.tags, vec!["Night Sky"]);
+
+        // Loading a hand-edited sidecar normalizes messy/duplicate tags cleanly.
+        let mut messy = sc.clone();
+        messy.metadata.tags = vec![
+            "  IR   720nm ".to_string(),
+            "ir 720nm".to_string(),
+            "".to_string(),
+        ];
+        messy.metadata.normalize_tags();
+        assert_eq!(messy.metadata.tags, vec!["IR 720nm"]);
+        assert!(messy.validate().is_ok());
     }
 }

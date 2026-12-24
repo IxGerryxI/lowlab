@@ -181,7 +181,7 @@ pub fn show(
         if ui
             .add_enabled(
                 summary.has_clipboard && has_raw,
-                egui::Button::new("Paste…"),
+                egui::Button::new("Choose Adjustments"),
             )
             .on_hover_text("Choose Develop steps to paste (Ctrl+Shift+V)")
             .clicked()
@@ -191,7 +191,7 @@ pub fn show(
     });
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(has_raw, egui::Button::new("Apply Preset…"))
+            .add_enabled(has_raw, egui::Button::new("Apply Preset"))
             .on_hover_text("Apply a Step 3/5 preset to selected RAW photos")
             .clicked()
         {
@@ -207,14 +207,14 @@ pub fn show(
     });
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(has_raw, egui::Button::new("New Virtual Edit…"))
+            .add_enabled(has_raw, egui::Button::new("New Virtual Edit"))
             .on_hover_text("Create a new blank Virtual Edit on selected RAW photos and set it active")
             .clicked()
         {
             action = Some(MultiSelectionAction::BatchVirtualEdit { duplicate: false });
         }
         if ui
-            .add_enabled(has_raw, egui::Button::new("Duplicate Edit…"))
+            .add_enabled(has_raw, egui::Button::new("Duplicate Edit"))
             .on_hover_text("Duplicate the active Virtual Edit on selected RAW photos and set it active")
             .clicked()
         {
@@ -230,14 +230,14 @@ pub fn show(
     let can_stack = summary.raw_count >= 2;
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(can_stack, egui::Button::new("HDR Stack…"))
+            .add_enabled(can_stack, egui::Button::new("HDR Stack"))
             .on_hover_text("Merge selected RAW/DNG exposure brackets into a floating-point Linear DNG")
             .clicked()
         {
             action = Some(MultiSelectionAction::OpenStackDialog(StackMode::Hdr));
         }
         if ui
-            .add_enabled(can_stack, egui::Button::new("Focus Stack…"))
+            .add_enabled(can_stack, egui::Button::new("Focus Stack"))
             .on_hover_text("Fuse selected RAW/DNG focus slices into a floating-point Linear DNG")
             .clicked()
         {
@@ -277,7 +277,7 @@ pub fn show(
         if !summary.collections.is_empty() {
             ui.separator();
         }
-        if ui.button("New Collection from Selection…").clicked() {
+        if ui.button("New Collection from Selection").clicked() {
             action = Some(MultiSelectionAction::NewCollectionFromSelection);
             ui.close();
         }

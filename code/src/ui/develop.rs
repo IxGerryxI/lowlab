@@ -265,7 +265,7 @@ pub struct DevelopUiResult {
     pub needs_render: bool,
     /// Active Step 1 tool mode changed (e.g. entering/exiting CropPreview).
     pub tool_changed: bool,
-    /// User clicked the Step 3 "Presets…" button to open the modal dialog.
+    /// User clicked the Step 3 "Presets" button to open the modal dialog.
     pub open_presets_modal: bool,
     /// Request an off-UI-thread Film Negative Auto-Analyze pass (on first enable
     /// or clicking "Auto").
@@ -2150,7 +2150,7 @@ fn show_normalization_step(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
                         if ui
-                            .button(egui::RichText::new("Save…").size(11.0))
+                            .button(egui::RichText::new("Save").size(11.0))
                             .on_hover_text(
                                 "Save current Color Profile, WB Range, WB, and Channel Swap as a reusable Filter Preset",
                             )
@@ -2649,7 +2649,7 @@ fn show_color_grading_step(
         let btn_w = (ui.available_width() - clear_w - gap).max(96.0);
         let label = match preset.as_ref() {
             Some(p) => format!("Preset: {}", p.name),
-            None => "Presets…".to_string(),
+            None => "Presets".to_string(),
         };
         if highlight_action_button(
             ui,

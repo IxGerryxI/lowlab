@@ -2827,7 +2827,7 @@ impl LibraryState {
                     toolbar_field(ui, 104.0, |ui| {
                         ui.label(" ");
                         if ui
-                            .button("Save Smart…")
+                            .button("Save Smart")
                             .on_hover_text("Save current filters as a dynamic Smart Collection")
                             .clicked()
                         {
@@ -3066,7 +3066,7 @@ impl LibraryState {
                                         self.date_range_filter,
                                         DateRangeFilter::Custom { .. }
                                     );
-                                    if ui.selectable_label(is_custom, "Custom…").clicked()
+                                    if ui.selectable_label(is_custom, "Custom").clicked()
                                         && !is_custom
                                     {
                                         self.date_range_filter = DateRangeFilter::Custom {
@@ -3863,6 +3863,8 @@ impl LibraryState {
         slot_is_collapsed: bool,
         ops: &mut GridFrameOps<'_>,
     ) {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.set_min_width(180.0);
         let selected_paths = {
             let paths = self.selection.ordered_paths(&self.ordered_slot_paths);
             if paths.is_empty() {
@@ -3917,7 +3919,7 @@ impl LibraryState {
             }
         });
 
-        if ui.button("Tags…").clicked() {
+        if ui.button("Tags").clicked() {
             *ops.action = Some(LibraryAction::FocusTagEditor);
             ui.close();
         }
@@ -3950,7 +3952,7 @@ impl LibraryState {
         if ui
             .add_enabled(
                 ops.has_clipboard && has_raw,
-                egui::Button::new("Paste Adjustments…"),
+                egui::Button::new("Choose Adjustments"),
             )
             .clicked()
         {
@@ -3961,7 +3963,7 @@ impl LibraryState {
             ui.close();
         }
         if ui
-            .add_enabled(has_raw, egui::Button::new("Apply Preset…"))
+            .add_enabled(has_raw, egui::Button::new("Apply Preset"))
             .clicked()
         {
             *ops.action = Some(LibraryAction::OpenBatchPresetPicker(selected_paths.clone()));
@@ -4014,14 +4016,14 @@ impl LibraryState {
                         ui.close();
                     }
                 } else {
-                    if ui.button("New Virtual Edit…").clicked() {
+                    if ui.button("New Virtual Edit").clicked() {
                         *ops.action = Some(LibraryAction::CreateVirtualEdit {
                             paths: selected_paths.clone(),
                             duplicate: false,
                         });
                         ui.close();
                     }
-                    if ui.button("Duplicate Active Edit…").clicked() {
+                    if ui.button("Duplicate Active Edit").clicked() {
                         *ops.action = Some(LibraryAction::CreateVirtualEdit {
                             paths: selected_paths.clone(),
                             duplicate: true,
@@ -4044,17 +4046,17 @@ impl LibraryState {
         } else {
             None
         };
+        ui.separator();
         if let Some(targets) = stack_targets {
-            ui.separator();
             ui.menu_button("Stack", |ui| {
-                if ui.button("HDR Stack…").clicked() {
+                if ui.button("HDR Stack").clicked() {
                     *ops.action = Some(LibraryAction::OpenStackDialog {
                         mode: StackMode::Hdr,
                         paths: targets.clone(),
                     });
                     ui.close();
                 }
-                if ui.button("Focus Stack…").clicked() {
+                if ui.button("Focus Stack").clicked() {
                     *ops.action = Some(LibraryAction::OpenStackDialog {
                         mode: StackMode::Focus,
                         paths: targets.clone(),
@@ -4062,59 +4064,70 @@ impl LibraryState {
                     ui.close();
                 }
             });
+        } else {
+            ui.add_enabled(
+                false,
+                egui::Button::new("Stack")
+                    .right_text(egui::containers::menu::SubMenuButton::RIGHT_ARROW),
+            )
+            .on_disabled_hover_text(
+                "Select 2 or more RAW/DNG photos (or a collapsed Image Group with 2+ RAWs) to stack",
+            );
         }
 
-        ui.separator();
-
-        // Image Group commands.
-        if let Some(gid) = slot_group_id {
-            let toggle_label = if slot_is_collapsed {
-                "Expand Group"
-            } else {
-                "Collapse Group"
-            };
-            if ui.button(toggle_label).clicked() {
-                *ops.toggle_group = Some(gid);
-                ui.close();
-            }
-            if ui.button("Select All in Group").clicked() {
-                *ops.select_group_id = Some(gid);
-                ui.close();
-            }
-            if !slot_is_collapsed && !multi {
-                let already_cover = self
-                    .sidecar_groups
-                    .get(clicked_path)
-                    .is_some_and(|m| m.is_cover);
-                if ui
-                    .add_enabled(!already_cover, egui::Button::new("Set as Group Cover"))
-                    .clicked()
-                {
-                    *ops.action = Some(LibraryAction::SetGroupCover(clicked_path.to_path_buf()));
+        // Image Group commands (only emit a leading separator when at least one
+        // group command applies so two separators never appear back-to-back).
+        let any_in_group = selected_paths
+            .iter()
+            .any(|p| self.sidecar_groups.contains_key(p));
+        let has_group_commands = slot_group_id.is_some() || multi || any_in_group;
+        if has_group_commands {
+            ui.separator();
+            if let Some(gid) = slot_group_id {
+                let toggle_label = if slot_is_collapsed {
+                    "Expand Group"
+                } else {
+                    "Collapse Group"
+                };
+                if ui.button(toggle_label).clicked() {
+                    *ops.toggle_group = Some(gid);
                     ui.close();
                 }
+                if ui.button("Select All in Group").clicked() {
+                    *ops.select_group_id = Some(gid);
+                    ui.close();
+                }
+                if !slot_is_collapsed && !multi {
+                    let already_cover = self
+                        .sidecar_groups
+                        .get(clicked_path)
+                        .is_some_and(|m| m.is_cover);
+                    if ui
+                        .add_enabled(!already_cover, egui::Button::new("Set as Group Cover"))
+                        .clicked()
+                    {
+                        *ops.action = Some(LibraryAction::SetGroupCover(clicked_path.to_path_buf()));
+                        ui.close();
+                    }
+                }
             }
-        }
-        if multi && ui.button("Group Selected").clicked() {
-            let collapsed_groups = self
-                .collapsed_groups_in_paths(&selected_paths)
-                .into_iter()
-                .map(|g| g.group_id)
-                .collect();
-            *ops.action = Some(LibraryAction::GroupPaths {
-                paths: selected_paths.clone(),
-                primary: Some(clicked_path.to_path_buf()),
-                collapsed_groups,
-            });
-            ui.close();
-        }
-        if selected_paths
-            .iter()
-            .any(|p| self.sidecar_groups.contains_key(p))
-            && ui.button("Ungroup").clicked()
-        {
-            *ops.action = Some(LibraryAction::UngroupPaths(selected_paths.clone()));
-            ui.close();
+            if multi && ui.button("Group Selected").clicked() {
+                let collapsed_groups = self
+                    .collapsed_groups_in_paths(&selected_paths)
+                    .into_iter()
+                    .map(|g| g.group_id)
+                    .collect();
+                *ops.action = Some(LibraryAction::GroupPaths {
+                    paths: selected_paths.clone(),
+                    primary: Some(clicked_path.to_path_buf()),
+                    collapsed_groups,
+                });
+                ui.close();
+            }
+            if any_in_group && ui.button("Ungroup").clicked() {
+                *ops.action = Some(LibraryAction::UngroupPaths(selected_paths.clone()));
+                ui.close();
+            }
         }
 
         ui.separator();
@@ -4133,7 +4146,7 @@ impl LibraryState {
             if !ops.collections.is_empty() {
                 ui.separator();
             }
-            if ui.button("New Collection from Selection…").clicked() {
+            if ui.button("New Collection from Selection").clicked() {
                 *ops.action = Some(LibraryAction::OpenNewCollectionFromSelection(
                     selected_paths.clone(),
                 ));
@@ -5336,5 +5349,97 @@ mod tests {
         // Drain any egui texture deltas before dropping the headless context.
         let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
         output.textures_delta.clear();
+    }
+
+    fn collect_menu_texts_and_separators(
+        shape: &egui::Shape,
+        texts: &mut Vec<(String, f32)>,
+        separators: &mut Vec<f32>,
+    ) {
+        match shape {
+            egui::Shape::Text(text_shape) => {
+                texts.push((
+                    text_shape.galley.text().to_owned(),
+                    text_shape.visual_bounding_rect().center().y,
+                ));
+            }
+            egui::Shape::LineSegment { points, .. } => {
+                if (points[0].y - points[1].y).abs() < 0.5
+                    && (points[1].x - points[0].x).abs() > 40.0
+                {
+                    separators.push(points[0].y);
+                }
+            }
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_menu_texts_and_separators(child, texts, separators);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn context_menu_shows_disabled_stack_and_never_renders_adjacent_separators() {
+        let library = LibraryState::new(false, false, true, LibrarySort::CaptureDate, false);
+        let ctx = egui::Context::default();
+        let path = PathBuf::from("/photos/single_raw.nef");
+        let collections: Vec<CollectionRecord> = Vec::new();
+        let mut toggle_group = None;
+        let mut select_group_id = None;
+        let mut action = None;
+
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut ops = GridFrameOps {
+                        collections: &collections,
+                        has_clipboard: false,
+                        active_collection: None,
+                        scroll_to_primary: false,
+                        toggle_group: &mut toggle_group,
+                        select_group_id: &mut select_group_id,
+                        action: &mut action,
+                    };
+                    library.render_cell_context_menu(ui, &path, None, false, &mut ops);
+                });
+            },
+        );
+        output.textures_delta.clear();
+
+        let mut texts = Vec::new();
+        let mut separators = Vec::new();
+        for clipped in &output.shapes {
+            collect_menu_texts_and_separators(&clipped.shape, &mut texts, &mut separators);
+        }
+
+        assert!(
+            texts.iter().any(|(text, _)| text == "Stack"),
+            "Stack entry should remain visible (greyed out) for a single ungrouped RAW"
+        );
+        separators.sort_by(|a, b| a.total_cmp(b));
+        assert!(
+            separators.len() >= 4,
+            "expected multiple section separators, got {}",
+            separators.len()
+        );
+        for pair in separators.windows(2) {
+            let has_label_between = texts
+                .iter()
+                .any(|(_, y)| *y > pair[0] + 1.0 && *y < pair[1] - 1.0);
+            assert!(
+                has_label_between,
+                "found two adjacent separators without any menu item between y={} and y={}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 }

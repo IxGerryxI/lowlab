@@ -597,12 +597,12 @@ fn collections_body(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<Sideb
                 action = Some(SidebarAction::NavigateCollection(id));
             }
             row.context_menu(|ui| {
-                if ui.button("Rename…").clicked() {
+                if ui.button("Rename").clicked() {
                     open_rename = Some((id, false, name.clone()));
                     ui.close();
                 }
                 if ui
-                    .button(egui::RichText::new("Delete…").color(egui::Color32::LIGHT_RED))
+                    .button(egui::RichText::new("Delete").color(egui::Color32::LIGHT_RED))
                     .clicked()
                 {
                     open_delete = Some((id, false, name.clone()));
@@ -626,12 +626,12 @@ fn collections_body(ui: &mut egui::Ui, state: &mut SidebarState) -> Option<Sideb
                 action = Some(SidebarAction::NavigateSmartCollection(id));
             }
             row.context_menu(|ui| {
-                if ui.button("Rename…").clicked() {
+                if ui.button("Rename").clicked() {
                     open_rename = Some((id, true, name.clone()));
                     ui.close();
                 }
                 if ui
-                    .button(egui::RichText::new("Delete…").color(egui::Color32::LIGHT_RED))
+                    .button(egui::RichText::new("Delete").color(egui::Color32::LIGHT_RED))
                     .clicked()
                 {
                     open_delete = Some((id, true, name.clone()));

@@ -18,6 +18,7 @@ const SCROLL_BAR_PADDING: f32 = 14.0;
 /// Total vertical height reserved for the filmstrip strip (thumbs + scrollbar).
 pub const FILMSTRIP_HEIGHT: f32 = THUMB_EDGE + SCROLL_BAR_PADDING + 6.0;
 const DRAG_PREVIEW_EDGE: f32 = 60.0;
+const DEVELOP_FILMSTRIP_MENU_MIN_WIDTH: f32 = 180.0;
 
 /// Location pin indicator state for one filmstrip thumbnail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,6 +47,39 @@ pub struct GpsFilmstripClick {
     pub range_select: bool,
 }
 
+/// Action emitted by the Develop horizontal Working Set filmstrip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevelopFilmstripAction {
+    /// Left-clicked a thumbnail to open it in Develop.
+    Open(PathBuf),
+    /// Right-click → Copy Adjustments (RAW-only).
+    CopyAdjustments(PathBuf),
+    /// Right-click → Paste Adjustments (using the active `AdjustmentPasteMask`)
+    /// or Choose Adjustments (opening the step picker modal).
+    PasteAdjustments { path: PathBuf, open_picker: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FilmstripAdjustmentMenuState {
+    can_copy: bool,
+    can_paste: bool,
+    copy_disabled_hint: &'static str,
+    paste_disabled_hint: &'static str,
+}
+
+fn adjustment_menu_state(is_raw: bool, has_clipboard: bool) -> FilmstripAdjustmentMenuState {
+    FilmstripAdjustmentMenuState {
+        can_copy: is_raw,
+        can_paste: is_raw && has_clipboard,
+        copy_disabled_hint: "Copy Adjustments is only available for RAW photos",
+        paste_disabled_hint: if !is_raw {
+            "Paste Adjustments is only available for RAW photos"
+        } else {
+            "Copy adjustments from a RAW photo first"
+        },
+    }
+}
+
 #[derive(Default)]
 pub struct FilmstripState {
     last_active: Option<PathBuf>,
@@ -57,17 +91,20 @@ impl FilmstripState {
     }
 
     /// Renders all image files in `files` as a horizontal scrollable strip for
-    /// Develop. Returns `Some(path)` when the user clicks a thumbnail.
+    /// Develop. Emits `Open` on left-click and adjustment Copy/Paste actions
+    /// from the thumbnail right-click context menu.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         files: &[PathBuf],
         thumbs: &HashMap<PathBuf, Option<egui::TextureHandle>>,
         active_path: Option<&Path>,
+        has_clipboard: bool,
         has_gps: impl Fn(&Path) -> bool,
         rating: impl Fn(&Path) -> Option<u8>,
-    ) -> Option<PathBuf> {
-        let mut clicked = None;
+    ) -> Option<DevelopFilmstripAction> {
+        let mut action = None;
 
         let active_changed = self.last_active.as_deref() != active_path;
         if active_changed {
@@ -143,14 +180,59 @@ impl FilmstripState {
                                 response.scroll_to_me(Some(egui::Align::Center));
                             }
                             if response.clicked() {
-                                clicked = Some(path.clone());
+                                action = Some(DevelopFilmstripAction::Open(path.clone()));
                             }
+                            let menu_path = path.clone();
+                            let menu =
+                                adjustment_menu_state(loader::is_raw_path(path), has_clipboard);
+                            response.context_menu(|ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                ui.set_min_width(DEVELOP_FILMSTRIP_MENU_MIN_WIDTH);
+                                if ui
+                                    .add_enabled(menu.can_copy, egui::Button::new("Copy Adjustments"))
+                                    .on_disabled_hover_text(menu.copy_disabled_hint)
+                                    .clicked()
+                                {
+                                    action = Some(DevelopFilmstripAction::CopyAdjustments(
+                                        menu_path.clone(),
+                                    ));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        menu.can_paste,
+                                        egui::Button::new("Paste Adjustments"),
+                                    )
+                                    .on_disabled_hover_text(menu.paste_disabled_hint)
+                                    .clicked()
+                                {
+                                    action = Some(DevelopFilmstripAction::PasteAdjustments {
+                                        path: menu_path.clone(),
+                                        open_picker: false,
+                                    });
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        menu.can_paste,
+                                        egui::Button::new("Choose Adjustments"),
+                                    )
+                                    .on_disabled_hover_text(menu.paste_disabled_hint)
+                                    .clicked()
+                                {
+                                    action = Some(DevelopFilmstripAction::PasteAdjustments {
+                                        path: menu_path.clone(),
+                                        open_picker: true,
+                                    });
+                                    ui.close();
+                                }
+                            });
                         }
                     });
                 });
         });
 
-        clicked
+        action
     }
 
     /// Renders a read-only horizontal thumbnail strip for Library's Map view.
@@ -478,4 +560,139 @@ fn file_tooltip(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjustment_menu_state_enables_raw_and_clipboard_combinations() {
+        let raw_no_clip = adjustment_menu_state(true, false);
+        assert!(raw_no_clip.can_copy);
+        assert!(!raw_no_clip.can_paste);
+        assert!(raw_no_clip.paste_disabled_hint.contains("Copy adjustments"));
+
+        let raw_with_clip = adjustment_menu_state(true, true);
+        assert!(raw_with_clip.can_copy);
+        assert!(raw_with_clip.can_paste);
+
+        let non_raw_no_clip = adjustment_menu_state(false, false);
+        assert!(!non_raw_no_clip.can_copy);
+        assert!(!non_raw_no_clip.can_paste);
+        assert!(non_raw_no_clip.copy_disabled_hint.contains("RAW"));
+        assert!(non_raw_no_clip.paste_disabled_hint.contains("RAW"));
+
+        let non_raw_with_clip = adjustment_menu_state(false, true);
+        assert!(!non_raw_with_clip.can_copy);
+        assert!(!non_raw_with_clip.can_paste);
+        assert!(non_raw_with_clip.paste_disabled_hint.contains("RAW"));
+    }
+
+    fn collect_text_entries(
+        shape: &egui::Shape,
+        clip_rect: egui::Rect,
+        out: &mut Vec<(String, usize, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Text(text_shape) => {
+                out.push((
+                    text_shape.galley.text().to_owned(),
+                    text_shape.galley.rows.len(),
+                    text_shape.visual_bounding_rect(),
+                    clip_rect,
+                ));
+            }
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_text_entries(child, clip_rect, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn develop_filmstrip_context_menu_displays_all_entries_single_line() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 200.0));
+        let files = vec![PathBuf::from("/photos/DSC_1001.NEF")];
+        let thumbs: HashMap<PathBuf, Option<egui::TextureHandle>> = HashMap::new();
+        let mut strip = FilmstripState::new();
+
+        let run_frame = |strip: &mut FilmstripState, events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = strip.show(
+                            ui,
+                            &files,
+                            &thumbs,
+                            Some(files[0].as_path()),
+                            true,
+                            |_| false,
+                            |_| None,
+                        );
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+
+        // Frame 1: initial layout so the thumbnail tile is positioned.
+        let _ = run_frame(&mut strip, Vec::new());
+
+        // Right-click the center of the first 64×64 filmstrip tile.
+        let tile_pos = egui::pos2(40.0, 40.0);
+        for pressed in [true, false] {
+            let _ = run_frame(
+                &mut strip,
+                vec![
+                    egui::Event::PointerMoved(tile_pos),
+                    egui::Event::PointerButton {
+                        pos: tile_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+
+        // Run two settled frames after the initial popup sizing pass.
+        let _ = run_frame(&mut strip, vec![egui::Event::PointerMoved(tile_pos)]);
+        let settled = run_frame(&mut strip, vec![egui::Event::PointerMoved(tile_pos)]);
+
+        let mut texts = Vec::new();
+        for clipped in &settled.shapes {
+            collect_text_entries(&clipped.shape, clipped.clip_rect, &mut texts);
+        }
+
+        for expected in [
+            "Copy Adjustments",
+            "Paste Adjustments",
+            "Choose Adjustments",
+        ] {
+            let entry = texts
+                .iter()
+                .find(|(text, _, _, _)| text == expected)
+                .unwrap_or_else(|| panic!("expected menu entry `{expected}` to be painted"));
+            assert_eq!(
+                entry.1, 1,
+                "menu entry `{expected}` should stay on a single line"
+            );
+            assert!(
+                entry.2.right() <= entry.3.right() + 0.5,
+                "menu entry `{expected}` should not clip horizontally: rect={:?}, clip={:?}",
+                entry.2,
+                entry.3
+            );
+        }
+    }
 }

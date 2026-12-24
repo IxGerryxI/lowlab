@@ -23,7 +23,7 @@ pub struct TagEditorState {
 
 impl TagEditorState {
     /// Requests keyboard focus on the tag input on the next rendered frame
-    /// (used by the Library `"Tags…"` context-menu shortcut).
+    /// (used by the Library `"Tags"` context-menu shortcut).
     pub fn request_focus(&mut self) {
         self.focus_requested = true;
     }

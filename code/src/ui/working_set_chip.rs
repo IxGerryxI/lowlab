@@ -239,7 +239,7 @@ pub fn show_empty_recovery(
             }
             if stage == Stage::Export {
                 if ui
-                    .button("Browse other folders…")
+                    .button("Browse other folders")
                     .on_hover_text("Open the multi-folder Export picker directly")
                     .clicked()
                 {

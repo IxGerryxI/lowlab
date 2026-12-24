@@ -553,7 +553,7 @@ fn show_general_tab(
             });
         } else {
             ui.spacing_mut().button_padding = egui::vec2(12.0, 5.0);
-            if ui.button("Reset Preferences…").clicked() {
+            if ui.button("Reset Preferences").clicked() {
                 state.confirm_reset_prefs = true;
             }
         }
@@ -771,7 +771,7 @@ fn show_library_cache_tab(
                     state.confirm_rebuild_index = false;
                 }
             } else if ui
-                .button("Rebuild Index…")
+                .button("Rebuild Index")
                 .on_hover_text(
                     "Clear all cached metadata and thumbnails, then re-scan every library root",
                 )
@@ -1038,7 +1038,7 @@ fn show_lens_camera_tab(
             }
             ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
             if ui
-                .button("Browse…")
+                .button("Browse")
                 .on_hover_text("Browse folders to pick an additional Lensfun XML directory")
                 .clicked()
             {

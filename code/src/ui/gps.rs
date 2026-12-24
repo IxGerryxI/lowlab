@@ -945,7 +945,7 @@ impl GpsWorkspace {
         ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
         ui.horizontal(|ui| {
             if ui
-                .button("Load GPX…")
+                .button("Load GPX")
                 .on_hover_text("Browse for a .gpx file (or drag & drop a .gpx file onto the window)")
                 .clicked()
             {
@@ -993,7 +993,7 @@ impl GpsWorkspace {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(
-                    "Drop a .gpx track file anywhere on this workspace or click Load GPX… to correlate photos by capture time.",
+                    "Drop a .gpx track file anywhere on this workspace or click Load GPX to correlate photos by capture time.",
                 )
                 .size(DETAIL_SIZE)
                 .weak(),

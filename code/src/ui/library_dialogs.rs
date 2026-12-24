@@ -114,28 +114,35 @@ pub fn show(
     }
 }
 
+fn paste_dialog_subtitle(targets: &[PathBuf]) -> String {
+    if let [single] = targets {
+        let name = single
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| single.display().to_string());
+        format!("Choose which Develop steps to paste onto {name}.")
+    } else {
+        format!(
+            "Choose which Develop steps to paste onto {} selected photos.",
+            targets.len()
+        )
+    }
+}
+
 fn show_paste_dialog(
     ctx: &egui::Context,
     state: &mut LibraryDialogState,
     mask: &mut AdjustmentPasteMask,
 ) -> Option<LibraryDialogAction> {
-    let target_count = match state {
-        LibraryDialogState::PasteAdjustments { targets } => targets.len(),
+    let subtitle = match state {
+        LibraryDialogState::PasteAdjustments { targets } => paste_dialog_subtitle(targets),
         _ => return None,
     };
     let mut confirmed = false;
     let modal = egui::Modal::new(egui::Id::new("lowlab-library-paste-dialog")).show(ctx, |ui| {
-        ui.set_min_width(340.0);
+        ui.set_min_width(380.0);
         ui.heading("Paste Adjustments");
-        ui.label(
-            egui::RichText::new(format!(
-                "Choose which Develop steps to paste onto {} selected {}.",
-                target_count,
-                if target_count == 1 { "photo" } else { "photos" }
-            ))
-            .weak()
-            .small(),
-        );
+        ui.label(egui::RichText::new(subtitle).weak().small());
         ui.add_space(8.0);
 
         ui.label(egui::RichText::new("Step 1 · Technical Corrections").strong());
@@ -636,4 +643,31 @@ fn show_batch_virtual_edit_dialog(
         *state = LibraryDialogState::None;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_dialog_subtitle_names_single_target_file() {
+        let targets = vec![PathBuf::from("/photos/2026/DSC_1042.NEF")];
+        assert_eq!(
+            paste_dialog_subtitle(&targets),
+            "Choose which Develop steps to paste onto DSC_1042.NEF."
+        );
+    }
+
+    #[test]
+    fn paste_dialog_subtitle_reports_count_for_multiple_targets() {
+        let targets = vec![
+            PathBuf::from("/photos/DSC_1042.NEF"),
+            PathBuf::from("/photos/DSC_1043.NEF"),
+            PathBuf::from("/photos/DSC_1044.NEF"),
+        ];
+        assert_eq!(
+            paste_dialog_subtitle(&targets),
+            "Choose which Develop steps to paste onto 3 selected photos."
+        );
+    }
 }

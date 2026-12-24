@@ -69,7 +69,7 @@ use crate::ui::export::{
     ExportWorkspace,
 };
 use crate::ui::file_info::{self, FileInfo};
-use crate::ui::filmstrip::{self, FilmstripState};
+use crate::ui::filmstrip::{self, DevelopFilmstripAction, FilmstripState};
 use crate::ui::gps::{GpsDataView, GpsOutcome, GpsWorkspace};
 use crate::ui::header::{self, HeaderJobProgress, Stage, Workspace};
 use crate::ui::histogram;
@@ -983,6 +983,47 @@ impl eframe::App for LowLabApp {
             }
         }
 
+        // Develop `Ctrl+C` / `Ctrl+V` / `Ctrl+Shift+V` adjustment shortcuts on
+        // the currently open RAW photo (matching Library's shortcuts).
+        if !modal_open
+            && self.workspace == Workspace::Stage(Stage::Develop)
+            && !root_ui.ctx().egui_wants_keyboard_input()
+            && !self.virtual_edit_ui.is_editing_text()
+        {
+            if let Some(active_raw) = self
+                .state
+                .current()
+                .map(|c| c.path().to_path_buf())
+                .filter(|p| loader::is_raw_path(p))
+            {
+                let mut copy_adj = false;
+                let mut paste_adj: Option<bool> = None;
+                root_ui.ctx().input(|input| {
+                    let cmd = input.modifiers.command || input.modifiers.ctrl;
+                    let shift = input.modifiers.shift;
+                    let alt = input.modifiers.alt;
+                    if cmd && !alt && !shift && input.key_pressed(egui::Key::C) {
+                        copy_adj = true;
+                    } else if cmd && !alt && input.key_pressed(egui::Key::V) {
+                        paste_adj = Some(shift);
+                    }
+                });
+                if copy_adj {
+                    self.request_copy_adjustments(&active_raw);
+                } else if let Some(open_picker) = paste_adj {
+                    if self.adjustment_clipboard.is_some() {
+                        self.handle_library_action(
+                            LibraryAction::PasteAdjustments {
+                                paths: vec![active_raw],
+                                open_picker,
+                            },
+                            root_ui.ctx(),
+                        );
+                    }
+                }
+            }
+        }
+
         let mut header_outcome = header::HeaderOutcome::default();
         egui::Panel::top("header")
             .exact_size(HEADER_HEIGHT)
@@ -1616,13 +1657,13 @@ impl eframe::App for LowLabApp {
                                                         );
                                                         ui.add_space(2.0);
                                                         ui.horizontal(|ui| {
-                                                            if ui.button("HDR Stack…").clicked() {
+                                                            if ui.button("HDR Stack").clicked() {
                                                                 single_group_stack = Some((
                                                                     StackMode::Hdr,
                                                                     group_members.clone(),
                                                                 ));
                                                             }
-                                                            if ui.button("Focus Stack…").clicked() {
+                                                            if ui.button("Focus Stack").clicked() {
                                                                 single_group_stack = Some((
                                                                     StackMode::Focus,
                                                                     group_members,
@@ -3941,9 +3982,15 @@ impl LowLabApp {
             .filter(|active| active.path == path)
         {
             if let ActiveSidecarState::Ready { sidecar, .. } = &active.state {
+                let cam_default = self
+                    .state
+                    .current()
+                    .is_some_and(|c| c.path() == path)
+                    .then(|| self.active_camera_default())
+                    .flatten();
                 let snapshot = sidecar
                     .active_edit()
-                    .map(|e| e.adjustments.clone())
+                    .map(|e| e.adjustments.for_sidecar_save(cam_default))
                     .unwrap_or_default();
                 self.adjustment_clipboard = Some(snapshot);
                 self.footer_message = Some(format!(
@@ -3967,33 +4014,87 @@ impl LowLabApp {
         };
         let mut applied = 0usize;
         let mut skipped = 0usize;
+        let mut last_applied_path: Option<PathBuf> = None;
         for path in paths {
             if !loader::is_raw_path(&path) {
                 skipped += 1;
                 continue;
             }
-            let mut active_has_edits: Option<bool> = None;
+            let mut active_ready = false;
+            let mut active_loading = false;
             if let Some(active) = self
                 .active_sidecar
                 .as_mut()
                 .filter(|active| active.path == path)
             {
-                if let ActiveSidecarState::Ready { sidecar, .. } = &mut active.state {
-                    if let Some(edit) = sidecar.active_edit_mut() {
-                        edit.adjustments.apply_paste(&source, mask);
+                match &mut active.state {
+                    ActiveSidecarState::Ready { sidecar, .. } => {
+                        if let Some(edit) = sidecar.active_edit_mut() {
+                            edit.adjustments.apply_paste(&source, mask);
+                        }
+                        active_ready = true;
                     }
-                    active_has_edits = Some(sidecar.has_edits());
+                    ActiveSidecarState::Loading => {
+                        active_loading = true;
+                    }
+                    ActiveSidecarState::Failed(_) => {}
                 }
             }
-            let optimistic_edited = active_has_edits
-                .unwrap_or_else(|| self.library.is_edited(&path) || !source.is_neutral());
-            self.library.apply_sidecar_edited(&path, optimistic_edited);
-            if let Some(worker) = self.sidecar_worker.as_ref() {
-                worker.paste_adjustments(path, source.clone(), mask);
+            if active_ready {
+                // Persist via save_active_sidecar so per-camera defaults and
+                // Virtual Edit summaries stay identical between memory and
+                // disk (avoiding worker-side divergence on partial pastes).
+                self.save_active_sidecar();
+                if self.workspace == Workspace::Stage(Stage::Develop)
+                    && self.state.requested_path() == Some(path.as_path())
+                {
+                    self.cleanup_develop_tools_after_paste(mask);
+                    self.dispatch_active_render(self.active_render_mode());
+                }
+            } else {
+                let optimistic_edited = self.library.is_edited(&path) || !source.is_neutral();
+                self.library.apply_sidecar_edited(&path, optimistic_edited);
+                if let Some(worker) = self.sidecar_worker.as_ref() {
+                    worker.paste_adjustments(path.clone(), source.clone(), mask);
+                }
+                if active_loading {
+                    self.load_sidecar(&path);
+                }
             }
+            last_applied_path = Some(path);
             applied += 1;
         }
-        self.footer_message = Some(format_raw_batch_status("Pasted adjustments to", applied, skipped));
+        self.footer_message = Some(format_paste_status(
+            applied,
+            skipped,
+            last_applied_path.as_deref(),
+        ));
+    }
+
+    /// Resets ephemeral Develop tool state invalidated by pasting adjustment
+    /// sections onto the currently open photo.
+    fn cleanup_develop_tools_after_paste(&mut self, mask: AdjustmentPasteMask) {
+        if mask.spots {
+            self.tech_ui.selected_spot = None;
+            self.spot_overlay.reset();
+        }
+        if mask.crop {
+            self.tech_ui.horizon_drawing = false;
+        }
+        if mask.masks {
+            self.masks_ui.reset_selection();
+            self.exit_masks_overlay();
+        }
+        if mask.wb_and_profile {
+            self.footer_undo = None;
+            self.wb_sample_in_flight = false;
+            self.auto_wb_in_flight = false;
+            self.auto_wb_and_tone_in_flight = false;
+        }
+        if mask.exposure_and_tone {
+            self.auto_tone_in_flight = false;
+            self.auto_wb_and_tone_in_flight = false;
+        }
     }
 
     fn apply_batch_preset(
@@ -5949,19 +6050,34 @@ impl LowLabApp {
         }
 
         ui.separator();
+        let has_clipboard = self.adjustment_clipboard.is_some();
         let filmstrip_items = self.library.filmstrip_items();
-        if let Some(clicked) = self.filmstrip.show(
+        if let Some(filmstrip_action) = self.filmstrip.show(
             ui,
             filmstrip_items.files,
             filmstrip_items.thumbs,
             active_path.as_deref(),
+            has_clipboard,
             |path| filmstrip_items.has_gps.get(path).copied().unwrap_or(false),
             |path| filmstrip_items.display_rating(path),
         ) {
-            let needs_reopen = self.state.current().is_none()
-                && !matches!(self.state.status(), LoadStatus::Loading { .. });
-            if active_path.as_deref() != Some(clicked.as_path()) || needs_reopen {
-                return Some(LibraryAction::OpenFile(clicked));
+            match filmstrip_action {
+                DevelopFilmstripAction::Open(clicked) => {
+                    let needs_reopen = self.state.current().is_none()
+                        && !matches!(self.state.status(), LoadStatus::Loading { .. });
+                    if active_path.as_deref() != Some(clicked.as_path()) || needs_reopen {
+                        return Some(LibraryAction::OpenFile(clicked));
+                    }
+                }
+                DevelopFilmstripAction::CopyAdjustments(path) => {
+                    return Some(LibraryAction::CopyAdjustments(path));
+                }
+                DevelopFilmstripAction::PasteAdjustments { path, open_picker } => {
+                    return Some(LibraryAction::PasteAdjustments {
+                        paths: vec![path],
+                        open_picker,
+                    });
+                }
             }
         }
         None
@@ -6383,6 +6499,15 @@ fn resolve_cli_path(path: PathBuf) -> PathBuf {
     })
 }
 
+fn format_paste_status(applied: usize, skipped: usize, single_target: Option<&Path>) -> String {
+    if applied == 1 && skipped == 0 {
+        if let Some(path) = single_target {
+            return format!("Pasted adjustments to {}", file_label(path));
+        }
+    }
+    format_raw_batch_status("Pasted adjustments to", applied, skipped)
+}
+
 /// Formats footer status for RAW-only batch operations (paste, preset, reset),
 /// reporting skipped non-RAW files explicitly when mixed selections are edited.
 fn format_raw_batch_status(verb: &str, applied: usize, skipped: usize) -> String {
@@ -6487,6 +6612,27 @@ mod tests {
         assert_eq!(
             resolved.file_name().and_then(|n| n.to_str()),
             Some("sample_cli_photo.nef")
+        );
+    }
+
+    #[test]
+    fn format_paste_status_names_single_target_and_summarizes_batches() {
+        let path = PathBuf::from("/photos/DSC_2026.NEF");
+        assert_eq!(
+            format_paste_status(1, 0, Some(path.as_path())),
+            "Pasted adjustments to DSC_2026.NEF"
+        );
+        assert_eq!(
+            format_paste_status(3, 0, Some(path.as_path())),
+            "Pasted adjustments to 3 RAW photos"
+        );
+        assert_eq!(
+            format_paste_status(1, 2, Some(path.as_path())),
+            "Pasted adjustments to 1 RAW photo (2 non-RAW skipped)"
+        );
+        assert_eq!(
+            format_paste_status(0, 1, None),
+            "Skipped 1 non-RAW file (RAW only)"
         );
     }
 }
